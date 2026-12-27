@@ -168,7 +168,10 @@ test("D 中断轮兜底：已送达的部分回复进入 STM 记账（carryForwa
   const state: any = service.getTaskState(sessionId);
   const carry = state.conversationMemory.carryForward.join("\n");
   assert.match(carry, /11:30会先提醒你一次/, "部分回复的承诺句必须进入短期记忆账本");
-  // 注入 prompt 后可见（同话题追问轮），agent 据此不再追问「要提前多久」
+  // 记忆架构根修后的边界：近期原文（含已确认的提醒时刻）由原始线程唯一提供，
+  // STM 不再把 carryForward/情景原文作为第二份副本注回 Prompt——追问轮只保留
+  // 会话工作状态（话题延续信号）；同一时刻仍在原始线程窗口里对模型可见。
   const prompt = service.buildPromptContext(sessionId, request) ?? "";
-  assert.match(prompt, /11:30/, "追问轮的 STM 注入应包含已确认的提醒时刻");
+  assert.match(prompt, /topic-followup/, "追问轮应保留话题延续的工作状态信号");
+  assert.doesNotMatch(prompt, /recent-context:|episodic-memory:/, "STM 不得二次注入近期原文副本");
 });

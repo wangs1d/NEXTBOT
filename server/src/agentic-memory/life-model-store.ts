@@ -21,10 +21,38 @@ import type { Database as SqliteDatabase } from "better-sqlite3";
 
 import { isEphemeralActorId } from "../agent/actor-id.js";
 import type { SchemaNode } from "../brain/types.js";
-import type {
-  BeliefRecord,
-  LearningEpisode,
-} from "../brain/memory-cognitive/memory-experience-learning-loop.js";
+/** 生活模型里持久化的信念记录（结构源自已删除的经验学习回路） */
+export type BeliefRecord = {
+  id: string;
+  actorId: string;
+  claim: string;
+  status: string;
+  confidence: number;
+  supportEpisodeIds: string[];
+  contradictingEpisodeIds: string[];
+  useCount: number;
+  successCount: number;
+  failureCount: number;
+  lastUsedAt?: string;
+  updatedAt: string;
+};
+
+/** 生活模型里持久化的经历记录（结构源自已删除的经验学习回路） */
+export type LearningEpisode = {
+  id: string;
+  actorId: string;
+  sourceMemoryId: string;
+  sourceKind: string;
+  status: string;
+  observation: string;
+  interpretation: string;
+  lesson: string;
+  tags: string[];
+  evidence: string[];
+  confidence: number;
+  createdAt: string;
+  updatedAt: string;
+};
 import { fromJsonColumn, openAgenticSqlite, toJsonColumn } from "./sqlite-store.js";
 
 /** 实体类别：self=用户本人 / person=人物 / org=组织 / place=地点 / pet=宠物 */

@@ -3,8 +3,7 @@ import { requireActor } from "../../http/request-actor.js";
 import { getNightlyMemoryTaskService } from "../../services/nightly-memory-task-service.js";
 import { getDailyChatSyncService } from "../../services/daily-chat-sync-service.js";
 import type { ChatSyncRecord } from "../../services/daily-chat-sync-service.js";
-import { getHumanLikeMemoryService } from "../../services/human-like-memory-service.js";
-import { getAgenticMemoryRuntime, getMemoryComponents } from "../../agentic-memory/index.js";
+import { getMemoryComponents } from "../../agentic-memory/index.js";
 import { getMemoryConsolidationService } from "../../services/memory-consolidation-service.js";
 
 export function registerNightlyMemoryRoutes(app: FastifyInstance): void {
@@ -100,13 +99,10 @@ export function registerNightlyMemoryRoutes(app: FastifyInstance): void {
   app.get("/api/nightly-memory/policy", async (request, reply) => {
     const actorId = requireActor(request, reply, { mode: "device" });
     if (!actorId) return;
-    const memory = getHumanLikeMemoryService();
-    if (!memory) {
-      return reply.status(503).send({ error: "Human-like memory service not initialized" });
-    }
+    // 海马体图库已拆除：策略/遥测改由唯一权威源 memory-primary 提供
     return {
-      policy: memory.getPolicySnapshot(),
-      telemetry: memory.getTelemetrySnapshot(),
+      policy: { engine: "memory-primary" },
+      telemetry: { primary: getMemoryComponents().primary?.getStats(actorId) ?? null },
       timestamp: new Date().toISOString(),
     };
   });
@@ -202,18 +198,19 @@ export function registerNightlyMemoryRoutes(app: FastifyInstance): void {
   // ─── 记忆管理层手动触发（主库维护：情景 TTL 归档 / 遗忘清理 / L0 过期事件 / 向量 outbox 补齐） ───
 
   app.post("/api/memory/lifecycle/run", async (_request, reply) => {
-    const runtime = getAgenticMemoryRuntime();
-    if (!runtime) {
+    const primary = getMemoryComponents().primary;
+    if (!primary) {
       return reply.status(503).send({
-        error: "Agentic memory runtime not initialized",
+        error: "Memory primary not initialized",
         success: false,
       });
     }
     try {
-      // SQLite 索引（唯一运行档）下 runCycle 直接委托 memory-primary.runMaintenance()，
-      // 不再执行旧 Mem0 的 TTL 归档 / 语义去重 / LLM 审查。
-      const result = await runtime.lifecycle.runCycle();
-      return { success: true, result, triggeredAt: new Date().toISOString() };
+      // 记忆维护唯一入口 = memory-primary.runMaintenance()（情景 TTL 归档 / 遗忘清理 /
+      // L0 过期事件 / 向量 outbox 补齐）。Mem0 时代的第二套索引与生命周期已退役。
+      const maintenance = primary.runMaintenance();
+      const vectors = await primary.flushVectorOutbox().catch(() => ({ embedded: 0, failed: 0 }));
+      return { success: true, result: { ...maintenance, vectors }, triggeredAt: new Date().toISOString() };
     } catch (err) {
       return reply.status(500).send({
         success: false,
@@ -226,19 +223,18 @@ export function registerNightlyMemoryRoutes(app: FastifyInstance): void {
   app.get("/api/memory/lifecycle/stats", async (request, reply) => {
     const actorId = requireActor(request, reply, { mode: "device" });
     if (!actorId) return;
-    const runtime = getAgenticMemoryRuntime();
-    if (!runtime) {
+    const primary = getMemoryComponents().primary;
+    if (!primary) {
       return reply.status(503).send({
-        error: "Agentic memory runtime not initialized",
+        error: "Memory primary not initialized",
       });
     }
-    const snapshot = runtime.lifecycle.getStatsSnapshot();
     return {
       stats: {
-        lastCycleAt: snapshot.lastCycleAt,
-        llmReviewLastAt: snapshot.llmReviewLastAt,
+        lastCycleAt: null,
+        llmReviewLastAt: null,
       },
-      primary: getMemoryComponents().primary?.getStats(actorId) ?? null,
+      primary: primary.getStats(actorId),
       timestamp: new Date().toISOString(),
     };
   });

@@ -182,7 +182,7 @@ export interface ApplyFactInput {
 
 export type ApplyFactOutcome =
   | { ok: true; fact: MemoryFact; created: boolean; updated: boolean; superseded: MemoryFact[]; evidence: FactEvidence[] }
-  | { ok: false; reason: "empty" | "forgotten" | "pinned" | "evidence_not_user" | "evidence_not_grounded" | "invalid" };
+  | { ok: false; reason: "empty" | "forgotten" | "pinned" | "evidence_not_user" | "evidence_not_grounded" | "invalid" | "field_value_mismatch" };
 
 export interface GraphPath {
   nodes: string[];
@@ -253,12 +253,33 @@ export interface MemorySearchOptions {
   includeAsked?: boolean;
 }
 
+/** 检索原始信号（未融合前的分通道分数；召回内核做绝对相关度门控/校准排序用，不直接展示给模型）。 */
+export interface MemoryCandidateSignals {
+  /** 向量余弦（仅当存在向量投影且参与检索时） */
+  vectorCos?: number;
+  /** 向量通道内部排名（1 起） */
+  vectorRank?: number;
+  /** 命中的向量视图（fact / fact_predicate / fact_evidence） */
+  vectorView?: string;
+  /** FTS（BM25）通道内部排名（1 起） */
+  ftsRank?: number;
+  /** BM25 通道全局排名（1 起，fact+episode 同池） */
+  bm25Rank?: number;
+  /** BM25 原始分（-bm25()，越大越相关） */
+  bm25Score?: number;
+  /** 精确词法/谓词重叠分（0~0.12 量纲） */
+  exactScore?: number;
+  /** 是否命中显式谓词寻址（问题直接点名谓词或同槽位词） */
+  exactPredicate?: boolean;
+}
+
 export interface MemoryCandidate {
   kind: "fact" | "episode";
   id: string;
   text: string;
   score: number;
   channels: string[];
+  signals?: MemoryCandidateSignals;
   fact?: MemoryFact;
   episode?: MemoryEpisode;
 }

@@ -85,7 +85,7 @@ test("journal 固化未落库时保留原文；落库成功才标记并删除", 
     let port = {
       writeDecided: async () => ({ persisted: false }),
     } as unknown as NarrativeMemoryPort;
-    svc.setDependencies(null, null, port);
+    svc.setDependencies(null, port);
     await internals.consolidateDailyJournals([actor]);
     const kept = await journal.getUnconsolidatedLines(actor);
     assert.ok(kept.length > 0 && kept[0]!.lines.length > 0, "未落库时必须保留原文待重试");
@@ -93,7 +93,7 @@ test("journal 固化未落库时保留原文；落库成功才标记并删除", 
     port = {
       writeDecided: async () => ({ persisted: true }),
     } as unknown as NarrativeMemoryPort;
-    svc.setDependencies(null, null, port);
+    svc.setDependencies(null, port);
     await internals.consolidateDailyJournals([actor]);
     const after = await journal.getUnconsolidatedLines(actor);
     assert.equal(after.length, 0, "落库成功后应标记已固化");

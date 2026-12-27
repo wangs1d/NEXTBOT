@@ -35,7 +35,8 @@ const { registerPlatformLlmConfig } = await import("../src/external-model/unifie
 const { MemoryPrimaryStore } = await import("../src/memory-primary/store.js");
 const { MemoryPrimaryService, factText, parseAsOf, isPastQuery } = await import("../src/memory-primary/service.js");
 const { NarrativeMemoryFacade } = await import("../src/services/narrative-memory-port.js");
-const { buildPrimarySyncCandidates, searchPrimaryRecallCandidates, searchSourceEventVerbatimCandidates } = await import("../src/agent/primary-memory-candidates.js");
+const { recallResultToPromptCandidates, searchSourceEventVerbatimCandidates } = await import("../src/agent/primary-memory-candidates.js");
+const { getMemoryRecallKernel } = await import("../src/memory-primary/recall-kernel.js");
 
 const apiKey = process.env.OPENAI_API_KEY!;
 const baseURL = "https://api.deepseek.com/v1";
@@ -209,13 +210,8 @@ async function main() {
       const dates = [...new Set(p.facts.map((f) => f.observedAt.slice(0, 10)))].join("/");
       lines.push(`关系链（${p.hops}跳，日期 ${dates}）：${p.text}`);
     }
-    const sync = buildPrimarySyncCandidates(primary, actor, q);
-    const asyncC = await searchPrimaryRecallCandidates(primary, actor, q, { limit: BUDGET_LINES }).catch(() => []);
-    const ordered = [
-      ...sync.candidates.filter((c) => c.reason === "primary_bitemporal_asof"),
-      ...asyncC,
-      ...sync.candidates.filter((c) => c.reason !== "primary_bitemporal_asof"),
-    ];
+    const rr = await getMemoryRecallKernel(primary).recall({ actorId: actor, query: q, scene: "prompt", limit: BUDGET_LINES });
+    const ordered = recallResultToPromptCandidates(primary, actor, rr);
     for (const c of ordered) {
       if (lines.length >= BUDGET_LINES) break;
       if (lines.some((x) => x.slice(0, 24) === c.text.slice(0, 24))) continue;

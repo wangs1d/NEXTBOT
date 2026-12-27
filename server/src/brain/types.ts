@@ -124,54 +124,6 @@ export interface BrainDecision {
   decidedAt: string;
 }
 
-// 大脑状态快照
-export interface BrainSnapshot {
-  actorId: string;
-  capabilities: CapabilityDescriptor[];
-  userActivity: UserActivityState | null;
-  lastDecisions: BrainDecision[];
-  capturedAt: string;
-  // 神经解剖扩展（可选）
-  sensory?: {
-    lastFrame?: SensoryFrame;
-    stats?: { totalSpeak?: number };
-  };
-  memory?: {
-    recentItems?: MemoryItem[];
-    consolidationStats?: MemoryConsolidationStats;
-  };
-  synapse?: {
-    recentMessages?: SynapseMessage[];
-    subscribers?: number;
-  };
-  limbic?: {
-    lastEmotion?: EmotionVector;
-    lastSafetyCheck?: SafetyCheckResult;
-  };
-  planner?: {
-    lastPlan?: PlanResult;
-    lastRoute?: SystemRouteDecision;
-  };
-  // subcortical 扩展（脑干/小脑,可选）
-  brainStem?: {
-    lastSweepAt?: string;
-    syntheticSignalsEmitted?: number;
-    activeActors?: number;
-  };
-  cerebellum?: {
-    pendingCount?: number;
-    interruptedCount?: number;
-    lastInterruptAt?: string;
-  };
-  runtimeKernel?: RuntimeKernelState;
-  /**
-   * 身体状态聚合（来自 BodyGateway.snapshot().state）。
-   * 含电量/位置/算力配额/负载/疲劳度/当前设备/情绪基调/是否在渲染具身。
-   * bodyGateway 未注入时为 undefined（纯脑模式，向后兼容）。
-   */
-  bodyState?: BodyState;
-}
-
 // 信号输入（用于 decide）
 export interface BrainSignalInput {
   actorId: string;
@@ -180,29 +132,6 @@ export interface BrainSignalInput {
   summary?: string;
   importance?: "critical" | "high" | "medium" | "low";
   metadata?: Record<string, unknown>;
-}
-
-// ============================================================
-// 神经解剖分区扩展类型（SensoryCortex / MemoryCortex / SynapseBus / LimbicCortex / PlannerCortex）
-// ============================================================
-
-// ---------- 1. 感官类型（SensoryCortex 用） ----------
-
-// 音频缓冲引用（不限定具体类型，避免与 voice-dialogue/types 强耦合）
-export interface AudioBufferRef {
-  data: unknown;                // Buffer 或引用
-  format: "mp3" | "wav" | "pcm" | "ogg";
-  sampleRate?: number;
-  channels?: number;
-}
-
-// 感官「说」结果
-export interface SensorySpeakResult {
-  audio?: AudioBufferRef;       // 合成音频（如 TTS）
-  delivered: boolean;           // 是否已投递
-  channel: string;              // 投递通道（ws / phone / ...）
-  processedAt: string;
-  error?: string;               // 子系统缺失或调用失败时的错误信息
 }
 
 // 多模态融合帧：把语音文本 + 视觉 + 情绪融合为统一感知帧
@@ -220,9 +149,6 @@ export interface SensoryFrame {
   /** 主导模态（Phase 4 扩展，如 "audio" / "visual" / "activity"） */
   primaryModality?: "audio" | "visual" | "activity" | "emotion";
 }
-
-/** FusedFrame 是 SensoryFrame 的别名（Phase 4 向后兼容） */
-export type FusedFrame = SensoryFrame;
 
 // ---------- 2. 记忆类型（MemoryCortex 用） ----------
 
@@ -345,18 +271,6 @@ export interface SchemaNode {
   updatedAt: string;
 }
 
-/** 图式匹配结果 */
-export interface SchemaMatchResult {
-  /** 匹配的图式 */
-  schema: SchemaNode;
-  /** 匹配分数 0-1 */
-  matchScore: number;
-  /** 是否附加刻板印象警告 */
-  hasStereotypeWarning: boolean;
-  /** 匹配时间 */
-  matchedAt: string;
-}
-
 // 记忆召回结果
 export interface MemoryRecallResult {
   actorId: string;
@@ -429,50 +343,6 @@ export interface MemoryRecallItem {
   faded?: boolean;
 }
 
-// 记忆固化统计
-export interface MemoryConsolidationStats {
-  actorIds: string[];
-  dailyCleanupCount: number;
-  weeklyMergedCount: number;
-  monthlyAbstractedCount: number;
-  consistencyFlagCount: number;
-  knowledgePromotedCount: number;
-  compressionRate: number;
-  estimatedRecallPrecision: number;
-  plannedActions: number;
-  executedActions: number;
-  consolidatedAt: string;
-}
-
-// ---------- 3. 突触通信类型（SynapseBus 用） ----------
-
-// 突触路由（跨分区/跨 Agent 通信的投递路径）
-export type SynapseRoute =
-  | "internal"       // 进程内（HookBus）
-  | "inter_agent"    // 跨 Agent（AIP）
-  | "to_user"        // 推送给用户（WS）
-  | "offline";       // 离线存储（MessageHub）
-
-// 突触消息（统一信封）
-export interface SynapseMessage {
-  id: string;
-  type: string;                   // 事件类型，如 "sensory.listen"
-  route: SynapseRoute;
-  from: string;                   // 发送方分区/agent id
-  to?: string;                    // 接收方（agent id / actorId，广播时为空）
-  data: Record<string, unknown>;
-  metadata?: Record<string, unknown>;
-  timestamp: string;
-}
-
-// 突触投递回执
-export interface SynapseEnvelope {
-  message: SynapseMessage;
-  delivered: boolean;
-  deliveredAt?: string;
-  error?: string;
-}
-
 // ---------- 4. 边缘系统类型（LimbicCortex 用） ----------
 
 // 安全检查严重程度
@@ -526,24 +396,6 @@ export interface PlanStep {
   estimatedDurationMs?: number;
   /** 执行后工具产出的观察结果摘要（由 toolExecutor fallback 写入） */
   observation?: string;
-}
-
-// 规划结果
-export interface PlanResult {
-  goal: string;
-  steps: PlanStep[];
-  createdAt: string;
-  rationale?: string;
-}
-
-// ReAct 观察
-export interface ReActObservation {
-  stepId?: string;
-  observation: string;
-  success: boolean;
-  errorMessage?: string;
-  nextAction: "continue" | "retry" | "abort" | "wait_approval";
-  observedAt: string;
 }
 
 // 双模式路由：Fast 前台秒回 + Complex 后台并行
@@ -600,15 +452,15 @@ export interface CognitiveContext {
   recentConversationHistory?: string;
   // ---- Step 7 扩展：新皮层模块上下文（由 DecisionHub.gatherContext 拉取）----
   /** 工作记忆快照（前额叶） */
-  workingMemory?: import("./working-memory-cortex.js").WorkingMemorySnapshot;
+  workingMemory?: unknown;
   /** 当前任务上下文（任务切换皮层） */
-  currentTask?: import("./task-switching-cortex.js").TaskContext | null;
+  currentTask?: unknown;
   /** 多源情境融合结果（情境皮层） */
-  situation?: import("./context-cortex.js").SituatedContext;
+  situation?: unknown;
   /** 意图预判结果（AnticipationEngine） */
   anticipatedIntent?: { intent: string; confidence: number; preparationHints?: string[] } | null;
   /** 用户画像（在线学习皮层） */
-  userPattern?: import("./online-learning-cortex.js").UserProfile;
+  userPattern?: unknown;
   /**
    * 身体状态聚合（来自 BodyGateway）。
    *
@@ -664,7 +516,7 @@ export interface CognitiveResult {
    * system prompt【建议工具链】块，约束 LLM 工具选择顺序和范围。
    * 缺失时（fast 路由 / 工具规划皮层未注册）跳过注入。
    */
-  toolPlan?: import("./tool-planning-cortex.js").ToolPlan;
+  toolPlan?: unknown;
 }
 
 /**
@@ -744,110 +596,3 @@ export interface MemoryProvenance {
 /** 置信分层（元记忆用，程序化计算，不让 LLM 表演） */
 export type ConfidenceTier = "known" | "uncertain" | "unknown";
 
-/** 重构校验结果 */
-export interface ReconstructionValidation {
-  /** 字段保留率 0-1 */
-  accuracy: number;
-  /** 缺失的关键信息列表 */
-  lostInfo: string[];
-  /** 语义偏移 0-1（embedding cosine 距离） */
-  distortion: number;
-  /** 是否通过校验（accuracy >= 0.7 且 distortion < 0.3） */
-  isValid: boolean;
-  /** 校验时间 */
-  validatedAt: string;
-}
-
-/** 扩散激活结果 */
-export interface SpreadingActivationResult {
-  /** 种子节点 id 列表 */
-  seedNodeIds: string[];
-  /** 被激活的节点列表（含激活值） */
-  activatedNodes: Array<{
-    nodeId: string;
-    activationValue: number;
-    hopCount: number;
-  }>;
-  /** 扩散深度 */
-  maxHopsReached: number;
-  /** 扩散时间 */
-  spreadAt: string;
-}
-
-/** 联想预判结果 */
-export interface PredictedAssociation {
-  /** 种子节点 */
-  seedNodes: string[];
-  /** 被激活的节点 */
-  activatedNodes: string[];
-  /** 预判结果（由激活节点 summary 聚合，非 LLM 生成） */
-  predictedOutcome: string;
-  /** 预判置信度 0-1 */
-  confidence: number;
-  /** 预判时间 */
-  predictedAt: string;
-}
-
-/** 显著性过滤决策 */
-export interface SalienceDecision {
-  /** 是否接受写入 */
-  accept: boolean;
-  /** 显著性分数 0-1 */
-  score: number;
-  /** 决策原因 */
-  reason: string;
-  /** 是否降级为 decay（短期保留） */
-  degraded: boolean;
-}
-
-// ============================================================
-// MemoryInferenceEngine 推理引擎类型
-// ============================================================
-
-/** 线索来源类型 */
-export type InferenceClueSource = "user_input" | "perception" | "memory_recalled";
-
-/** 线索（推理引擎输入） */
-export interface InferenceClue {
-  /** 线索文本 */
-  text: string;
-  /** 来源：用户输入 / 感知 / 召回的记忆 */
-  source: InferenceClueSource;
-  /** 权重（缺省：显性 1.0，隐性 0.6） */
-  weight?: number;
-  /** 检测时间 */
-  detectedAt?: string;
-}
-
-/** 推理结论（输出，新节点） */
-export interface InferenceNode {
-  /** 节点 id：inf_<fnv1a hash> */
-  id: string;
-  /** 推理出的结论文本 */
-  conclusion: string;
-  /** 置信度 0-1 */
-  confidence: number;
-  /** 证据 */
-  evidence: {
-    /** 触发线索文本 */
-    clues: string[];
-    /** 应用的规则 id */
-    rules: string[];
-    /** 推理链（人类可读） */
-    reasoningChain: string[];
-  };
-  /** 是否已被验证 */
-  isVerified: boolean;
-  /** 创建时间 */
-  createdAt: string;
-}
-
-/** 推理结果 */
-export interface InferenceResult {
-  /** 推理出的结论列表 */
-  inferences: InferenceNode[];
-  /** 综合置信度 */
-  combinedConfidence: number;
-  /** 推理时间 */
-  inferredAt: string;
-}

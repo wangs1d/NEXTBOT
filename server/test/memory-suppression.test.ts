@@ -41,24 +41,3 @@ test("软抑制：字段幂等写入、可查可解、按类型分开", async ()
   }
 });
 
-test("软抑制只加标注不删内容：档案照常注入，但写「别再主动提」", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "memory-suppression-render-"));
-  const facts = new StructuredFactStore(openAgenticSqlite(join(dir, "facts.db")));
-  try {
-    facts.applyFact({ actorId: "u1", field: "体检", value: "甲状腺结节随访", confidence: 0.9 });
-
-    const before = facts.renderForPrompt("u1");
-    assert.ok(before!.includes("甲状腺结节随访"));
-    assert.ok(!before!.includes("别再主动提"));
-
-    const after = facts.renderForPrompt("u1", undefined, "user", {
-      suppressedFields: new Set(["体检"]),
-    });
-    assert.ok(after!.includes("甲状腺结节随访"), "内容不能被移除");
-    assert.ok(after!.includes("别再主动提"));
-    assert.ok(after!.includes("问起时才回答"));
-  } finally {
-    facts.close();
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
-  }
-});

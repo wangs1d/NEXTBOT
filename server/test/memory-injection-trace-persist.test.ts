@@ -31,7 +31,7 @@ test("注入轨迹采样落盘：只存 id/原因，统计能给出拒绝分布"
   process.env.AGENT_MEMORY_TRACE_SAMPLE_RATE = "1";
   try {
     persistMemoryInjectionTrace("u1", "s1", "我之前说过什么", "rev-1", trace);
-    const dbPath = join(dir, "agentic_memory", "agentic-memory.db");
+    const dbPath = join(dir, "agentic_memory", "memory-primary.db");
     const db = new Database(dbPath);
     try {
       const stats = readInjectionTraceStats(db);

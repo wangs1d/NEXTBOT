@@ -1,7 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { assessSearchNeed, buildPresearchQuery, classifySourceAuthority } from "../src/agent/search-need-signal.js";
 import { requiresExplicitPlan, isLightLocalToolCombo } from "../src/agent/simple-task.js";
 import {
   creationSemanticKey,
@@ -16,29 +15,6 @@ import { CALENDAR_CHAT_TOOLS } from "../src/external-model/builtin-chat-tools.js
 import { formatBackgroundToolResult } from "../src/services/agent-core.js";
 
 // ── P0-2：本地工具句优先于「查一下」──
-test("本地闹钟+备忘组合不触发公网预搜索", () => {
-  const r = assessSearchNeed("帮我查一下现在设置了哪些闹钟，顺便记一条备忘：周五前交报销单");
-  assert.equal(r.search, false);
-});
-
-test("用户明确说上网查仍然触发搜索", () => {
-  assert.equal(assessSearchNeed("帮我上网查一下明天的发布会").search, true);
-});
-
-test("个人过往对话回忆不拿隐私原文去公网预搜索", () => {
-  assert.equal(
-    assessSearchNeed("我上次说晚上睡不好，买的助眠东西叫什么来着？").search,
-    false,
-  );
-});
-
-test("预搜索查询剥离列点/表格等输出格式指令", () => {
-  assert.equal(
-    buildPresearchQuery("帮我查一下 DeepSeek 最新发布的模型版本有哪些核心特性，列 3 点给我。"),
-    "DeepSeek 最新发布的模型版本有哪些核心特性",
-  );
-});
-
 test("轻量本地组合不进显式规划", () => {
   const msg = "帮我查一下现在设置了哪些闹钟，顺便记一条备忘：周五前交报销单";
   assert.equal(isLightLocalToolCombo(msg), true);
@@ -103,15 +79,6 @@ test("召回窄门：普通轮零注入，触发轮补入个人记忆", () => {
   assert.ok(out);
   assert.match(out!, /温牛奶/);
   assert.match(out!, /learned-decision-guidance/);
-});
-
-// ── P1-5：来源权威分级 ──
-test("证据源分级：官方/媒体/社区", () => {
-  assert.equal(classifySourceAuthority("https://www.deepseek.com/news/v4", ""), "官方来源");
-  assert.equal(classifySourceAuthority("https://blog.csdn.net/x/article/1", ""), "社区/二手来源");
-  assert.equal(classifySourceAuthority("https://www.ithome.com/0/1.htm", ""), "主流媒体报道");
-  assert.notEqual(classifySourceAuthority("https://docs.third-party-example.com/deepseek", ""), "官方来源");
-  assert.notEqual(classifySourceAuthority("https://github.com/some-user/deepseek-notes", ""), "官方来源");
 });
 
 // ── P0-1：后台交付与条件后台化 ──

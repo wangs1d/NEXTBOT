@@ -909,10 +909,17 @@ async function runAfter(): Promise<{
         hit5 += 1;
       } else {
         failures.push(`[retrieval:${kind}] ${actorId}「${qq.q}」未命中: expected=${qq.expected.join("/")} got=${top5.map((c) => c.text).join(" | ")}`);
+        if (process.env.EVAL_DEBUG_RETRIEVAL === "1") {
+          console.error(`\n[DEBUG] ${actorId}「${qq.q}」expected=${qq.expected.join("/")}`);
+          own.forEach((c, i) => console.error(`  #${i + 1} score=${c.score.toFixed(4)} ${c.text} [${c.channels.join(",")}] sig=${JSON.stringify(c.signals)}`));
+        }
       }
       if (own[0] && isHit(own[0])) {
         bucket.top1 += 1;
         top1 += 1;
+      } else if (process.env.EVAL_DEBUG_TOP1 === "1" && top5.some(isHit)) {
+        console.error(`\n[TOP1] ${kind} ${actorId}「${qq.q}」expected=${qq.expected.join("/")}`);
+        own.slice(0, 5).forEach((c, i) => console.error(`  #${i + 1} score=${c.score.toFixed(4)} ${c.text} [${c.channels.join(",")}] sig=${JSON.stringify(c.signals)}`));
       }
     }
   }

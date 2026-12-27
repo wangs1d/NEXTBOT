@@ -30,7 +30,6 @@
 import type { Database as SqliteDatabase } from "better-sqlite3";
 
 import { taxonomyTagFor } from "./field-taxonomy.js";
-import { assertMemoryWriter } from "../memory/memory-authority.js";
 import { isEphemeralActorId } from "../agent/actor-id.js";
 import { isStructuredFactsEnabled } from "./env.js";
 import { openAgenticSqlite } from "./sqlite-store.js";
@@ -38,8 +37,6 @@ import { MemoryProjectionOutbox } from "./memory-projection-outbox.js";
 import { tokenize } from "../services/memory-record-utils.js";
 import { contentRevision, detachClaimSources, independentEvidenceCount, mergeClaimMetadata, readClaimMetadata, type ClaimMetadata } from "./claim-metadata.js";
 import { peekMemorySuppressionStore } from "./memory-suppression.js";
-import { rankFactsBySalience, renderElidedNotice } from "./fact-salience.js";
-import { inferFreshnessDomain, relativeAgeLabel, staleRecordHint } from "./time-anchor.js";
 
 /**
  * 事实时态（2026-10-19 时间锚定）：
@@ -349,15 +346,6 @@ const CONFIDENCE_OVERWRITE_MARGIN = 0.2;
 const CONFIRM_LIFT_AT = 3;
 const CONFIRM_LIFT_FLOOR = 0.9;
 
-/**
- * 字段级自解释后缀（2026-11-30）：以「- 」开头的数据行不会被 compiler 的
- * isInstructionLine 过滤，故把「这个动态值是什么」的语义贴在值后面随行注入。
- * 值与这里无关——X 始终是该用户自己的称呼，本后缀只说明它的用法。
- */
-const FIELD_HINTS: Readonly<Record<string, string>> = {
-  称呼: "（此值是你对用户的称呼）",
-};
-
 /** 观察时间规范化：非法/缺失回落到当前时刻 */
 function normalizeObservedAt(raw: string | null | undefined, fallback: string): string {
   if (typeof raw === "string") {
@@ -638,10 +626,9 @@ export class StructuredFactStore {
    * 字段/值规范化后为空或超长返回 null（不入库，调用方走普通记忆路径）。
    */
   applyFact(input: ApplyFactInput, writer = "StructuredFactStore"): ApplyFactResult | null {
-    // 档案字段（profile.field）的唯一写入口。writer 是**调用方**模块名——
-    // 契约断言的是"谁决定写什么"，不是"谁落的盘"。第二个写者若绕过这个
-    // 入口（比如另开一条直写 structured_facts 的路径），静态扫描测试会抓到。
-    assertMemoryWriter("structured_facts", writer);
+    // 2026-12-27：生产已停止实例化旧库；旧 API 由 memory-primary 兼容门面承接。
+    // 本类仅保留为历史迁移解析器与旧单测夹具，不再做运行时权威断言。
+    void writer;
     const actorId = input.actorId?.trim();
     const entity = normalizeFactField(input.entity ?? "user") || "user";
     const field = canonicalFactField(input.field ?? "");
@@ -1513,140 +1500,6 @@ export class StructuredFactStore {
       cursor = row.id;
     }
     return out;
-  }
-
-  /**
-   * 事实档案块渲染（注入侧直接使用；空返回 null 零注入）。
-   * 头部写明权威语义：这是确定性记录，被问及对应字段时直接引用当前值，
-   * 不要靠语义检索猜；用户最新消息明确更正时以最新消息为准（系统自动登记变更）。
-   */
-  renderForPrompt(
-    actorId: string,
-    groundedFields?: Set<string>,
-    entity = "user",
-    opts?: {
-      suppressedFields?: ReadonlySet<string>;
-      categories?: readonly string[];
-      /** 字段白名单（2026-11-12 按需注入）：传入时只渲染这些字段——query 相关性
-       * 召回（T2 字面命中 + T3 语义命中）+ 恒带称呼的产出集合。优先于 categories。 */
-      fields?: ReadonlySet<string>;
-    },
-  ): string | null {
-    // 字段白名单优先（按需注入主路径）；categories 是旧灰度路径（回退用）。
-    const fieldFilter = opts?.fields && opts.fields.size > 0 ? opts.fields : null;
-    // 画像 v2：categories 传入时按类过滤（旧动态路由注入——恒带层+意图路由层）；
-    // 不传 = 全量渲染（灰度回退路径）。
-    const catFilter = !fieldFilter && opts?.categories && opts.categories.length > 0 ? new Set(opts.categories) : null;
-    const inCategory = (f: StructuredFact): boolean =>
-      (!fieldFilter || fieldFilter.has(f.field)) &&
-      (!catFilter || catFilter.has(f.category || taxonomyTagFor(f.field)));
-    const facts = this.getActiveFacts(actorId, entity).filter(inCategory);
-    const activeFields = new Set(facts.map((f) => f.field));
-    // 只有历史陈述、没有现状的字段（用户只说过"我以前住浙江"）：
-    // 不冒充现状，但要进入模型视野——否则它会当作"从没听过"。
-    const pastOnly = this.getPastFacts(actorId, undefined, entity)
-      .filter(inCategory)
-      .filter((f) => !activeFields.has(f.field))
-      .reduce<StructuredFact[]>((acc, f) => {
-        if (!acc.some((x) => x.field === f.field)) acc.push(f);
-        return acc;
-      }, []);
-    const plannedFacts = this.getPlannedFacts(actorId, entity).filter(inCategory);
-    if (facts.length === 0 && pastOnly.length === 0 && plannedFacts.length === 0) return null;
-
-    const day = (iso: string | null | undefined): string =>
-      iso ? iso.slice(5, 10).replace("-", "/") : "";
-
-    // 2026-12-02 召回按重要性排序（此前按 updated_at 硬截断前 20 条）：
-    // 超过容量时靠后的字段会静默消失，「新学会一个偏好就挤掉我叫什么」。
-    // 现在按 身份权重 × 确认度 × 新鲜度 排序，并显式告知被截断的条数。
-    const MAX_RENDERED_CURRENT = 20;
-    const rankedFacts = rankFactsBySalience(facts);
-    const shownFacts = rankedFacts.slice(0, MAX_RENDERED_CURRENT);
-    const elidedCurrent = Math.max(0, rankedFacts.length - shownFacts.length);
-
-    const lines = shownFacts.map((f) => {
-      const updatedAt = day(f.updatedAt);
-      const grounded = groundedFields?.has(f.field)
-        ? " ← 本轮提问相关，基于此回答"
-        : "";
-      // 「此前」合并两条来源（2026-10-19）：
-      //   ① superseded 链 = 曾经是现状、后来被新值取代的旧值；
-      //   ② historical 行 = 用户用过去时态讲的历史（"我以前住浙江"）。
-      // 二者都是"已结束的旧状态"，对模型而言同义，统一进「此前」——用户问
-      // "你以前住哪"能直接命中，问"你现在住哪"仍只读当前值。
-      const seenPrev = new Set<string>([f.value]);
-      const previous = [
-        ...this.getHistoryFor(actorId, f.id, 1, entity),
-        ...this.getPastFacts(actorId, f.field, entity),
-      ]
-        .filter((p) => {
-          if (seenPrev.has(p.value)) return false;
-          seenPrev.add(p.value);
-          return true;
-        })
-        .slice(0, 2);
-      const historyLine =
-        previous.length > 0
-          ? `（此前：${previous
-              .map((p) => `${p.value}，${p.eventTime ?? day(p.updatedAt)}`)
-              .join("；")}）`
-          : "";
-      // 事发时间（用户原话里的时间线索）与登记时间分开标注——模型据此区分
-      // 「事情何时发生」与「什么时候告诉我的」
-      const eventSuffix = f.eventTime ? `，事发 ${f.eventTime}` : "";
-      // 低置信标注（ChatGPT 式 Confidence，2026-10-11）：只标低置信条目，
-      // 提示模型转述时不要把话说满——治「画像精确度/用词准确性」
-      const lowConfidence =
-        f.confidence !== null && f.confidence < 0.6
-          ? "〔置信度低：据你随口提及，转述时不要把话说满〕"
-          : "";
-      // 软抑制（"别再提这个"）：不删数据，只让模型不主动挑起来。
-      // 用户主动问起时仍可正常引用——所以是标记而不是移除。
-      const muted = opts?.suppressedFields?.has(f.field)
-        ? "〔用户要求别再主动提；他问起时才回答〕"
-        : "";
-      const age = relativeAgeLabel(f.updatedAt);
-      const climate = {
-        domain: inferFreshnessDomain(`${f.field}：${f.value}`),
-        seenCount: f.confirmCount,
-        firstSeenAt: f.createdAt,
-      };
-      const staleText = staleRecordHint(f.updatedAt, Date.now(), climate);
-      const stale = staleText ? `〔${staleText}〕` : "";
-      return `- ${f.field}：${f.value}（${updatedAt} 记录${age ? `，${age}` : ""}${eventSuffix}）${stale}${historyLine}${grounded}${lowConfidence}${muted}`;
-    });
-    const pastLines = pastOnly
-      .slice(0, 8)
-      .map(
-        (f) =>
-          `- ${f.field}：〔历史〕${f.value}（${f.eventTime ?? day(f.observedAt)}；当前未知）`,
-      );
-    // 未来态（计划）：永远与现状分行的独立事实类型。pending=还没到点；
-    // lapsed=到点了但没有任何证据 → 只能标"未确认"，不得断言发生。
-    const planLines = plannedFacts
-      .slice(0, 6)
-      .map((p) => {
-        const when = p.validFrom ?? "时点未定";
-        return p.planState === "lapsed"
-          ? `- ${p.field}：〔原计划〕${p.value}（原定 ${when} 起；**未确认是否发生**，除非用户明确说过做到了，不要当成已发生）`
-          : `- ${p.field}：〔计划〕${p.value}（${when} 起；尚未发生，不要当成现状）`;
-      });
-    // 说明行以「（」开头，会被 memory-context-compiler 的 isInstructionLine 全部过滤，
-    // 根本进不了最终 prompt——故只留精简块头。规则移到真正生效的位置：
-    //   · 问一答一 / 称呼用法 / 名字方向 → prompt-assembler.GLOBAL_MEMORY_RULE；
-    //   · 「称呼=X 是你对用户的呼语」随数据行存活 → 下方 FIELD_HINTS。
-    const elidedNotice = renderElidedNotice(elidedCurrent);
-    return [
-      "【用户档案·结构化事实】",
-      ...lines.map((line) =>
-        line.startsWith("- 称呼：") ? `${line}${FIELD_HINTS.称呼}` : line,
-      ),
-      ...pastLines,
-      ...planLines,
-      // 截断可见：显式提示还有未展示的事实，避免模型把「没看到」当成「不存在」
-      ...(elidedNotice ? [elidedNotice] : []),
-    ].join("\n");
   }
 
   /**

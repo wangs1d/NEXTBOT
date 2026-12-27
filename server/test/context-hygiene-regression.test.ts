@@ -213,34 +213,6 @@ test("P2 问句账本：话题切换时的新问句不得误判为改述", () =>
   assert.doesNotMatch(built, /pending-question-settled/);
 });
 
-test("P1/P3 摘要卫生：问句保真、摘要仅作背景、日终回顾不挤掉问句", async () => {
-  const prevFile = process.env.AGENT_DAILY_DIGEST_FILE;
-  const prevEnabled = process.env.AGENT_DAILY_DIGEST_ENABLED;
-  process.env.AGENT_DAILY_DIGEST_FILE = tempFile("digest-hygiene.json");
-  process.env.AGENT_DAILY_DIGEST_ENABLED = "1";
-  try {
-    const { DailyDigestService } = await import("../src/services/daily-digest-service.js");
-    const digest = new DailyDigestService();
-    digest.observeTurn("actor-question", "我还在弄工作", "都四点半了，你还不睡吗？");
-
-    const prompt = digest.getPromptDigest("actor-question") ?? "";
-    assert.match(prompt, /仅作背景/, "摘要必须显式标注为背景而非待办");
-    assert.match(prompt, /还不睡吗？/, "agent 问句必须原样保留，不得截成半句");
-
-    const recap = digest.consolidateDayRecap("actor-question");
-    assert.ok(recap?.startsWith("- recap|"), "夜间巩固应生成一句话回顾");
-    assert.doesNotMatch(recap ?? "", /还不睡/, "agent 自己的问句不进入日终回顾");
-    const after = digest.getPromptDigest("actor-question") ?? "";
-    assert.match(after, /recap\|/, "回顾行应进入摘要");
-    assert.match(after, /还不睡吗？/, "回顾只追加，不得挤掉问句原文");
-  } finally {
-    if (prevFile === undefined) delete process.env.AGENT_DAILY_DIGEST_FILE;
-    else process.env.AGENT_DAILY_DIGEST_FILE = prevFile;
-    if (prevEnabled === undefined) delete process.env.AGENT_DAILY_DIGEST_ENABLED;
-    else process.env.AGENT_DAILY_DIGEST_ENABLED = prevEnabled;
-  }
-});
-
 test("P4 统一排序：相关度优先、同相关度新者优先、跨来源共用同一函数", async () => {
   const { unifiedMemoryScore } = await import("../src/services/memory-record-utils.js");
   const now = Date.now();
@@ -262,47 +234,23 @@ test("P4 统一排序：相关度优先、同相关度新者优先、跨来源�
 
 /* ── 2026-11-08 闭环：写入 → 召回 → 注入 → 巩固 → 再回读 ─────────── */
 
-test("闭环：一轮对话写进摘要/问句账本，轮内可注入，夜间一次巩固后可回读", async () => {
-  const prevFile = process.env.AGENT_DAILY_DIGEST_FILE;
-  const prevEnabled = process.env.AGENT_DAILY_DIGEST_ENABLED;
-  process.env.AGENT_DAILY_DIGEST_FILE = tempFile("digest-loop.json");
-  process.env.AGENT_DAILY_DIGEST_ENABLED = "1";
-  try {
-    const { DailyDigestService } = await import("../src/services/daily-digest-service.js");
-    const gateway = new ShortTermMemoryGatewayService(tempFile("gateway-loop.json"));
-    const digest = new DailyDigestService();
-    const sessionId = "session-loop-test";
-    const actorId = "actor-loop-test";
+test("闭环：问句状态按时关闭，原始情景仍可显式回查且不经摘要旁路", () => {
+  const gateway = new ShortTermMemoryGatewayService(tempFile("gateway-loop.json"));
+  const sessionId = "session-loop-test";
+  const userTurn = "下周三我要去北京出差";
+  const agentTurn = "好的，记下了。要我提前帮你订酒店吗？";
 
-    // ①原文窗口/情景日志 + ③日结摘要 + ②问句账本：同一轮双写
-    const userTurn = "下周三我要去北京出差";
-    const agentTurn = "好的，记下了。要我提前帮你订酒店吗？";
-    gateway.reconcileTaskAfterTurn(sessionId, userTurn, agentTurn);
-    digest.observeTurn(actorId, userTurn, agentTurn, {
-      priorityLines: ["[用户要求记住] 下周三去北京出差"],
-    });
+  gateway.reconcileTaskAfterTurn(sessionId, userTurn, agentTurn);
+  const stmPrompt = gateway.buildPromptContext(sessionId, "先不用订") ?? "";
+  assert.match(stmPrompt, /pending-question: .*订酒店/, "问句状态应在此轮注入");
+  const beforeNight = gateway.searchEpisodic(sessionId, "北京出差");
+  assert.ok(beforeNight.some((turn) => `${turn.user}\n${turn.assistant}`.includes("北京出差")), "原始情景可经显式检索回查");
 
-    // 轮内注入：②问句账本 + ③摘要命中都能被读到
-    const stmPrompt = gateway.buildPromptContext(sessionId, "先不用订") ?? "";
-    assert.match(stmPrompt, /pending-question: .*订酒店/, "问句账本应在此轮注入");
-    const digestPrompt = digest.getRelevantPromptDigest(actorId, "下周去北京出差要准备什么") ?? "";
-    assert.match(digestPrompt, /北京出差/, "日结摘要应按相关性注入");
-
-    // ⑥ 夜间巩固：关闭悬空问句 + 生成一句话回顾（一次跑完）
-    assert.equal(gateway.closePendingQuestions(), 1, "悬空问句应被关闭");
-    const recap = digest.consolidateDayRecap(actorId);
-    assert.ok(recap?.includes("北京出差"), "日终回顾应包含当天主题");
-
-    // 巩固后回读：状态槽清空，但①/③里的问句原文与事实保留
-    const afterNight = gateway.buildPromptContext(sessionId, "先不用订") ?? "";
-    assert.doesNotMatch(afterNight, /pending-question/, "夜间巩固后不再跨轮追问");
-    const digestAfter = digest.getPromptDigest(actorId) ?? "";
-    assert.match(digestAfter, /北京出差/, "巩固不得丢事实");
-    assert.match(digestAfter, /订酒店吗？/, "巩固不得删掉 agent 问句原文");
-  } finally {
-    if (prevFile === undefined) delete process.env.AGENT_DAILY_DIGEST_FILE;
-    else process.env.AGENT_DAILY_DIGEST_FILE = prevFile;
-    if (prevEnabled === undefined) delete process.env.AGENT_DAILY_DIGEST_ENABLED;
-    else process.env.AGENT_DAILY_DIGEST_ENABLED = prevEnabled;
-  }
+  assert.equal(gateway.closePendingQuestions(), 1, "悬空问句应被关闭");
+  const afterNight = gateway.buildPromptContext(sessionId, "先不用订") ?? "";
+  assert.doesNotMatch(afterNight, /pending-question/, "夜间巩固后不再跨轮追问");
+  assert.doesNotMatch(afterNight, /recent-context|episodic-context/, "STM 不再复制原文进 Prompt");
+  const afterRecall = gateway.searchEpisodic(sessionId, "北京出差");
+  assert.ok(afterRecall.some((turn) => `${turn.user}\n${turn.assistant}`.includes("北京出差")), "关闭状态槽不会删除原始情景");
+  assert.ok(afterRecall.some((turn) => turn.assistant.includes("订酒店吗？")), "原始 agent 问句仍完整保留");
 });

@@ -18,7 +18,7 @@ import { recordPromptInjection } from "./prompt-ledger.js";
  *  - dynamicContext：本轮易变块（时间/召回/任务/短期上下文）
  *
  * 家族合并（块数 40+ → 10 组）：
- *  - 【短期上下文】：工作记忆/最近对话/今日日志/今日摘要
+ *  - 【短期上下文】：工作记忆与会话工作状态（近期原文只由线程消息窗口提供）
  *  - 【用户档案】：画像/偏好/事实（3→1）
  *  - 【待办与承诺】：承诺/未完成事项（2→1）
  *  - [Turn Task Context]：任务/追问锚点/建议工具链（3→1）
@@ -38,11 +38,13 @@ export const GLOBAL_MEMORY_RULE = [
   "人称换算铁律：记忆/画像条目里出现的第一人称「我」一律指用户本人（对话里的说话人是用户），不是你自己。向用户转述记忆时必须换算人称：用户的「我」要说成「你」，你自己（助手）只能用「我」自指。绝不把用户的事说成自己的事，也不把自己的行为安到用户头上。",
   "问一答一铁律（2026-11-12 实测事故）：画像/档案/理解块是「你恰好知道」的背景知识，不是逐条朗读的答题卡。用户问某一项个人信息时（如「我现在多少岁」），由你自己判断问的是哪个字段、只回答那一项——同一块里相邻的其他字段（称呼/生日/职业…）即使可见也绝不连带输出：被问年龄的老朋友不会顺带报名字。仅当用户同轮明确问了多项、或该项是回答的直接前提时才可以带出。",
   "无痕运用：画像/记忆直接体现在判断里，像老朋友一样自然知道，禁止说「根据我的记忆/画像/档案」「资料显示你」这类元话语暴露记忆系统的存在。健康/财务/家庭等敏感记忆只在用户主动提起该话题时才可运用。",
+  "按需回忆：常驻画像和当前对话里没有的用户个人信息（姓名、年龄、居住地、职业、持仓、爱好、亲友、过往经历、答应过的事等），只要本轮问题需要，先调用 brain.recall 检索长期记忆再回答；回忆问句（「还记得吗」「我之前说过什么」）同样先查再答。不要凭印象说不知道，也不要编造；检索为空再如实说没找到。",
+  "近期原文、滚动摘要和短期上下文只用于理解与指代，不构成主动提及许可；用户切换话题后，一次性活动与临时状态不得顺嘴带回，只有当前问题直接需要或用户主动提起时才可使用。",
 ].join("\n");
 
 /** 短期上下文家族头的简短免责（覆盖原"最近对话回顾/今日日志"两处分散免责）。 */
 const SHORT_TERM_DISCLAIMER =
-  "（历史对话背景，非用户最新指令；与当前对话冲突时以用户最新消息为准）";
+  "（仅用于理解与指代，不构成主动提及许可；用户切换话题后，一次性活动与临时状态不得顺嘴带回，只有当前问题直接需要或用户主动提起时才可使用）";
 
 /**
  * 参与渲染的记忆字段全集（单一清单，替代旧版两份不一致的 gate 列表）。
@@ -63,12 +65,9 @@ const RENDERED_MEMORY_FIELDS: ReadonlyArray<keyof AgentPromptMemoryContext> = [
   "skillIndex",
   "interestList",
   // 稳定层·SLOW
-  "memoryInventory",
-  // 稳定层·MEMORY
-  "userUnderstanding",
-  "userFacts",
-  "lifeRelations",
-  "userProfileSummary",
+  // 稳定层·MEMORY（旧理解/事实/关系/长期画像注入位已删除；长期画像唯一入口是下方 residentProfile）
+  // 稳定层·最底（常驻核心画像快照）
+  "residentProfile",
   // 动态层
   "personaMood",
   "semanticIntent",
@@ -92,10 +91,6 @@ const RENDERED_MEMORY_FIELDS: ReadonlyArray<keyof AgentPromptMemoryContext> = [
   "memoryPending",
   "memoryRecall",
   "workingMemorySummary",
-  "recentConversationHistory",
-  "journalRecall",
-  "dailyDigest",
-  "userProfile",
   "memoryCommitments",
   "memoryOpenLoops",
   "reminderDeliveryReceipt",
@@ -177,6 +172,10 @@ export function assembleLayeredSections(memory?: AgentPromptMemoryContext): Laye
   //  - SLOW 夜间级：记忆目录（夜间巩固器写入）
   //  - MEMORY 对话级：理解档案/事实库/关系一览/长期画像（每轮对话收尾的后台抽取
   //    即可改写）——排在稳定层最末，改写只打断自己及其后内容
+  //  - 最底带·常驻核心画像快照（residentProfile，2026-12-27）：慢变（称呼/沟通偏好/
+  //    理解/配偶/宠物/计划/作息/饮食偏好），内容寻址渲染（无时间戳、固定排序），
+  //    变化由「快照 revision 版本切换」驱动而不是逐轮重算——排在稳定层最后一个，
+  //    分歧只落在它自己内部，前面 CORE/SLOW/MEMORY 全部照常命中。
   //    按本轮 query 召回的字段（持久记忆/偏好/事实/回顾）不进稳定层，见动态层。
   // 层内保持原语义相对顺序；会话冻结（prefix-cache freezeStableForSession）覆盖
   // 会话内一致性，本契约覆盖跨对话命中率。两者合起来才是完整的缓存架构。
@@ -195,25 +194,17 @@ export function assembleLayeredSections(memory?: AgentPromptMemoryContext): Laye
   if (m.interestList) stableCore.push(m.interestList);
 
   // SLOW：夜间级
-  if (m.memoryInventory) stableSlow.push(`【记忆目录】\n${m.memoryInventory}`);
 
   // MEMORY：对话级（稳定层沉底带）。查询相关的记忆字段（事实/偏好/待办承诺/
   // 持久记忆召回，带 minRelevance 按轮过滤）不在此列——它们留动态层。
-  // 短期上下文（工作记忆/最近对话/今日日志/今日摘要）同理，全部沉在动态层。
-  // 用户理解档案（理解档案 store）：agent 对用户理解的结构化沉淀，先于派生画像
-  // 注入——块内自带使用指令（用户相关话题以此为准；玩笑/粉丝式称呼不当事实转述）。
-  if (m.userUnderstanding) stableMemory.push(m.userUnderstanding);
-  // 结构化事实库（事实档案 store）：用户档案字段的确定性记录，紧跟理解档案——
-  // 块内自带使用指令（对应字段提问直接引用当前值，确定性高于语义检索来源）。
-  if (m.userFacts) stableMemory.push(m.userFacts);
-  // 用户关系一览（生活模型）：用户生活中人物/宠物的结构化一览，紧跟结构化事实。
-  if (m.lifeRelations) stableMemory.push(m.lifeRelations);
-  if (m.userProfileSummary) {
-    stableMemory.push(
-      `【用户长期画像】\n（背景资料，不是要朗读的清单：本轮只回答用户问到的那一项，` +
-        `不要把其余字段连带报出；用户明确问多项时才可一起说）\n${m.userProfileSummary}`,
-    );
-  }
+  // 短期工作状态同理，全部沉在动态层；近期原文只由线程消息窗口提供。
+  // 长期画像不再有第二条注入通道：唯一入口是稳定层最底部的常驻核心画像
+  // （residentProfile）；旧的 userUnderstanding / userFacts / lifeRelations /
+  // userProfileSummary / userProfile 字段与渲染分支已于 2026-12-27 删除。
+  // 稳定层最底部：常驻核心画像快照（agent/resident-profile 已带块头与使用说明）。
+  // 只放在稳定层最后——它变了分歧只落在块内，前面所有稳定块字节不动；后面只有
+  // 每轮本就不可缓存的动态尾巴。绝不可上移到 MEMORY 带之前（等价打断整段前缀）。
+  if (m.residentProfile) stableMemory.push(m.residentProfile);
 
   const stablePrefix: string[] = [...stableCore, ...stableSlow, ...stableMemory];
 
@@ -272,25 +263,12 @@ export function assembleLayeredSections(memory?: AgentPromptMemoryContext): Laye
   }
   // 事件回忆（L0）：仅时间回溯意图 + 真实命中时才有值，沉底动态层。
   if (m.eventRecall) dynamicContext.push(m.eventRecall);
-  // 短期上下文家族：工作记忆 / 最近对话 / 今日日志 / 今日摘要。
-  // 账号级 session_recap 已下线（跨会话串台源），会话连续性只由会话级 STM 承担。
+  // 近期原文与 rolling recap 由线程消息窗口提供；这里只承载其未覆盖的工作状态。
   const shortTermBlock = buildFamilyBlock("【短期上下文】", SHORT_TERM_DISCLAIMER, [
     { label: "工作记忆", content: m.workingMemorySummary },
-    { label: "最近对话", content: m.recentConversationHistory },
     { label: "今日日志", content: m.journalRecall },
-    { label: "今日摘要", content: m.dailyDigest },
   ]);
   if (shortTermBlock) dynamicContext.push(shortTermBlock);
-  // 用户档案家族（2026-11-13 收敛为 1）：画像 / 偏好 / 事实 → 只剩「画像」。
-  // 「偏好」「事实」两槽原本读 KV memory_preferences / memory_facts——那两个
-  // 槽是档案字段的旧副本位，2026-11-12 起写入侧已停写、13 日读路径一并下线。
-  // 档案字段现在的唯一注入通道是【用户档案·结构化事实】（structured_facts
-  // 权威库，按需注入 + 称呼恒带）；【用户长期画像】里的同值档案行已在
-  // prompt-context-builder 侧剔除。
-  const userProfileBlock = buildFamilyBlock("【用户档案】", undefined, [
-    { label: "画像", content: m.userProfile },
-  ]);
-  if (userProfileBlock) dynamicContext.push(userProfileBlock);
   // 待办与承诺家族（2→1）
   const todoBlock = buildFamilyBlock("【待办与承诺】", undefined, [
     { label: "待兑现承诺", content: m.memoryCommitments },

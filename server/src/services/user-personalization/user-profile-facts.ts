@@ -228,3 +228,54 @@ export function buildFactPromptSummary(store: UserFactStore, limit = 10): string
   return `User profile facts:\n${lines.join("\n")}`;
 }
 
+
+/* ── 旧行式事实库退役后保留下来的纯文本归类工具（供夜间提取/偏好触发复用） ── */
+
+export type UserFactKind = "preference" | "identity" | "constraint" | "fact";
+
+function normalizeSubject(text: string): string {
+  return text
+    .trim()
+    .replace(/[\s，。；！？、,.;:!?'""''「」『』（）()\[\]【】~～]/g, "")
+    .slice(0, 12);
+}
+
+/**
+ * 从事实文本提取归一化 subject（冲突归并的 key）。
+ * - preference：取"喜欢/讨厌/习惯"后的宾语（"喜欢简洁的回答" → "简洁的回答"）；
+ * - identity："我是X" → "身份"（身份变化应互相替换）；
+ * - constraint：取"不要/不能/忌"后的宾语；
+ * - fact：居住地/项目/职业归类，其余取归一化文本前 12 字。
+ */
+export function extractFactSubject(kind: UserFactKind, text: string): string {
+  const t = text.trim();
+  if (kind === "preference") {
+    const m = t.match(/(?:喜欢|偏好|不喜欢|讨厌|习惯)(?:上|)?([^，。；！？,.;!?\s]{1,12})/);
+    if (m?.[1]) return normalizeSubject(m[1]);
+    return normalizeSubject(t) || "通用偏好";
+  }
+  if (kind === "identity") {
+    return "身份";
+  }
+  if (kind === "constraint") {
+    const m = t.match(/(?:不要|不能|别|避免|忌|过敏)(?:吃|喝)?([^，。；！？,.;!?\s]{1,12})/);
+    if (m?.[1]) return normalizeSubject(m[1]);
+    return normalizeSubject(t) || "通用约束";
+  }
+  // fact
+  if (/^我是/.test(t)) return "身份";
+  const loc = t.match(/(?:我住在|住在|定居在?)([\u4e00-\u9fa5a-zA-Z]{2,12})/);
+  if (loc?.[1]) return "居住地";
+  if (/(?:我的项目|我在做|我在开发|项目是)/.test(t)) return "项目";
+  if (/(?:我的职业|我的工作是|我在).{0,6}(?:工作|上班)/.test(t)) return "职业";
+  // 亲密关系单值主题（root fix）：「我的老婆是X」「我的未来老婆是X」「X才是正主」
+  // 等表述归一到同一 subject，值变化时 latest-wins 替换，不再按字面各存一条
+  if (
+    /(?:我的|未来的?|自家的)(?:老婆|媳妇|妻子|夫人|爱人|未婚妻|未婚夫|对象|正主|女朋友|女友|男朋友|男友)|(?:老婆|媳妇|妻子|未婚妻|对象|正主)(?:是|叫|才是)/.test(
+      t,
+    )
+  ) {
+    return "配偶/伴侣";
+  }
+  return normalizeSubject(t) || "其他";
+}

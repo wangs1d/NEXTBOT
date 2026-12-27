@@ -14,7 +14,7 @@
  *
  * 全链路零 LLM：正则检测 + 事实库比对 + 效用评估，确定可测。
  */
-import { extractFactSubject } from "../../services/user-fact-store.js";
+import { extractFactSubject } from "../../services/user-personalization/user-profile-facts.js";
 import { deriveNotifyValue } from "../action-utility.js";
 import type { ProactiveProposal, ProposalUtilityMeta } from "../pipeline-types.js";
 

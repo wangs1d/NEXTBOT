@@ -982,6 +982,17 @@ export function registerProfileOverviewRoutes(
             sensitivity: e.sensitivity,
             updatedAt: e.updatedAt,
           }));
+      } else if (components.primary) {
+        const { listPrimaryLifeGraph } = await import("../../memory-primary/legacy-store-facades.js");
+        const graph = listPrimaryLifeGraph(components.primary, actorId);
+        entities = graph.entities.map((e) => ({
+          id: e.id, kind: e.kind, name: e.name, aliases: e.aliases,
+          sensitivity: e.sensitivity, lastSeenAt: e.lastSeenAt, confidence: e.confidence,
+        })) as typeof entities;
+        relations = graph.relations.map((r) => ({
+          id: r.id, kind: r.kind, subKind: r.subKind, to: r.to, intimacy: r.intimacy,
+          status: r.status, sensitivity: r.sensitivity, updatedAt: r.updatedAt,
+        })) as typeof relations;
       }
     } catch {
       /* 记忆系统未启用 → 各分区走空态 */

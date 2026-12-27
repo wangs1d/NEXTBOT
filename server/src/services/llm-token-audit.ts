@@ -77,6 +77,8 @@ export type LlmAuditStage =
   | "soul_store"
   /** 记忆检索精排（agentic-memory/reranker.ts、rerank-cross-encoder.ts，LLM 档） */
   | "memory_rerank"
+/** 记忆检索 Query 改写（memory-primary/query-rewrite.ts） */
+| "memory_query_rewrite"
   /** 记忆联想合成（brain/memory-cognitive/memory-association-synthesizer.ts） */
   | "memory_association"
   /** 睡眠/夜间记忆整理（services/human-like-memory-service.ts 三处） */

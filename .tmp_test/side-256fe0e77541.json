@@ -1,0 +1,56 @@
+{
+  "sessionId": "side:2378709729@qq.com:256fe0e77541",
+  "updatedAt": "2026-12-27T13:22:30.175Z",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Oh.",
+      "__ts": "2026-12-27T13:22:18.405Z",
+      "__clientMessageId": "msg-1798377737655304"
+    },
+    {
+      "role": "assistant",
+      "content": "在呢，大哥。\n这么晚还没睡？",
+      "__presentation": {
+        "text": "在呢，大哥。\n这么晚还没睡？",
+        "bubbles": [
+          {
+            "id": "assistant-msg-1798377737655304",
+            "text": "在呢，大哥。",
+            "order": 1798377738952
+          },
+          {
+            "id": "assistant-msg-1798377737655304-b2",
+            "text": "这么晚还没睡？",
+            "order": 1798377739412
+          }
+        ]
+      }
+    },
+    {
+      "role": "user",
+      "content": "晚吗？你现在看几点？",
+      "__ts": "2026-12-27T13:22:28.907Z",
+      "__clientMessageId": "msg-1798377749057622"
+    },
+    {
+      "role": "assistant",
+      "content": "九点二十二，周日晚上。\n这时间哪算晚，我随口说的。",
+      "__presentation": {
+        "text": "九点二十二，周日晚上。\n这时间哪算晚，我随口说的。",
+        "bubbles": [
+          {
+            "id": "assistant-msg-1798377749057622",
+            "text": "九点二十二，周日晚上。",
+            "order": 1798377749399
+          },
+          {
+            "id": "assistant-msg-1798377749057622-b2",
+            "text": "这时间哪算晚，我随口说的。",
+            "order": 1798377749919
+          }
+        ]
+      }
+    }
+  ]
+}

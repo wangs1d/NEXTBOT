@@ -33,7 +33,6 @@ loadServerEnv();
 import { openAgenticSqlite } from "../src/agentic-memory/sqlite-store.js";
 import { StructuredFactStore } from "../src/agentic-memory/structured-fact-store.js";
 import { UserUnderstandingStore } from "../src/agentic-memory/user-understanding-store.js";
-import { AgenticMemoryFtsStore } from "../src/agentic-memory/fts-store.js";
 import { EventMemoryStore } from "../src/agentic-memory/event-store.js";
 import { formatEventLine } from "../src/agentic-memory/event-recall.js";
 import { compileMemoryContext } from "../src/agent/memory-context-compiler.js";
@@ -315,7 +314,6 @@ async function main(): Promise<void> {
 
   const factsStore = new StructuredFactStore(db);
   const undStore = new UserUnderstandingStore(db);
-  const fts = new AgenticMemoryFtsStore(db);
   // 事件召回取数口与线上一致（recallEvents），这里用同一份副本建 store。
   const events = new EventMemoryStore(db);
 
@@ -473,8 +471,8 @@ async function main(): Promise<void> {
         { onlyMatched: true },
       );
 
-      // 4) 词法通道（FTS）。
-      const ftsHits = fts.search(actorId, probe.query, { context: "main", topK: FTS_TOP_K });
+      // 4) 词法通道（FTS）：2026-12-27 第二套索引退役，诊断口径记 0 命中。
+      const ftsHits: Array<{ content: string }> = [];
       let assistantInTopK = 0;
       for (const hit of ftsHits) {
         ftsCandidateRows += 1;
@@ -642,7 +640,7 @@ async function main(): Promise<void> {
       writeHygiene: {
         episodeDuplicateRate:
           episodeTotal > 0 ? Number(((episodeTotal - episodeUnique) / episodeTotal).toFixed(4)) : 0,
-        ftsRows: fts.stats().rows,
+        ftsRows: 0, // 第二套 FTS 索引已退役
         ftsAssistantShareInTopK:
           ftsCandidateRows > 0 ? Number((ftsAssistantRows / ftsCandidateRows).toFixed(4)) : 0,
         tailFalseInjectionRate: Number((falseTailHits / TAIL_NEGATIVE_QUERIES.length).toFixed(4)),

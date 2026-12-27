@@ -11,14 +11,19 @@ import { dropExpiredCommitmentLines } from "../src/services/memory-record-utils.
 // 存储文件放进系统临时目录，避免测试数据散落到仓库（见项目记忆：测试文件统一管理）
 const storePath = join(mkdtempSync(join(tmpdir(), "memory-slots-")), "test-agent-memory-sync.json");
 
-test("appendMemorySummaryLine 已下线：任何 KV 槽位都不再落行", async () => {
+test("旧摘要写入 API 已删除：KV 不再有摘要槽写入入口", async () => {
   const service = new AgentMemorySyncService(storePath);
 
-  service.appendMemorySummaryLine("actor-1", "user prefers concise answers");
-  service.appendMemorySummaryLine("actor-1", "I will continue following up on this fix");
-  service.appendMemorySummaryLine("actor-1", "my project is a Flutter chat context repair");
-
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(
+    typeof (service as unknown as Record<string, unknown>).appendMemorySummaryLine,
+    "undefined",
+    "no-op 摘要 API 应已删除",
+  );
+  assert.equal(
+    typeof (service as unknown as Record<string, unknown>).replaceSummaryLines,
+    "undefined",
+    "旧摘要替换 API 应已删除",
+  );
 
   const { entries } = service.getSnapshot("actor-1", [
     "memory_summary",
@@ -27,7 +32,6 @@ test("appendMemorySummaryLine 已下线：任何 KV 槽位都不再落行", asyn
     "memory_facts",
     "session_recap",
   ]);
-
   for (const key of Object.keys(entries)) {
     assert.equal(entries[key], undefined, `${key} 不应再有写入者`);
   }

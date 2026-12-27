@@ -217,7 +217,6 @@ import { attachTravelBriefCard, resolveTravelReceipt } from "./deterministic-car
 import { TASK_PLANE_FALLBACK_BUDGET } from "../agent/task-router.js";
 import { isActionableTaskRequest } from "../agent/task-intent.js";
 import { isDirectCurrentTimeQuestion, isMediaOnlyRequest, type TravelPlanRequest } from "../agent/realtime-search-query.js";
-import { assessSearchNeed, buildPresearchQuery, formatFreshEvidence, shouldPreSearch } from "../agent/search-need-signal.js";
 import { needsToolChoiceRequired } from "../gateway/forced-tool.js";
 import { buildCurrentTimePrompt } from "../agent/prompt-builder.js";
 import {
@@ -943,15 +942,6 @@ export class AgentCore {
     let cognitiveWorkingMemorySummary = "";
     /** cognize 阶段 1 情绪向量（透出给 runStandardLlmPath → promptContext.memory.emotionState） */
     let cognitiveEmotion: import("../brain/types.js").EmotionVector | null = null;
-    /** 深度优化：用户画像（来自 OnlineLearningCortex），注入 prompt 让 LLM 感知用户偏好/习惯/否定模式 */
-    let cognitiveUserPattern: {
-      topics: string[];
-      preferredToolDomain?: string;
-      negativeFeedbackCount: number;
-      learningActive?: boolean;
-    } | undefined;
-    /** 深度优化：工具规划链（来自 ToolPlanningCortex），约束 LLM 工具选择顺序和范围 */
-    let cognitiveToolPlan: import("../brain/tool-planning-cortex.js").ToolPlan | undefined;
     // 阶段计时（2026-09-28 延迟诊断配套，见下方 routed 分支内赋值与 preMain 汇总日志）
     let turnT0 = 0;
     let turnRouteDone = 0;
@@ -1013,7 +1003,6 @@ export class AgentCore {
       // 少一次同 key 并发调用，主回复首字节平均提前 0.9~3s。
 
       // 去路由化后 rule/brain 分类仅保留为诊断日志，不再参与门控。
-      const light = this.brainCenter.routeLight(text);
       const shouldGoTaskPlane = route.plane === "task";
 
       let brainCognition: import("../brain/types.js").CognitiveResult | null = null;
@@ -1052,7 +1041,6 @@ export class AgentCore {
         ...route,
         reasons: [
           ...route.reasons,
-          `rule=${light.mode}@${light.confidence.toFixed(2)}`,
           ...(brainCognition ? [`brain=${brainCognition.route.mode}:${brainCognition.rationale}`] : []),
           ...(shouldGoTaskPlane ? ["task_plane_background_executor"] : []),
         ],
@@ -1065,8 +1053,6 @@ export class AgentCore {
       cognitiveRecallPlan = brainCognition?.recallPlan;
       cognitiveWorkingMemorySummary = brainCognition?.workingMemorySummary ?? "";
       cognitiveEmotion = brainCognition?.emotion ?? null;
-      cognitiveUserPattern = this.brainCenter?.getOnlineLearningCortex()?.getProfile(actorId) ?? undefined;
-      cognitiveToolPlan = brainCognition?.toolPlan;
     } else {
       // === 降级：原切片路径（BRAIN_CENTER_ENABLED=0 时）===
       // 情绪推断已下线（2026-11-01 提速）：理由同上，主模型看上下文即可。
@@ -1161,9 +1147,11 @@ export class AgentCore {
     // 抑制长期记忆召回，避免把旧话题/跨会话记忆注入当前新话题（串台根治）。
     // 仅抑制长期记忆（narrativeRecall），当前会话的【最近对话回顾】/STM 上下文仍正常注入。
     //
-    // v3 记忆架构读路径（2026-10-22 管道拆除）：长期记忆进上下文只走两条有意路径——
-    //   1. 画像层速览常驻（结构化事实块无条件注入，prompt-context-builder）；
-    //   2. brain.recall 工具按需检索（对话面常驻，模型自主决定何时查记忆）。
+    // v3 记忆架构读路径（2026-10-22 管道拆除，2026-12-27 对齐 Muse 式按需召回）：
+    // 长期记忆进上下文只走两条有意路径——
+    //   1. 常驻核心画像快照（residentProfile，稳定层最底部，慢变，无每轮检索开销）；
+    //   2. brain.recall 工具按需检索（对话面常驻，模型在需要用户记忆时主动调用）。
+    // 主循环不在首字前做每轮动态召回 / LLM 查询改写 / LLM 精排——闲聊轮零召回开销。
     // 原 recallGate / suppressNarrativeRecall / semanticRecallHit 三个恒定门控变量
     // （v3 起即硬编码 trigger:false / true / false）连同下游恒空分支已删除：
     //   - narrativeRecall / recentConversationHistory：恒 undefined（主循环不再生产，
@@ -1205,7 +1193,9 @@ export class AgentCore {
         this.resolveUserLocationForPrompt(actorId, opts),
       );
 
-    const [narrativeRecall, workingMemorySummary, recentConversationHistory, userLocation, personalization] =
+    // 近期对话只有原始线程这一份权威来源：recentConversationHistory 通道已随 v3 拆除，
+    // 本次把残留的恒 undefined 占位一并删除（BrainCenter 内部仍用它做召回 query 扩展/意识推断）。
+    const [narrativeRecall, workingMemorySummary, userLocation, personalization] =
       route.plane === "chat"
       ? await Promise.all([
           // 对话面记忆注入（v3）：主循环恒 undefined；cognize 召回结果经
@@ -1213,8 +1203,6 @@ export class AgentCore {
           Promise.resolve(undefined) as Promise<string | undefined>,
           // 工作记忆摘要独立透传（不再拼入 narrativeRecall）
           Promise.resolve(cognitiveWorkingMemorySummary || undefined),
-          // 跨会话待办衔接块（v3 起恒 undefined，见上注释）
-          Promise.resolve(undefined) as Promise<string | undefined>,
           // 2026-09-05：对话面也注入位置背景（纯缓存/按需 RPC，零 LLM）
           ctxTiming("userLocation", resolveLocationForPrompt()),
           // 2026-09-29 画像接通对话面：chat 面注入文件画像（轻量切片零副作用；
@@ -1229,7 +1217,6 @@ export class AgentCore {
           // 任务面同 v3 语义：主循环不擅自注入长期记忆
           Promise.resolve(undefined) as Promise<string | undefined>,
           Promise.resolve(cognitiveWorkingMemorySummary || undefined),
-          Promise.resolve(undefined) as Promise<string | undefined>,
           // 2026-09-05：每轮无条件注入（缓存/按需 RPC，零 LLM；措辞层已禁止反问）
           resolveLocationForPrompt(),
           this.userPersonalizationService?.getPromptSlice(actorId, text) ?? Promise.resolve({}),
@@ -1265,7 +1252,6 @@ export class AgentCore {
       sessionId,
       shortTermTurn,
       workingMemorySummary,
-      recentConversationHistory,
     );
 
     try {
@@ -1309,14 +1295,11 @@ if (route.plane === "task") {
             route,
             narrativeRecall: enrichedNarrativeRecall,
             workingMemorySummary,
-            recentConversationHistory,
             userLocation,
             personalization,
             shortTermTurn,
             orchestrateToolCtx: orchestrateOpts,
             cognitiveEmotion,
-            cognitiveUserPattern,
-            cognitiveToolPlan,
           });
           if (dispatchedTaskId) {
             this.turnLifecycle.finalizeTurn({
@@ -1335,15 +1318,12 @@ if (route.plane === "task") {
         const complexResult = await this.launchComplexBackgroundTask(actorId, text, opts, {
           narrativeRecall: enrichedNarrativeRecall,
           workingMemorySummary,
-          recentConversationHistory,
           userLocation,
           personalization,
           orchestrateOpts,
           sessionId,
           shortTermTurn,
           cognitiveEmotion,
-          cognitiveUserPattern,
-          cognitiveToolPlan,
           turnPlan: { budget: route.budget, capabilities: route.capabilities, tier: route.tier },
           webSearchForbidden,
         });
@@ -1362,7 +1342,6 @@ if (route.plane === "task") {
       result = await this.runStandardLlmPath(actorId, text, "chat", opts, {
         narrativeRecall: enrichedNarrativeRecall,
         workingMemorySummary,
-        recentConversationHistory,
         userLocation,
         personalization,
         orchestrateToolCtx: orchestrateOpts,
@@ -1370,8 +1349,6 @@ if (route.plane === "task") {
         shortTermTurn,
         recallPlan: cognitiveRecallPlan,
         cognitiveEmotion,
-        cognitiveUserPattern,
-        cognitiveToolPlan,
         referentLines,
         webSearchForbidden,
         forcedSkills: opts?.forcedSkills,
@@ -1419,15 +1396,12 @@ if (route.plane === "task") {
           return await this.runStandardLlmPath(actorId, text, "chat", opts, {
             narrativeRecall: enrichedNarrativeRecall,
             workingMemorySummary,
-            recentConversationHistory,
             userLocation,
             personalization,
             orchestrateToolCtx: orchestrateOpts,
             sessionId,
             shortTermTurn,
             recallPlan: cognitiveRecallPlan,
-            cognitiveUserPattern,
-            cognitiveToolPlan,
             referentLines,
             forcedSkills: opts?.forcedSkills,
           });
@@ -1638,7 +1612,9 @@ if (route.plane === "task") {
       { tool: reply.toolName, args: reply.toolInput },
       { actorId, sessionId: opts?.sessionId ?? actorId },
     );
-    if (brainSafety && !brainSafety.allowed) {
+    // 聊天/回复工具链的单一权限权威是出口策略：Brain 只保留绝对拒绝（deny），
+    // require_approval 交给 EgressPolicy 决定（自带确认放行 / 生成确认卡 / 已授权放行）。
+    if (brainSafety && brainSafety.severity === "denied") {
       return {
         ok: false,
         result: {
@@ -1801,7 +1777,6 @@ if (route.plane === "task") {
     sessionId: string,
     shortTermTurn: ShortTermTurnContext,
     workingMemorySummary: string | undefined,
-    recentConversationHistory: string | undefined,
   ) {
     const onBatchFromCaller = opts?.onToolLoopAfterBatch;
 
@@ -1820,7 +1795,6 @@ if (route.plane === "task") {
       interruptedContext: opts?.interruptedContext,
       narrativeRecall,
       workingMemorySummary,
-      recentConversationHistory,
       personalization,
       // 恒 undefined（recallGate 管道已于 2026-10-22 拆除）：KV 长期字段注入与否
       // 由 prompt-context-builder 的 longTermEnabled 决定，长期检索统一走 brain.recall。
@@ -1828,20 +1802,6 @@ if (route.plane === "task") {
       onAgentStatusLine: opts?.onAgentPhaseStatus,
       onToolExecuted: (info: ToolExecutedInfo) => {
         opts?.onExternalToolExecuted?.(info);
-        // 失败时自我学习闭环：把工具调用结果（含失败）写入 selfLearning
-        // → DMN 周期扫描时即可读到失败轨迹 → 触发 proposeEvolution 生成进化提案
-        this.brainCenter?.recordToolInteraction({
-          actorId,
-          sessionId,
-          userRequest: userText,
-          attemptedTools: [info.toolName],
-          success: info.ok,
-          errorMessage: info.ok
-            ? undefined
-            : typeof info.result?.error === "string"
-              ? String(info.result.error).slice(0, 200)
-              : undefined,
-        });
       },
       onToolLoopAfterBatch: onBatchFromCaller,
       // 记忆架构重构：thread 消息数透传给 prompt 装配层（长期快照注入门控用）
@@ -1865,20 +1825,12 @@ if (route.plane === "task") {
     ctx: {
       narrativeRecall?: string;
       workingMemorySummary?: string;
-      recentConversationHistory?: string;
       userLocation?: string;
       orchestrateOpts: ReturnType<AgentCore["buildOrchestrateOpts"]>;
       personalization: PersonalizationPromptSlice;
       sessionId: string;
       shortTermTurn: ShortTermTurnContext;
       cognitiveEmotion?: import("../brain/types.js").EmotionVector | null;
-      cognitiveUserPattern?: {
-        topics: string[];
-        preferredToolDomain?: string;
-        negativeFeedbackCount: number;
-        learningActive?: boolean;
-      };
-      cognitiveToolPlan?: import("../brain/tool-planning-cortex.js").ToolPlan;
       /** 路由层 TurnPlan：任务面预算/能力/档位 */
       turnPlan?: { budget: number; capabilities: string[]; tier: string };
       /** 路由意图标签（透传给执行层，前置检索/误判转任务共用） */
@@ -1929,15 +1881,12 @@ if (route.plane === "task") {
           const result = await this.runStandardLlmPath(actorId, text, "task", bgOpts, {
             narrativeRecall: ctx.narrativeRecall,
             workingMemorySummary: ctx.workingMemorySummary,
-            recentConversationHistory: ctx.recentConversationHistory,
             userLocation: ctx.userLocation,
             orchestrateToolCtx: ctx.orchestrateOpts,
             personalization: ctx.personalization ?? {},
             sessionId: ctx.sessionId,
             shortTermTurn: ctx.shortTermTurn,
             cognitiveEmotion: ctx.cognitiveEmotion,
-            cognitiveUserPattern: ctx.cognitiveUserPattern,
-            cognitiveToolPlan: ctx.cognitiveToolPlan,
             turnPlan: ctx.turnPlan,
             taskHubTaskId: taskId,
           });
@@ -1968,6 +1917,27 @@ if (route.plane === "task") {
     });
   }
 
+  /**
+   * 确认卡批准后的动作续跑入口（2026-12-25）：出口策略确认卡点了「批准」，
+   * 由收件箱服务调用这里按原工具+参数执行一次（source=approval_card，脑内安全门
+   * 只保留 deny，出口策略凭已签发的一次性 grant 放行）。
+   */
+  async executeApprovedEgressAction(input: {
+    actorId: string;
+    sessionId?: string;
+    tool: string;
+    args?: Record<string, unknown>;
+  }): Promise<{ ok: boolean; result: Record<string, unknown> }> {
+    const ctx = this.toolContextFactory.create({
+      actorId: input.actorId,
+      userId: input.actorId,
+      sessionId: input.sessionId ?? input.actorId,
+      source: "approval_card",
+      userText: "用户已在确认卡中批准执行",
+    });
+    return ctx.executeTool(input.tool, input.args ?? {});
+  }
+
   private async runStandardLlmPath(
     actorId: string,
     text: string,
@@ -1978,8 +1948,6 @@ if (route.plane === "task") {
       recallPlan?: MemoryRecallPlan;
       /** 当前工作记忆摘要（独立块注入，不再拼入 narrativeRecall） */
       workingMemorySummary?: string;
-      /** 最近对话回顾（独立块注入，thread 较短时填充） */
-      recentConversationHistory?: string;
       userLocation?: string;
       /** 后台派发路径（dispatchBackgroundTask）可不传：执行层逐项可选化 */
       orchestrateToolCtx?: ReturnType<AgentCore["buildOrchestrateOpts"]>;
@@ -1992,15 +1960,6 @@ if (route.plane === "task") {
        * 缺失（无 BrainCenter / cognize 未跑）时跳过注入。
        */
       cognitiveEmotion?: import("../brain/types.js").EmotionVector | null;
-      /** 深度优化：用户画像，注入 prompt 让 LLM 感知用户偏好/习惯/否定模式 */
-      cognitiveUserPattern?: {
-        topics: string[];
-        preferredToolDomain?: string;
-        negativeFeedbackCount: number;
-        learningActive?: boolean;
-      };
-      /** 深度优化：工具规划链（来自 ToolPlanningCortex），约束 LLM 工具选择顺序和范围 */
-      cognitiveToolPlan?: import("../brain/tool-planning-cortex.js").ToolPlan;
       /** 路由层 TurnPlan：任务面预算/能力/档位（对话面不传） */
       turnPlan?: { budget: number; capabilities: string[]; tier: string };
       /** TaskHub 任务记录 id（任务面传入，用于进度摘要回写） */
@@ -2292,18 +2251,18 @@ if (route.plane === "task") {
         // 由模型自然收尾（见 openai-compatible-tool-loop 的终止契约）。
       };
     };
-    // 画像 query 相关性召回预取（2026-11-12 按需注入根修）：embed 调用是异步的，
-    // 而 promptContextBuilder.build() 是同步链——在进入 build 前把本轮 query 的
-    // 画像语义候选随本次请求传入 build，避免 actor 级邮箱串会话。失败时退化
-    // 为字段直达；预取有时限，不把向量服务的长超时传给消息管线。
+    // 长期记忆按需召回（Muse 式：常驻核心画像 + 模型按需调 brain.recall）：
+    // 首字前不再做全量动态召回/LLM 改写/LLM 精排——闲聊和普通轮零召回开销；
+    // 用户问到画像/当前对话之外的个人记忆时，由模型在工具循环里调 brain.recall。
+    // 联网检索同理（模型自决 search_web/web_search），不做确定性词表预检索。
+    // 本地时钟问句只走本地时钟证据，绝不入搜索引擎（2026-10-11 快照事故口径不变）。
+    const directClockQuestion = isDirectCurrentTimeQuestion(text);
     const routeDecision = opts?.routeDecision ? await opts.routeDecision : undefined;
     const recallPlan = ctx.recallPlan ?? planMemoryRecall({
       text,
       threadMessageCount: ctx.orchestrateToolCtx?.threadMessageCount,
       understanding: routeDecision?.understanding,
     });
-    const { prefetchProfileContext } = await import("../brain/profile-context-recall.js");
-    const profileRecall = await prefetchProfileContext(actorId, text, ctx.sessionId);
     const baseStreamOpts = this.isChatMode(mode)
       ? ({
           ...(this.promptContextBuilder.build({
@@ -2312,17 +2271,13 @@ if (route.plane === "task") {
             userText: text,
             understanding: routeDecision?.understanding,
             recallPlan,
-            profileRecall,
             threadMessageCount: ctx.orchestrateToolCtx?.threadMessageCount,
             narrativeRecall: ctx.narrativeRecall,
             workingMemorySummary: ctx.workingMemorySummary,
-            recentConversationHistory: ctx.recentConversationHistory,
             interruptedContext: opts?.interruptedContext,
             userLocation: ctx.userLocation,
             deviceClass: opts?.deviceClass,
             personalization: ctx.personalization ?? {},
-            userPattern: ctx.cognitiveUserPattern,
-            toolPlan: ctx.cognitiveToolPlan,
             // 单一调用点在对话面分支（isChatMode），plane 固定 chat：
             // 顺嘴搭车块按轮面门控只进对话面
             plane: "chat",
@@ -2360,18 +2315,14 @@ if (route.plane === "task") {
             userText: text,
             understanding: routeDecision?.understanding,
             recallPlan,
-            profileRecall,
             threadMessageCount: ctx.orchestrateToolCtx?.threadMessageCount,
             narrativeRecall: ctx.narrativeRecall,
             workingMemorySummary: ctx.workingMemorySummary,
-            recentConversationHistory: ctx.recentConversationHistory,
             interruptedContext: opts?.interruptedContext,
             userLocation: ctx.userLocation,
             deviceClass: opts?.deviceClass,
             personalization: ctx.personalization ?? {},
             onToolLoopAfterBatch: onBatchFromCaller,
-            userPattern: ctx.cognitiveUserPattern,
-            toolPlan: ctx.cognitiveToolPlan,
             forcedSkills: ctx.forcedSkills,
           }) ?? {}),
           toolExposureProfile,
@@ -2394,10 +2345,11 @@ if (route.plane === "task") {
     // 搜索词「当前北京时间」走网页搜索，搜回来的是网页快照里爬取时刻的旧时间，
     // 模型照抄快照答了「2026-05-08 周五 17:22」（真实日期 2026-10-11，差 5 个月）。
     // 时间是确定性事实，证据源是**本地时钟**，绝不入搜索引擎。
-    const directClockQuestion = isDirectCurrentTimeQuestion(text);
     // 去路由化（2026-10-21）：前置网页/投机检索整体退役，证据只剩本地时钟一条
     // （时间是确定性事实，绝不入搜索引擎）。网页与媒体检索全部交给模型按需调用
     // search_* 工具，媒体轮的证据源只有 search_images 的真实结果。
+    // 2026-12-27：确定性词表预检索（search-need-signal）整条拆除——把「要不要搜」
+    // 还给模型判断，避免词表漏判/误判（如把认字问句当外部事实去搜）阻塞首字。
     if (!ctx.webSearchForbidden && directClockQuestion) {
       const evidence = this.buildClockEvidence(actorId, baseStreamOpts.promptContext?.memory?.currentTime);
       if (evidence) {
@@ -2406,30 +2358,6 @@ if (route.plane === "task") {
           memory.webEvidence = evidence;
           evidenceInjected = true;
           console.info(`[AgentCore] 本地时钟证据已注入（source=clock_local）：${text.slice(0, 40)}`);
-        }
-      }
-    }
-    // ── 联网需求判定 → 前置检索（2026-12-02 复活，2026-12-17 归一为单一分类器）──
-    // 当年（2026-10-21）退役的三个理由已逐一解除：
-    //   1. 投机证据质量差（query=用户原话、每轮都搜）→ 现在只在确定性分类器
-    //      （search-need-signal：本地工具/时间问句硬排除 → 显式查词/时效词表/
-    //      事实问句）命中的轮触发，runFreshEvidenceSearch 带「原词 + 最新」双查询；
-    //   2. 时间快照事故 → directClockQuestion 分支走本地时钟，本分支排除时间问句；
-    //   3. 「教模型搜索是系统的事」→ 只对判定需要检索的轮注入，闲聊不灌条目。
-    // 对齐 ChatGPT 产品层的主流结构：前置分类器 → 命中即自动检索 → 证据注入，
-    // 检索行为不依赖模型没有被训练过的自决能力。评测：scripts/eval-search-trigger.ts
-    // （应搜样本召回 20%→100%，闲聊/本地工具误搜 0，证据块约 1K tokens、搜索约 1.5s）。
-    if (shouldPreSearch(text, { webSearchForbidden: ctx.webSearchForbidden, directClockQuestion })) {
-      // 查询词经确定性瘦身：去对话引导前缀、截搜索友好长度。
-      const need = assessSearchNeed(text);
-      const presearchQuery = buildPresearchQuery(text) ?? text;
-      const evidence = await this.runFreshEvidenceSearch(presearchQuery);
-      if (evidence) {
-        const memory = (baseStreamOpts.promptContext ??= {}).memory;
-        if (memory) {
-          memory.webEvidence = evidence;
-          evidenceInjected = true;
-          console.info(`[AgentCore] 预检索证据已注入（source=${need.reason}）：${text.slice(0, 40)}`);
         }
       }
     }
@@ -2471,10 +2399,9 @@ if (route.plane === "task") {
     // 人格：正文块（soul-store 唯一出口）常驻稳定层，mood 动态块每轮只出一个。
     if (memoryBeforeSanitize) {
       const personaTier = resolveRelationshipTier(ctx.personalization?.rapport);
-      // 称呼从结构化事实块取（unified-extractor facts.称呼）
-      const aliasMatch = /称呼[：:]\s*([^\s，。；、|]{1,10})/.exec(
-        memoryBeforeSanitize.userFacts ?? "",
-      );
+      // 称呼从主库事实取（唯一权威源；旧的 memory.userFacts 注入块已删除）
+      const { getMemoryComponents } = await import("../agentic-memory/index.js");
+      const alias = getMemoryComponents().factStore?.getFact(actorId, "称呼")?.value?.trim();
       // 名字自我认知：agent.update_identity 写入的 agent.name KV 不在 memoryKeys 配置内，定点拉取
       const identity = parseAgentIdentityKv(
         this.agentMemorySyncService?.getSnapshot(actorId, [AGENT_NAME_KV_KEY]).entries[
@@ -2483,7 +2410,7 @@ if (route.plane === "task") {
       );
       const persona = buildPersonaPrompt({
         actorId,
-        userAlias: aliasMatch?.[1],
+        userAlias: alias || undefined,
         identityLine: identity ? buildIdentityNameLine(identity) : undefined,
         selfName: identity?.displayName,
       });
@@ -2938,37 +2865,7 @@ if (route.plane === "task") {
     ].join("\n");
   }
 
-  private async runFreshEvidenceSearch(query: string): Promise<string | null> {
-    if (!this.toolRegistry) return null;
-    try {
-      // 双查询并行：原词 + 时效变体（realtime 场景对「最新」敏感，搜索引擎的
-      // 时效排序依赖查询词里的时间词）。合并时时效变体结果优先。
-      // 超时可配（AGENT_PRESEARCH_TIMEOUT_MS，默认 9s）：预检索串在首字延迟前，
-      // 真机感觉明显时可压到 5s——失败路径是静默回退模型自决，不会断流。
-      const presearchTimeoutMs = (() => {
-        const raw = Number.parseInt(process.env.AGENT_PRESEARCH_TIMEOUT_MS?.trim() ?? "", 10);
-        return Number.isFinite(raw) && raw >= 2_000 ? raw : 9_000;
-      })();
-      const runSearch = (q: string) =>
-        Promise.race([
-          this.toolRegistry.execute("search_web", { query: q, limit: 8 }, {
-            actorId: "fresh-evidence",
-          } as never),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), presearchTimeoutMs)),
-        ]);
-      const [base, recency] = await Promise.all([runSearch(query), runSearch(`${query} 最新`)]);
-      const collect = (r: { ok: boolean; result: Record<string, unknown> } | null) =>
-        r?.ok && Array.isArray((r.result as { items?: unknown[] }).items)
-          ? (r.result as { items: Array<Record<string, unknown>> }).items
-          : [];
-      // 排版出口唯一：与评测台架（scripts/eval-search-trigger.ts）共用同一份文本
-      return formatFreshEvidence(query, [...collect(recency), ...collect(base)], { limit: 8 });
-    } catch (err) {
-      console.log(`[AgentCore] 前置检索失败（忽略，回退模型自决）: ${err instanceof Error ? err.message : err}`);
-      return null;
-    }
-  }
-
+  
 
   /**
    * 前后台架构：派发后台任务（2026-09-05）。
@@ -3104,19 +3001,11 @@ if (route.plane === "task") {
       route?: RouteDecision;
       narrativeRecall?: string;
       workingMemorySummary?: string;
-      recentConversationHistory?: string;
       userLocation?: string;
       personalization?: PersonalizationPromptSlice;
       shortTermTurn?: ShortTermTurnContext;
       orchestrateToolCtx?: ReturnType<AgentCore["buildOrchestrateOpts"]>;
       cognitiveEmotion?: import("../brain/types.js").EmotionVector | null;
-      cognitiveUserPattern?: {
-        topics: string[];
-        preferredToolDomain?: string;
-        negativeFeedbackCount: number;
-        learningActive?: boolean;
-      };
-      cognitiveToolPlan?: import("../brain/tool-planning-cortex.js").ToolPlan;
       /**
        * 自动重跑代数（2026-09-23 重启恢复）：restart-recovery 重派被打断任务时
        * 传入（上一代 +1），TaskHub 台账据此累计，达上限不再自动重跑。
@@ -3239,7 +3128,10 @@ if (route.plane === "task") {
                 toolCalls: [],
                 source: "task_plane",
                 ...expandEnvelopeToDoneFields(taskEnvelope),
-                renderEnvelope: compactEnvelopeForWire(taskEnvelope),
+                // 零块信封不上 wire（2026-12-25）：与 buildDoneFrame 同一口径
+                ...(taskEnvelope.blocks.length > 0
+                  ? { renderEnvelope: compactEnvelopeForWire(taskEnvelope) }
+                  : {}),
               },
             }),
           ) ?? false;
@@ -3286,16 +3178,11 @@ if (route.plane === "task") {
       const carriedTurnCtx = {
         ...(input.narrativeRecall ? { narrativeRecall: input.narrativeRecall } : {}),
         ...(input.workingMemorySummary ? { workingMemorySummary: input.workingMemorySummary } : {}),
-        ...(input.recentConversationHistory
-          ? { recentConversationHistory: input.recentConversationHistory }
-          : {}),
         ...(input.userLocation ? { userLocation: input.userLocation } : {}),
         ...(input.personalization ? { personalization: input.personalization } : {}),
         ...(input.shortTermTurn ? { shortTermTurn: input.shortTermTurn } : {}),
         ...(input.orchestrateToolCtx ? { orchestrateToolCtx: input.orchestrateToolCtx } : {}),
         ...(input.cognitiveEmotion ? { cognitiveEmotion: input.cognitiveEmotion } : {}),
-        ...(input.cognitiveUserPattern ? { cognitiveUserPattern: input.cognitiveUserPattern } : {}),
-        ...(input.cognitiveToolPlan ? { cognitiveToolPlan: input.cognitiveToolPlan } : {}),
       };
       /** 媒体结果捕获：search_images/search_videos 结果随任务结果消息投递 mediaCards。 */
       const capturedMedia: Array<{ toolName: string; result: Record<string, unknown> }> = [];

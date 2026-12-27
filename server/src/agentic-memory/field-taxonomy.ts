@@ -21,6 +21,7 @@ export const PROFILE_TAGS = [
   "goals", // 在办：进行中目标/盯梢/当前任务
   "health", // 健康：经期/用药/体检（敏感类，注入需用户主动提起）
   "spending", // 消费：预算/常购/订阅
+  "finance", // 财务资产：持仓/股票/基金/理财/收入等（敏感类，仅用户主动问起时召回）
   "note", // 杂记：未归类（兜底）
 ] as const;
 
@@ -40,6 +41,8 @@ const FIELD_RULES: Array<{ tag: ProfileTag; re: RegExp }> = [
   { tag: "comms", re: /(沟通|语气|称呼习惯|叫我|说话方式|详细度|废话|直说|称呼偏好)/ },
   // spending：消费
   { tag: "spending", re: /(预算|常购|订阅|会员|月卡|花销|消费|账单|信用卡|花呗|白条)/ },
+  // finance：资产/投资类（持仓、股票、基金、理财、收入、存款…），与消费区分开，敏感召回走意图策略
+  { tag: "finance", re: /(持仓|重仓|仓位|持股|股票|基金|理财|投资|证券|账户资产|总资产|资产|存款|储蓄|负债|贷款|房贷|车贷|收入|工资|薪资|年薪|年终奖|公积金|社保)/ },
   // goals：在办（结构性字段由 goal-board 承载，这里兜画像文本里的"正在赶/在做"）
   { tag: "goals", re: /(正在赶|在做|在办|盯|进行中|当前任务|deadline|截止)/ },
   // preference：口味/品牌/兴趣
@@ -88,5 +91,9 @@ export const TAG_LABELS: Record<ProfileTag, string> = {
   goals: "在办",
   health: "健康",
   spending: "消费",
+  finance: "财务资产",
   note: "杂记",
 };
+
+/** 敏感类：自动注入 prompt 时不得随语义相似度顺带泄露，必须由用户本轮明确问起该类槽位（意图策略）才放行。 */
+export const SENSITIVE_PROFILE_TAGS: ReadonlySet<ProfileTag> = new Set<ProfileTag>(["health", "finance"]);

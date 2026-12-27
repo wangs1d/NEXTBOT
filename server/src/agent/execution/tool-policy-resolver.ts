@@ -1,54 +1,23 @@
-import type { BrainCenter } from "../../brain/index.js";
 import type { AgentStreamOptions } from "../../external-model/types.js";
 import type { LlmExecutionMode } from "../task-router.js";
+import type { BrainCenter } from "../../brain/index.js";
 
 export type ToolPolicyResolverDeps = {
-  getBrainCenter: () => BrainCenter | null;
+  getBrainCenter?: () => BrainCenter | null;
 };
 
 export class ToolPolicyResolver {
-  constructor(private readonly deps: ToolPolicyResolverDeps) {}
+  constructor(_deps: ToolPolicyResolverDeps = {}) {}
 
   resolveExposureProfile(mode: LlmExecutionMode): AgentStreamOptions["toolExposureProfile"] {
     return mode === "task" ? "delegate" : "contextual";
   }
 
-  resolveRankingHint(actorId: string): AgentStreamOptions["toolRankingHint"] {
-    // 2026-10-22：EvolutionLoopService（evolution_profile 工具排序画像）已删除——
-    // 主对话面被 stabilizeToolOrderForSession 会话冻结中和，数据全是测试灌水。
-    // 排序提示只剩 cautiousNamespaces（高危工具降权，源自记忆皮层 belief 快照）。
-    const cautiousNamespaces = this.resolveCautiousNamespaces(actorId);
-    if (cautiousNamespaces.length === 0) return undefined;
-    return { cautiousNamespaces };
-  }
-
-  private resolveCautiousNamespaces(actorId: string): string[] {
-    const snapshot = this.deps.getBrainCenter()?.getLearningSnapshot(actorId);
-    if (!snapshot) return [];
-
-    const namespaces = new Set<string>();
-    for (const belief of snapshot.beliefs) {
-      if (belief.status === "deprecated") continue;
-      if (belief.failureCount <= belief.successCount) continue;
-      if (!/tool|using|risky|failed|failure/i.test(belief.claim)) continue;
-
-      const match = belief.claim.match(/\busing\s+(.+?)\s+is\s+risky\b/i);
-      const rawTools = match?.[1] ?? "";
-      for (const toolName of rawTools.split(",")) {
-        const namespace = this.pickNamespace(toolName.trim());
-        if (namespace) namespaces.add(namespace);
-      }
-      if (namespaces.size >= 4) break;
-    }
-    return [...namespaces];
-  }
-
-  private pickNamespace(toolName: string): string | null {
-    if (!toolName) return null;
-    const dotIndex = toolName.indexOf(".");
-    if (dotIndex > 0) return toolName.slice(0, dotIndex);
-    const underscoreIndex = toolName.indexOf("_");
-    if (underscoreIndex > 0) return toolName.slice(0, underscoreIndex);
-    return toolName === "unknown" ? null : "misc";
+  /**
+   * 工具排序提示：原实现依赖 MemoryCortex 的 experience-learning belief 快照，
+   * 该链路（旧记忆皮层）已于 2026-12-27 删除；当前不再做工具降权。
+   */
+  resolveRankingHint(_actorId: string): AgentStreamOptions["toolRankingHint"] {
+    return undefined;
   }
 }

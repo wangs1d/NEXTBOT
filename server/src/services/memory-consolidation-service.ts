@@ -1,22 +1,19 @@
 /**
- * 统一记忆写入者（四路合一，2026-09）。
+ * 统一记忆写入者（对话衍生候选的唯一整合出口，2026-09；2026-12-27 收口为 memory-primary 单库）。
  *
- * 此前对话内容到持久记忆有四条并行写入链路（turn-lifecycle 高信号 fast-path、
- * turn_archive、低信号 Mem0 缓冲、KV fast-path 行），各自触发、各自裁决、各自
- * 落库——同一事实可能同时进 Mem0 / 海马体 / KV 三份副本，且高信号路径在
- * turn-lifecycle 与 agentic ingestHighSignal 各决策一次（双重 LLM 调用）。
+ * 此前对话内容到持久记忆有多条并行写入链路（高信号 fast-path、turn_archive、
+ * 低信号缓冲、KV fast-path 行），各自触发、各自裁决、各自落库，同一事实会在
+ * 多个存储各存一份副本。
  *
- * 收敛后（借鉴 OpenClaw 2.0 Grounded Dreaming 的单写入者结构）：
- *  - 所有对话衍生的写入（含 memory-cortex 低信号路径）只作为「候选」进入本队列；
- *  - 唯一的整合链路在本服务：回声过滤 → 裁决（每候选一次）→ 摘要（低信号合并）
- *    → supersession 退役 → 单一出口 writeDecided（海马体 + Mem0 + KV）；
- *  - 用户显式驱动的写入（memory-cortex.ingest 高信号、brain 工具）保持直写，
- *    不进队列——与 OpenClaw「直接请求立即写入」一致。
+ * 收敛后：
+ *  - 所有对话衍生的写入（含低信号路径）只作为「候选」进入本队列；
+ *  - 唯一整合链路在本服务：回声过滤 → 裁决（每候选一次）→ 低信号合并
+ *    → supersession 退役 → 单一出口写入唯一权威源 memory-primary；
+ *  - 用户显式驱动的写入（高信号、brain 工具）保持直写，不进队列。
  *
  * 失败语义：按候选/桶粒度隔离重试（attempts 计数封顶 MAX_FLUSH_ATTEMPTS 次，
  * 防毒候选无限重跑重复烧 LLM token），不再整批回灌。
  */
-import type { MemoryIndex as Memory } from "../agentic-memory/memory-index.js";
 import OpenAI from "openai";
 import { randomUUID } from "node:crypto";
 import { MemoryInbox } from "../agentic-memory/memory-inbox.js";
@@ -79,8 +76,7 @@ type DecidedCandidate = {
   text: string;
   /**
    * 统一抽取产物（decide 融合后回填）。存在时 egress 走 writeDecided(unified)
-   * ——抽取产物直存（infer:false）且 facts/corrections 驱动
-   * 事实注册表等下游，不再让 Mem0 二次 LLM 抽取。
+   * ——抽取产物直存且 facts/corrections 驱动事实注册表等下游，不再做二次 LLM 抽取。
    */
   unified?: UnifiedExtraction;
   /** 本决定对应的逐条原始候选（合批时用于主库逐条写真实 L0 原话，而不是把摘要 text 当 L0） */
@@ -110,8 +106,6 @@ function envNum(name: string, fallback: number): number {
 export type MemoryConsolidationDeps = {
   narrative: NarrativeMemoryPort | null;
   kvSync: AgentMemorySyncService | null;
-  /** Mem0 实例，供 supersession 语义检索/退役；缺省跳过退役 */
-  memory: Memory | null;
   filePath?: string;
 };
 
@@ -135,7 +129,13 @@ export class MemoryConsolidationService {
       deps.filePath ??
       (process.env.AGENT_MEMORY_CANDIDATES_FILE?.trim() ||
       `${getDataDir()}/memory-candidates.json`);
-    this.inbox = new MemoryInbox(`${this.filePath}.sqlite`, this.filePath);
+    // 2026-12-27 统一单库：候选收件箱表（memory_inbox）并进 memory-primary.db；
+    // 仅测试/独立实例显式传 filePath 时用同目录隔离库。
+    const explicitInboxPath = deps.filePath ?? process.env.AGENT_MEMORY_CANDIDATES_FILE?.trim();
+    const inboxDbPath = explicitInboxPath
+      ? `${this.filePath}.sqlite`
+      : (process.env.AGENT_MEMORY_PRIMARY_DB?.trim() || `${getDataDir()}/agentic_memory/memory-primary.db`);
+    this.inbox = new MemoryInbox(inboxDbPath, this.filePath);
     this.queue = this.inbox.pending();
   }
 
@@ -613,7 +613,7 @@ export class MemoryConsolidationService {
     }
   }
 
-  /** 唯一落库出口：海马体 + Mem0（经 narrative port）+ KV summary 行。返回写失败需回灌的候选。 */
+  /** 唯一落库出口：统一写入 memory-primary 唯一权威源（经 narrative port）。返回写失败需回灌的候选。 */
   private async egress(actorId: string, decided: DecidedCandidate[]): Promise<MemoryCandidate[]> {
     const egressFailed: MemoryCandidate[] = [];
     const provenanceOf = (c: MemoryCandidate, sources?: MemoryCandidate[]) => {

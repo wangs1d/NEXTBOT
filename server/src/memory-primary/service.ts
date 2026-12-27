@@ -11,7 +11,8 @@
  *      事件文本）；非用户发言、问句、委派/包装句一律拒绝进入语义层。
  *   4. 遗忘是硬闸门：墓碑存在时同一 payload/predicate 拒绝再次学习；遗忘立即
  *      从 FTS/向量投影移除，查询永远看不到。
- *   5. 读侧先精确寻址（单值/时态/predicate），再 FTS + 向量 RRF 融合；投影候选
+ *   5. 读侧只做动态 Query 混合检索：FTS5 BM25 与向量余弦各自排序后统一 RRF 融合
+ *      （相关性完全由 query 与内容的匹配决定，不做谓词/槽位/整词词表硬匹配）；投影候选
  *      在 SQL 层按 actor_id + status + expires_at 过滤，绝不跨用户、绝不召回过期。
  */
 
@@ -65,7 +66,7 @@ const SINGLE_VALUE_PREDICATES = new Set([
 const MULTI_VALUE_PREDICATES = new Set([
   "喜欢", "不喜欢", "爱好", "兴趣", "饮食偏好", "饮食禁忌", "忌口", "过敏", "宠物",
   "技能", "技术栈", "运动", "音乐", "电影", "书籍", "计划", "目标", "特征", "标签",
-  "朋友", "常去地点", "常用工具", "编程语言",
+  "朋友", "常去地点", "常用工具", "编程语言", "备注", "沟通偏好",
 ]);
 
 /** 关系类谓词：会同步投影到 L3 memory_relations。 */
@@ -108,79 +109,6 @@ export function classifyValueArity(predicate: string, explicit?: FactValueArity)
 export function detectPolarity(predicate: string, explicit?: FactPolarity): FactPolarity {
   if (explicit) return explicit;
   return NEGATIVE_PREDICATE_RE.test(predicate) ? "negative" : "positive";
-}
-
-export function isNegativeQuery(query: string): boolean {
-  return /不喜欢|不吃|不喝|不爱|讨厌|忌口|过敏|禁忌|忌讳|反感/.test(query);
-}
-
-export function isPastQuery(query: string): boolean {
-  return /以前|曾经|之前|原来|过去|从前|小时候|当年|当时|去年|前年|上个月|上月|先前|早年|那时候|曾住|住过/.test(query);
-}
-
-export function isUpcomingQuery(query: string): boolean {
-  return /计划|打算|准备|要去|将去|即将|下一步|过几天|下个月|明年|接下来|未来|目标/.test(query);
-}
-
-export function isCurrentQuery(query: string): boolean {
-  return /现在|目前|当前|如今|现居|现阶段|眼下/.test(query);
-}
-
-/**
- * 情景回忆问法（「什么时候/第一次/国庆去哪儿了/今天买了什么」）：
- * 命中时检索偏向长期/临时情景，而不是把事件问句当事实槽位来答。
- * 计划类（upcoming）、as-of、现况类问句不算情景问法。
- */
-export function isEpisodicQuery(query: string): boolean {
-  if (isUpcomingQuery(query) || isCurrentQuery(query) || parseAsOf(query)) return false;
-  // 状态/婚姻/持有类是非问句问的是事实槽位（已婚/未婚/养了猫），不是事件回忆
-  if (/结婚|婚姻|离婚|离异|单身|有孩子|养了(?:什么|哪)/.test(query)) return false;
-  if (/什么时候|哪天|哪一天|哪次|那次|第一次|那天|当时|昨天|前天|今天|前几天|上周|上个月|去年|国庆|春节/.test(query)) return true;
-  if (/搬过|去过|参加过|做过|干过|吃过|玩过/.test(query)) return true;
-  if (/了[吗呢]$/.test(query)) return true;
-  if (/什么了$/.test(query)) return true;
-  return /(?:去了?|买了|吃了|做了|干了|带了|看了|逛了)(?:什么|哪些|哪里|哪儿|啥)/.test(query);
-}
-
-/**
- * 自然语言问法 → 谓词精确寻址提示（纯词表，不调 LLM）。
- * 精确寻址优先于向量：问「我住哪 / 我叫什么」时直接 SQL 命中对应谓词，
- * 避免只靠向量相似度把"以前住杭州"和"现在住兴义"混在一起。
- */
-const QUERY_PREDICATE_HINTS: Array<{ re: RegExp; predicates: string[] }> = [
-  { re: /住在?哪?|住址|现居|住的|家在|老家|家乡|籍贯|哪个城市/, predicates: ["居住地", "现居地", "所在城市", "家乡", "老家", "籍贯"] },
-  { re: /叫什么|名字|姓名|称呼|怎么称呼/, predicates: ["姓名", "称呼"] },
-  { re: /多大|几岁|年龄|岁数/, predicates: ["年龄"] },
-  { re: /生日|出生/, predicates: ["生日"] },
-  { re: /工作|职业|职位|干什么|做什么的|靠什么吃饭|谋生/, predicates: ["职业", "职位"] },
-  { re: /公司|单位|上班|工作地|在哪工作/, predicates: ["公司", "工作地"] },
-  { re: /学历|毕业|大学|学校|专业|文凭/, predicates: ["学历", "毕业院校", "专业", "毕业学校"] },
-  { re: /吃什么|爱吃|喜欢吃|口味|饮食|喝什么|饮品|咖啡|奶茶|饮料/, predicates: ["喜欢", "不喜欢", "饮食偏好", "饮品偏好", "饮食口味", "饮食禁忌"] },
-  { re: /忌口|过敏|不能吃|不能喝|不吃|不喝|讨厌吃/, predicates: ["不喜欢", "忌口", "过敏", "饮食禁忌", "饮食偏好"] },
-  { re: /爱好|兴趣|喜欢干|平时喜欢|喜欢做|喜欢什么/, predicates: ["爱好", "兴趣", "喜欢"] },
-  { re: /运动|锻炼|健身|跑步/, predicates: ["运动", "喜欢", "爱好"] },
-  { re: /宠物|猫|狗|养的|养了|小动物/, predicates: ["宠物"] },
-  { re: /老婆|妻子|爱人|媳妇|老公|丈夫|伴侣/, predicates: ["妻子", "丈夫", "配偶", "伴侣"] },
-  { re: /女儿|儿子|孩子|子女|小孩/, predicates: ["女儿", "儿子", "子女"] },
-  { re: /技术栈|会什么技术|写什么代码|编程语言|用什么语言|技术/, predicates: ["技术栈", "编程语言", "技能"] },
-  { re: /作息|几点睡|睡眠|熬夜|休息日/, predicates: ["作息", "睡眠习惯", "休息日"] },
-  { re: /计划|打算|目标|准备去|要去|将要|将来|未来|接下来|下一步/, predicates: ["计划", "目标"] },
-  { re: /老家|家乡|哪里人|哪儿人/, predicates: ["家乡", "籍贯", "老家"] },
-];
-
-export function inferPredicateHints(query: string): string[] {
-  const out = new Set<string>();
-  for (const h of QUERY_PREDICATE_HINTS) {
-    if (h.re.test(query)) for (const p of h.predicates) out.add(p);
-  }
-  return [...out];
-}
-
-/** 关系词精确指向：问「我女儿叫什么」时优先「女儿」谓词而不是「姓名」。 */
-export function inferRelationFocus(query: string): string | null {
-  const m = query.match(/女儿|儿子|妻子|老婆|丈夫|老公|配偶|伴侣|宠物|父亲|母亲/);
-  if (!m) return null;
-  return m[0] === "老婆" ? "妻子" : m[0] === "老公" ? "丈夫" : m[0] === "爱人" ? "配偶" : m[0];
 }
 
 export function parseAsOf(query: string, nowMs?: number): string | null {
@@ -227,8 +155,18 @@ export function parseAsOf(query: string, nowMs?: number): string | null {
   if (enMon2 && EN_MONTHS[enMon2[2]!.toLowerCase()] !== undefined) {
     return new Date(Date.UTC(Number(enMon2[3]), EN_MONTHS[enMon2[2]!.toLowerCase()]!, Number(enMon2[1]))).toISOString();
   }
+  // 显式年份（不带月日）：2023年我在哪家公司上班 → 取该年年中作为有效时点
+  const bareYear = query.match(/(?<!\d)((?:19|20)\d{2})\s*年(?!\s*[-/~～到至]?\s*\d{1,2}\s*月?)/);
+  if (bareYear) {
+    const year = Number(bareYear[1]);
+    if (year >= 1900 && year <= 2200) return new Date(Date.UTC(year, 5, 15)).toISOString();
+  }
   if (/\blast year\b/i.test(query)) {
     return new Date(Date.UTC(now.getUTCFullYear() - 1, 5, 15)).toISOString();
+  }
+  // 现在态：约束在“此刻有效”的事实（旧区间/被 supersede 的自动排除）
+  if (/(现在|目前|如今|当前)/.test(query)) {
+    return now.toISOString();
   }
   const enYear = query.match(/\b(?:in|during)\s+((?:19|20)\d{2})\b/i);
   if (enYear) return new Date(Date.UTC(Number(enYear[1]), 5, 15)).toISOString();
@@ -275,7 +213,11 @@ function addDays(iso: string, days: number): string {
 
 export function factText(fact: MemoryFact): string {
   const prefix =
-    fact.temporal === "past" ? "（以前）" : fact.temporal === "upcoming" ? "（计划）" : "";
+    fact.status === "superseded" || fact.temporal === "past"
+      ? "（以前）"
+      : fact.temporal === "upcoming"
+        ? "（计划）"
+        : "";
   const neg = fact.polarity === "negative" && !NEGATIVE_PREDICATE_RE.test(fact.predicate) ? "（否定）" : "";
   const entity = fact.entity && fact.entity !== "user" ? `${fact.entity}·` : "";
   return `${prefix}${entity}${fact.predicate}${neg}：${fact.value}`;
@@ -285,6 +227,29 @@ function factSearchText(fact: MemoryFact): string {
   const neg = fact.polarity === "negative" ? " 不喜欢 否定 忌口 禁忌 " : " ";
   const ent = fact.entity && fact.entity !== "user" ? ` ${fact.entity} ` : "";
   return `${ent}${fact.predicate}：${fact.value}${neg}${fact.category ?? ""}`;
+}
+
+/**
+ * 全文索引投影文本（只进 FTS5/BM25，不进向量）：
+ * 在事实原文之外补充「由结构化字段决定的语义标签」——时态/极性本身是事实字段，
+ * 不是查询词表：问「以前住在哪」时 BM25 会自然命中带「以前/过去」标签的历史事实，
+ * 问「现在住哪」命中带「当前/现在」的当前事实，新领域谓词无需加任何规则。
+ */
+function factFtsText(fact: MemoryFact, evidenceQuotes: string[] = []): string {
+  const base = factSearchText(fact);
+  const tags: string[] = [];
+  if (fact.status !== "active" || fact.temporal === "past") tags.push("过去 以前 曾经 历史");
+  else if (fact.temporal === "upcoming") tags.push("计划 打算 未来 目标");
+  // 当前态事实不加「现在/当前」标签：几乎每个事实都是当前态，加了会让 BM25 全量命中、淹没真正的语义第一名。
+  if (fact.polarity === "negative") tags.push("否定 讨厌 忌口 忌食 过敏 不能 不吃 不喝 避免");
+  // 同步索引真实用户原话证据：用户当时的自然说法（“我在云栖科技上班”）就是最天然的查询词面，
+  // 不需要给谓词维护任何同义词表，新领域谓词同样自动获得词面召回能力。
+  const quotes = evidenceQuotes
+    .filter((q) => typeof q === "string" && q.trim())
+    .slice(0, 3)
+    .join(" ")
+    .slice(0, 300);
+  return `${base} ${tags.join(" ")}${quotes ? " " + quotes : ""}`;
 }
 
 function cosine(a: ArrayLike<number>, b: ArrayLike<number>): number {
@@ -338,15 +303,70 @@ function locateQuoteInEventText(text: string, rawQuote: string): { quote: string
   return { quote: text.slice(start, end), start, end };
 }
 
-/** 证据引文必须真的包含所声称的值（支持去掉标点后包含，或逗号/顿号分隔的多部分值全部出现）。 */
-function quoteContainsValue(quote: string, value: string): boolean {
+/** 最长公共子序列长度（压缩后字符串，用于判断原话是否语义性支撑规范值）。 */
+function lcsLength(a: string, b: string): number {
+  if (!a.length || !b.length) return 0;
+  const prev = new Uint16Array(b.length + 1);
+  for (let i = 1; i <= a.length; i++) {
+    let diag = 0;
+    const ai = a.charCodeAt(i - 1);
+    for (let j = 1; j <= b.length; j++) {
+      const tmp = prev[j]!;
+      if (ai === b.charCodeAt(j - 1)) prev[j] = diag + 1;
+      else if (prev[j - 1]! > prev[j]!) prev[j] = prev[j - 1]!;
+      diag = tmp;
+    }
+  }
+  return prev[b.length]!;
+}
+
+function isSubsequence(needle: string, hay: string): boolean {
+  let i = 0;
+  for (let j = 0; j < hay.length && i < needle.length; j++) {
+    if (hay[j] === needle[i]) i += 1;
+  }
+  return i === needle.length;
+}
+
+/**
+ * 证据引文是否支撑事实值（通用证据对齐，不依赖谓词/领域词表）：
+ *  1) 直接包含（去标点、小写、多段值全包含）——最严格；
+ *  2) 值里的全部数字/英文锚点（日期、PMP、24、邮箱等）必须在原话中出现；
+ *  3) 中文规范值允许是原话的「保序子序列」（LLM 把「已经结婚了」规范成「已婚」、
+ *     「做后端开发」规范成「后端开发工程师」），LCS 覆盖 ≥55% 才放行；
+ *  4) 两字极性值（如「未婚」对「还没结婚」）：否定词 + 余下字按序出现才放行；
+ *     避免「老师」被误配成「老板」这类仅一字偶然重合。
+ */
+export function quoteSupportsValue(quote: string, value: string): boolean {
   const compact = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
   const cq = compact(quote);
   const cv = compact(value);
-  if (cv && cq.includes(cv)) return true;
+  if (!cv) return true;
+  if (cq.includes(cv)) return true;
   const parts = String(value).split(/[、，,。；;（）()\/\s|·]+/).map((p) => compact(p)).filter((p) => p.length >= 2);
-  return parts.length >= 2 && parts.every((p) => cq.includes(p));
+  if (parts.length >= 2 && parts.every((p) => cq.includes(p))) return true;
+  // 数字/英文锚点必须全部出现：防止值在语义上相近但日期、数字、专名被改写
+  const anchors = cv.match(/[a-z0-9][a-z0-9._@+-]*/g) ?? [];
+  for (const a of anchors) {
+    if (a.length >= 1 && !cq.includes(a)) return false;
+  }
+  const need = lcsLength(cv, cq) / cv.length;
+  if (need >= 0.55) return true;
+  if (cv.length === 2 && /^[未不无没]/.test(cv) && /[未不无没]/.test(cq) && isSubsequence(cv.slice(1), cq)) return true;
+  return false;
 }
+
+/**
+ * 动态 Query 混合检索参数（只与模型/排序有关，不含任何谓词/领域词表）：
+ * FTS5 BM25 与向量余弦各自按名次线性衰减后做加权 RRF，再交给上层 Agent 精排。
+ */
+export const HYBRID_RRF = {
+  k: 40,
+  bm25Weight: 1.0,
+  vectorWeight: 1.3,
+  /** 向量通道最小纳入余弦（仅控制噪声规模，不决定最终相关性） */
+  minVectorCos: 0.22,
+} as const;
 
 export class MemoryPrimaryService {
   readonly store: MemoryPrimaryStore;
@@ -354,15 +374,85 @@ export class MemoryPrimaryService {
   private readonly now: () => string;
 
   private readonly queryVecCache = new Map<string, number[]>();
+  // 嵌入熔断：连续失败 2 次后 60s 内直接走词法兜底，避免每次召回都卡在失败/限流的远端请求上。
+  private embedFailStreak = 0;
+  private embedFailUntil = 0;
+  private embedStats = { calls: 0, failures: 0, skippedOpen: 0, lastFailureAt: 0 };
 
   constructor(store: MemoryPrimaryStore, opts: { embed?: EmbedFn; now?: () => string } = {}) {
     this.store = store;
     this.embedFn = opts.embed ?? defaultEmbedFn;
     this.now = opts.now ?? (() => new Date().toISOString());
+    this.ensureFtsEnriched();
+  }
+
+  /** 一次性迁移：旧库 FTS 投影缺时态/极性语义标签时重建（向量投影不动，无需重新 embedding）。 */
+  private ensureFtsEnriched(): void {
+    try {
+      if (this.store.getMeta("fts_text_rev") === "4") return;
+      for (const actor of this.store.listActorIds()) {
+        const facts = this.store.listRecallFacts(actor, { includeHistory: true, limit: 5000 });
+        for (const f of facts) this.store.upsertFts("fact", f.id, actor, factFtsText(f, this.store.listEvidence(actor, f.id).map((e) => e.quote)));
+        for (const e of this.store.listEpisodes(actor, { includeExpired: true, limit: 5000 })) {
+          this.store.upsertFts("episode", e.id, actor, e.summary);
+        }
+      }
+      this.store.setMeta("fts_text_rev", "4");
+    } catch {
+      // 迁移失败不影响主流程，下次启动重试
+    }
+  }
+
+  /** 召回/查询向量统一经过熔断器：失败/超时不抛错，返回 null 由调用方降级。 */
+  private async callEmbedWithCircuit(texts: string[]): Promise<number[][] | null> {
+    if (Date.now() < this.embedFailUntil) { this.embedStats.skippedOpen += 1; return null; }
+    this.embedStats.calls += 1;
+    try {
+      const res = await this.embedFn(texts);
+      if (!res || res.length !== texts.length) throw new Error("embedding_count_mismatch");
+      this.embedFailStreak = 0;
+      return res;
+    } catch {
+      this.embedStats.failures += 1;
+      this.embedStats.lastFailureAt = Date.now();
+      this.embedFailStreak += 1;
+      if (this.embedFailStreak >= 2) { this.embedFailUntil = Date.now() + 60_000; this.embedFailStreak = 0; }
+      return null;
+    }
+  }
+
+  /** 可观测：嵌入通道熔断状态与累计失败。 */
+  getEmbedCircuitState(): { open: boolean; failUntil: number; stats: { calls: number; failures: number; skippedOpen: number; lastFailureAt: number } } {
+    return { open: Date.now() < this.embedFailUntil, failUntil: this.embedFailUntil, stats: { ...this.embedStats } };
   }
 
   get embeddingModel(): string {
     return resolveEmbeddingModel();
+  }
+
+  /**
+   * 召回内核用：批量取文本向量（与 search 的 query 向量共用 queryVecCache，按 模型::文本 缓存）。
+   * 任一条缺失/失败返回 null，由调用方降级到词法兜底；不抛错。
+   */
+  async embedRecallTexts(texts: string[]): Promise<number[][] | null> {
+    if (texts.length === 0) return [];
+    const keyOf = (t: string) => `${this.embeddingModel}::${t}`;
+    const out: Array<number[] | null> = texts.map((t) => (t ? this.queryVecCache.get(keyOf(t)) ?? null : null));
+    const missing: Array<{ t: string; i: number }> = [];
+    texts.forEach((t, i) => { if (t && !out[i]) missing.push({ t, i }); });
+    if (missing.length > 0) {
+      const embedded = await this.callEmbedWithCircuit(missing.map((m) => m.t));
+      if (!embedded) return null;
+      for (let j = 0; j < missing.length; j++) {
+        const v = embedded[j];
+        if (!v?.length) continue;
+        if (this.queryVecCache.size > 600) this.queryVecCache.clear();
+        this.queryVecCache.set(keyOf(missing[j]!.t), v);
+        out[missing[j]!.i] = v;
+      }
+    }
+    const filled = out.every((v) => Array.isArray(v) && v.length > 0);
+    return filled ? (out as number[][]) : null;
   }
 
   // ───────────────────────── L0：来源事件 ─────────────────────────
@@ -473,7 +563,7 @@ export class MemoryPrimaryService {
         if (!isUserRole(event.speakerRole) && !manual) return { ok: false, reason: "evidence_not_user" };
         const located = locateQuoteInEventText(event.text, requestedQuote);
         if (!located && !manual) return { ok: false, reason: "evidence_not_grounded" };
-        if (!manual && epistemic === "self_reported" && !quoteContainsValue(located!.quote, value)) {
+        if (!manual && epistemic === "self_reported" && !quoteSupportsValue(located!.quote, value)) {
           return { ok: false, reason: "evidence_not_grounded" };
         }
         const quote = located ? located.quote : requestedQuote;
@@ -676,8 +766,8 @@ export class MemoryPrimaryService {
 
       // 5) 证据、FTS、向量补算、关系投影
       const ev = this.attachEvidence(actor, id, evidenceRow ? { ...evidenceRow, factId: id } : null);
-      this.store.upsertFts("fact", id, actor, factSearchText(fact));
-      this.enqueueVector(actor, "fact", id, factSearchText(fact));
+      this.store.upsertFts("fact", id, actor, factFtsText(fact, this.store.listEvidence(actor, id).map((e) => e.quote)));
+      this.enqueueFactVectorViews(actor, fact);
       this.syncRelation(fact);
 
       return {
@@ -705,8 +795,49 @@ export class MemoryPrimaryService {
     return row;
   }
 
-  private enqueueVector(actorId: string, ownerKind: "fact" | "episode", ownerId: string, text: string): void {
+  private enqueueVector(
+    actorId: string,
+    ownerKind: "fact" | "fact_predicate" | "fact_evidence" | "episode",
+    ownerId: string,
+    text: string,
+  ): void {
     this.store.enqueueVector(actorId, ownerKind, ownerId, text, sha1(text));
+  }
+
+  /**
+   * 多路向量视图（同一事实的多面表示，动态 query 对哪一面最像就命中最高的那路）：
+   *   - fact：规范文本「谓词：值」；
+   *   - fact_predicate：谓词本身（如「职业」「居住地」），用户口语换说法时语义更聚焦；
+   *   - fact_evidence：用户原话证据，保留用户当时的自然表达。
+   * 新增领域谓词不需要任何词表或规则，随事实写入自动生成三路视图。
+   */
+  private factVectorViews(
+    fact: MemoryFact,
+    evidenceQuotes: string[],
+  ): Array<{ ownerKind: "fact" | "fact_predicate" | "fact_evidence"; text: string }> {
+    const views: Array<{ ownerKind: "fact" | "fact_predicate" | "fact_evidence"; text: string }> = [
+      { ownerKind: "fact", text: factSearchText(fact) },
+    ];
+    const pred = normalizeText(fact.predicate);
+    if (pred.length >= 1) views.push({ ownerKind: "fact_predicate", text: pred });
+    const quotes = [...new Set(evidenceQuotes.map((q) => normalizeText(q)).filter((q) => q.length >= 2))]
+      .join(" ")
+      .slice(0, 300);
+    if (quotes) views.push({ ownerKind: "fact_evidence", text: quotes });
+    return views;
+  }
+
+  private enqueueFactVectorViews(actorId: string, fact: MemoryFact): void {
+    const quotes = this.store.listEvidence(actorId, fact.id).map((e) => e.quote);
+    for (const v of this.factVectorViews(fact, quotes)) {
+      this.enqueueVector(actorId, v.ownerKind, fact.id, v.text);
+    }
+  }
+
+  private deleteFactVectorViews(factId: string): void {
+    for (const k of ["fact", "fact_predicate", "fact_evidence"] as const) {
+      this.store.deleteVector(k, factId);
+    }
   }
 
   private syncRelation(fact: MemoryFact): void {
@@ -852,7 +983,7 @@ export class MemoryPrimaryService {
           updated_at: now,
         });
         this.store.deleteFts("fact", f.id, actor);
-        this.store.deleteVector("fact", f.id);
+        this.deleteFactVectorViews(f.id);
         this.store.supersedeRelationsByFact(actor, f.id, now);
         this.store.addTombstone(actor, "payload", `${f.predicate}:${f.valueKey}`, target.reason);
         forgottenFacts += 1;
@@ -915,6 +1046,65 @@ export class MemoryPrimaryService {
           this.store.addTombstone(actor, "episode", e.id, target.reason);
           forgottenEpisodes += 1;
         }
+      }
+      return { forgottenFacts, forgottenEpisodes };
+    });
+  }
+
+  /** 按来源引用（sourceRef）定位仍有效的事实，用于来源级遗忘闭合。 */
+  findFactsBySourceRef(actorId: string, sourceRef: string): MemoryFact[] {
+    const actor = normalizeActorId(actorId);
+    return this.store.listFactsBySourceRef(actor, sourceRef).filter((f) => f.status !== "forgotten");
+  }
+
+  /**
+   * 来源级遗忘（2026-12-27）：撤回该 sourceRef 产生的事实与情景，
+   * 立墓碑并同步撤销 FTS/向量/关系投影（与 forget 的 payload 级口径一致）。
+   */
+  forgetBySourceRef(
+    actorId: string,
+    sourceRef: string,
+    opts: { reason?: string; factIds?: string[]; episodeIds?: string[] } = {},
+  ): { forgottenFacts: number; forgottenEpisodes: number } {
+    const actor = normalizeActorId(actorId);
+    const now = this.now();
+    const ref = sourceRef.trim();
+    if (!ref) throw new Error("sourceRef must not be empty");
+    return this.store.transaction(() => {
+      let forgottenFacts = 0;
+      let forgottenEpisodes = 0;
+      const explicitFacts = opts.factIds?.length ? opts.factIds : null;
+      const facts = explicitFacts
+        ? explicitFacts.map((id) => this.store.getFact(actor, id)).filter((f): f is MemoryFact => Boolean(f))
+        : this.store.listFactsBySourceRef(actor, ref);
+      for (const f of facts) {
+        if (f.status === "forgotten") continue;
+        this.store.updateFact(actor, f.id, {
+          status: "forgotten",
+          valid_to: f.validTo ?? now,
+          superseded_at: now,
+          updated_at: now,
+        });
+        this.store.deleteFts("fact", f.id, actor);
+        this.deleteFactVectorViews(f.id);
+        this.store.supersedeRelationsByFact(actor, f.id, now);
+        this.store.addTombstone(actor, "payload", `${f.predicate}:${f.valueKey}`, opts.reason);
+        forgottenFacts += 1;
+      }
+      const explicitEpisodes = new Set(opts.episodeIds ?? []);
+      for (const e of this.store.listEpisodes(actor, { includeExpired: true, limit: 5000 })) {
+        if (e.status === "forgotten") continue;
+        const metaRef = e.metadata && typeof e.metadata === "object"
+          ? String((e.metadata as Record<string, unknown>).sourceRef ?? "")
+          : "";
+        const linked = explicitEpisodes.has(e.id) || metaRef === ref ||
+          (Array.isArray(e.sourceEventIds) && e.sourceEventIds.includes(ref));
+        if (!linked) continue;
+        this.store.updateEpisode(actor, e.id, { status: "forgotten", updated_at: now });
+        this.store.deleteFts("episode", e.id, actor);
+        this.store.deleteVector("episode", e.id);
+        this.store.addTombstone(actor, "episode", e.id, opts.reason);
+        forgottenEpisodes += 1;
       }
       return { forgottenFacts, forgottenEpisodes };
     });
@@ -994,73 +1184,51 @@ export class MemoryPrimaryService {
   // ───────────────────────── 检索 ─────────────────────────
 
   /**
-   * 混合检索：精确寻址（谓词/单值/as-of） + FTS BM25 + 向量余弦 → RRF。
-   * 候选先按 actor_id / status / 时态 / 过期 / 使用策略过滤，再做排序。
+   * 动态 Query 混合检索（唯一读侧算法）：
+   *   1) BM25 通道：把用户 query 原文分词交给 SQLite FTS5 bm25()，fact/episode 同一排序池；
+   *   2) 向量通道：用同一 query 的 embedding 与事实/情景向量算余弦，fact/episode 同一排序池；
+   *   3) 两路只按排名做加权 RRF 融合；相关性完全由 query 与内容的匹配决定，
+   *      不做谓词提示、槽位同义词、时间/否定/事件关键词等任何词表规则。
+   * 结构化约束只保留数据语义本身：actor 隔离、墓碑/遗忘、过期、asOf 时点有效区间。
    */
   async search(actorId: string, query: string, opts: MemorySearchOptions = {}): Promise<MemoryCandidate[]> {
     const actor = normalizeActorId(actorId);
     const q = normalizeText(query);
     const limit = Math.max(1, Math.min(50, opts.limit ?? 8));
     const now = this.now();
+    // 显式时间点（2022年/上个月/现在/目前…）是必要结构约束；开放过去（以前/过去/曾经）
+// 只打开历史候选并偏向过去态，不做谓词关键词规则；其余交给多路召回 + 相似度重排。
     const asOf = opts.asOf ?? parseAsOf(q, Date.parse(now)) ?? undefined;
-    const pastQ = isPastQuery(q);
-    const upcomingQ = isUpcomingQuery(q);
-    const currentQ = isCurrentQuery(q);
-    const negQ = isNegativeQuery(q);
-    const includeHistory = opts.includeHistory === true || pastQ || Boolean(asOf);
+    const pastIntent = /(以前|过去|曾经|从前|当年)/.test(q);
+    const currentIntent = /(现在|目前|如今|当前)/.test(q);
+    const asksWhen = /(什么时候|啥时候|何时|几时|哪天|哪年|哪一天)/.test(q);
+    const asksExperience = /过.{0,6}(吗|么|没|没有)/.test(q);
+    const includeHistory = opts.includeHistory === true || Boolean(asOf) || pastIntent;
 
-    // ── 事实池（SQL 层已按 actor 过滤；asOf 走双时态区间，txAt 单独指定时加事务时间约束） ──
-    let facts = this.store.listRecallFacts(actor, { asOf, txAt: opts.txAt, includeHistory, limit: 2000 });
+    let facts = this.store.listRecallFacts(actor, { asOf, txAt: opts.txAt, includeHistory, limit: 3000 });
+    if (opts.predicate) facts = facts.filter((f) => f.predicate === opts.predicate);
+    // only_when_asked 是隐私使用策略：仅显式 includeAsked 的调用方（经 Agent 精排门控）可见。
+    if (!opts.includeAsked) facts = facts.filter((f) => f.usagePolicy !== "only_when_asked");
+    const factById = new Map(facts.map((f) => [f.id, f]));
 
-    // 使用策略：only_when_asked 仅在 query 命中该谓词/值时放行
-    if (!opts.includeAsked) {
-      facts = facts.filter((f) => {
-        if (f.usagePolicy !== "only_when_asked") return true;
-        const hay = `${f.predicate}${f.value}`;
-        return charBigrams(q).some((bg) => hay.includes(bg));
-      });
-    }
-
-    // 时态过滤
-    if (!asOf) {
-      if (pastQ && !currentQ) {
-        facts = facts.filter((f) => f.temporal === "past" || f.status === "superseded");
-      } else if (upcomingQ) {
-        facts = facts.filter((f) => f.temporal === "upcoming");
-      } else if (currentQ) {
-        facts = facts.filter((f) => f.temporal === "current" && f.status === "active");
-      } else if (!opts.includeHistory) {
-        // 默认（当前态问句）：只把当前 active 的 current/upcoming 事实放进候选；
-        // 历史值（temporal=past 或 superseded）只在「以前/as-of/显式 includeHistory」时出现，避免旧城市/旧公司竞争当前答案。
-        facts = facts.filter((f) => f.status === "active" && f.temporal !== "past");
+    const episodes: MemoryEpisode[] = [];
+    if (opts.includeEpisodes !== false) {
+      for (const e of this.store.listEpisodes(actor, { now, includeExpired: false, limit: 300 })) {
+        if (asOf && e.occurredAt > asOf) continue;
+        episodes.push(e);
       }
     }
-    // 若问题含否定（不吃/过敏/忌口）→ 优先 negative 极性
-    if (negQ) {
-      const neg = facts.filter((f) => f.polarity === "negative");
-      if (neg.length > 0) facts = neg;
-    }
+    const epById = new Map(episodes.map((e) => [e.id, e]));
 
-    // 精确 predicate 命中（直接问“生日/职业…”，含自然语言问法→谓词提示）
-    const hintPredicates = new Set(inferPredicateHints(q));
-    const relationFocus = inferRelationFocus(q);
-    const exactPredicateHits = new Set<string>();
-    for (const f of facts) {
-      if (q.includes(f.predicate) || hintPredicates.has(f.predicate)) exactPredicateHits.add(f.id);
-      if (relationFocus && f.predicate === relationFocus) exactPredicateHits.add(f.id);
-    }
-    const episodicQ = opts.includeEpisodes !== false && !opts.predicate && isEpisodicQuery(q);
-
-    // ── 查询向量 ──
+    // ── 查询向量（LRU 缓存 + 熔断） ──
     let queryVec: number[] | null = opts.queryVector ?? null;
     const cacheKey = `${this.embeddingModel}::${q}`;
     if (!queryVec && !opts.disableEmbedding && q) {
       const cached = this.queryVecCache.get(cacheKey);
-      if (cached) {
-        queryVec = cached;
-      } else {
+      if (cached) queryVec = cached;
+      else {
         try {
-          const embedded = await this.embedFn([q]);
+          const embedded = await this.callEmbedWithCircuit([q]);
           queryVec = embedded?.[0]?.length ? embedded[0]! : null;
           if (queryVec) {
             if (this.queryVecCache.size > 300) this.queryVecCache.clear();
@@ -1072,113 +1240,140 @@ export class MemoryPrimaryService {
       }
     }
 
-    // ── 通道路由 ──
-    // 注意：exact / fts / vector 必须处在同一分值量纲（RRF 约 0.005~0.025），
-    // 否则 1.6*s 的精确通道会把向量语义通道完全淹没（换说法类查询只剩字面重叠在排序）。
-    const qTokens = tokenSetForOverlap(q);
-    const exactScores = new Map<string, number>();
-    for (const f of facts) {
-      const hay = `${f.entity !== "user" ? f.entity : ""}${f.predicate}${f.value}${f.category ?? ""}`.toLowerCase();
-      const factTokens = tokenSetForOverlap(hay);
-      let overlap = 0;
-      for (const tk of qTokens) if (factTokens.has(tk)) overlap += 1;
-      const ratio = qTokens.size > 0 ? overlap / qTokens.size : 0;
-      let score = 0.06 * ratio;
-      if (q.includes(f.predicate)) score += 0.05; // 查询里直接出现谓词名
-      if (hintPredicates.has(f.predicate)) score += 0.025; // 自然语言问法命中谓词提示
-      if (relationFocus && f.predicate === relationFocus) score += 0.06;
-      if (f.pinned) score += 0.002;
-      if (f.status === "active" && f.temporal === "current") score += 0.001;
-      if (score > 0) exactScores.set(f.id, score);
-    }
-
-    const ftsRanks = new Map<string, number>();
-    for (const hit of this.store.searchFts(actor, q, "fact", 40)) {
-      ftsRanks.set(hit.ownerId, ftsRanks.size + 1);
-    }
-
-    const vectorScores = new Map<string, number>();
-    if (queryVec) {
-      const model = this.embeddingModel;
-      const vecs = this.store.listVectors(actor, model, "fact");
-      const factIds = new Set(facts.map((f) => f.id));
-      const list: Array<{ id: string; score: number }> = [];
-      for (const v of vecs) {
-        if (!factIds.has(v.ownerId)) continue;
-        const cos = cosine(queryVec, v.vector);
-        if (cos > 0.28) list.push({ id: v.ownerId, score: cos });
-      }
-      list.sort((a, b) => b.score - a.score);
-      list.slice(0, 30).forEach((x, i) => vectorScores.set(x.id, i + 1));
-    }
-
-    const factById = new Map(facts.map((f) => [f.id, f]));
-    const fused = new Map<string, { score: number; channels: string[] }>();
-    const add = (id: string, channel: string, contribution: number) => {
-      const cur = fused.get(id) ?? { score: 0, channels: [] };
+    type Fused = {
+      score: number;
+      channels: string[];
+      bm25Rank?: number;
+      bm25Score?: number;
+      vectorCos?: number;
+      vectorScore?: number;
+      vectorRank?: number;
+      vectorView?: string;
+    };
+    const fused = new Map<string, Fused>();
+    const addChannel = (kind: "fact" | "episode", id: string, channel: string, contribution: number, extra: Partial<Fused>) => {
+      const key = `${kind}:${id}`;
+      const cur = fused.get(key) ?? { score: 0, channels: [] };
       cur.score += contribution;
       if (!cur.channels.includes(channel)) cur.channels.push(channel);
-      fused.set(id, cur);
+      if (extra.bm25Rank != null) cur.bm25Rank = extra.bm25Rank;
+      if (extra.bm25Score != null) cur.bm25Score = extra.bm25Score;
+      if (extra.vectorCos != null) cur.vectorCos = extra.vectorCos;
+      if (extra.vectorScore != null) cur.vectorScore = extra.vectorScore;
+      if (extra.vectorRank != null) cur.vectorRank = extra.vectorRank;
+      if (extra.vectorView != null) cur.vectorView = extra.vectorView;
+      fused.set(key, cur);
     };
-    for (const [id, s] of exactScores) add(id, "exact", s);
-    for (const [id, rank] of ftsRanks) if (factById.has(id)) add(id, "fts", 1.0 / (60 + rank));
-    for (const [id, rank] of vectorScores) if (factById.has(id)) add(id, "vector", 1.6 / (60 + rank));
 
-    // 精确 predicate 命中保底：即使字面重叠少也进入候选
-    for (const id of exactPredicateHits) if (!fused.has(id)) add(id, "exact_predicate", 0.02);
-
-    const candidates: MemoryCandidate[] = [];
-    for (const [id, info] of fused) {
-      const f = factById.get(id);
-      if (!f) continue;
-      candidates.push({ kind: "fact", id, text: factText(f), score: info.score, channels: info.channels, fact: f });
+    // ── 通道一：BM25（FTS5 bm25，fact+episode 全局排名） ──
+    const bm25Hits = q ? this.store.searchFtsGlobal(actor, q, Math.max(80, limit * 8)) : [];
+    let bm25Rank = 0;
+    for (const hit of bm25Hits) {
+      const visible = hit.ownerKind === "fact" ? factById.has(hit.ownerId) : epById.has(hit.ownerId);
+      if (!visible) continue;
+      bm25Rank += 1;
+      addChannel(hit.ownerKind, hit.ownerId, "bm25", HYBRID_RRF.bm25Weight / (HYBRID_RRF.k + bm25Rank), {
+        bm25Rank,
+        bm25Score: hit.score,
+      });
     }
-    candidates.sort((a, b) => b.score - a.score);
 
-    // ── 情景候选（查询层 TTL 强制过滤） ──
-    if (opts.includeEpisodes !== false) {
-      const episodes = this.store
-        .listEpisodes(actor, { now, includeExpired: false, limit: 80 })
-        .filter((e) => !asOf || e.occurredAt <= asOf);
-      const epById = new Map(episodes.map((e) => [e.id, e]));
-      const epScores = new Map<string, { score: number; channels: string[] }>();
-      const addEp = (id: string, channel: string, v: number) => {
-        if (!epById.has(id)) return;
-        const cur = epScores.get(id) ?? { score: 0, channels: [] };
-        cur.score += v;
-        if (!cur.channels.includes(channel)) cur.channels.push(channel);
-        epScores.set(id, cur);
-      };
-      let epRank = 0;
-      for (const hit of this.store.searchFts(actor, q, "episode", 20)) addEp(hit.ownerId, "fts", 1.0 / (60 + ++epRank));
-      if (queryVec) {
-        const vecs = this.store.listVectors(actor, this.embeddingModel, "episode");
-        const scored: Array<{ id: string; cos: number }> = [];
-        for (const v of vecs) {
+    // ── 通道二：向量余弦（fact 三视图取最高余弦 + episode，全局排名） ──
+    if (queryVec) {
+      const model = this.embeddingModel;
+      const bestFactCos = new Map<string, { cos: number; weighted: number; view: string }>();
+      const scored: Array<{ kind: "fact" | "episode"; id: string; cos: number; weighted?: number; view?: string }> = [];
+      // 三路视图权重：谓词视图最聚焦（口语换说法/问属性时命中率最高），原话证据次之（泛化“我…”句式多、略降权）。
+      const viewWeight = (k: string): number => (k === "fact_evidence" ? 0.95 : 1);
+      for (const v of this.store.listVectors(actor, model)) {
+        if (v.ownerKind === "episode") {
           if (!epById.has(v.ownerId)) continue;
           const cos = cosine(queryVec, v.vector);
-          if (cos > 0.34) scored.push({ id: v.ownerId, cos });
+          if (cos > HYBRID_RRF.minVectorCos) scored.push({ kind: "episode", id: v.ownerId, cos });
+          continue;
         }
-        scored.sort((a, b) => b.cos - a.cos);
-        scored.slice(0, 10).forEach((x, i) => addEp(x.id, "vector", 1.1 / (60 + i + 1)));
+        if (v.ownerKind !== "fact" && v.ownerKind !== "fact_predicate" && v.ownerKind !== "fact_evidence") continue;
+        if (!factById.has(v.ownerId)) continue;
+        const cos = cosine(queryVec, v.vector);
+        if (cos <= HYBRID_RRF.minVectorCos) continue;
+        const weighted = cos * viewWeight(v.ownerKind);
+        const cur = bestFactCos.get(v.ownerId);
+        if (!cur || weighted > cur.weighted) bestFactCos.set(v.ownerId, { cos, weighted, view: v.ownerKind });
       }
-      const epCandidates = [...epScores.entries()]
-        .map(([id, info]) => {
-          const e = epById.get(id)!;
-          // 回忆类问句（「什么时候/第一次/国庆去哪儿了」）给情景通道同量纲加成，确保事件问句由情景作答。
-          const boost = episodicQ ? 0.06 : 0;
-          return { kind: "episode" as const, id, text: e.summary, score: info.score * 0.85 + boost, channels: info.channels, episode: e };
-        })
-        .filter((c) => c.score > 0.005);
-      // 事实优先：一般查询只插入高分情景；回忆/事件类问句放宽情景门槛，避免摘要细节缺失时情景被事实淹没
-      const topFactScore = candidates[0]?.score ?? 0;
-      for (const ep of epCandidates) {
-        const keep = episodicQ ? ep.score > 0.0035 : (ep.score > 0.012 || ep.score > topFactScore * 0.75);
-        if (keep) candidates.push(ep);
-      }
-      candidates.sort((a, b) => b.score - a.score);
+      for (const [id, x] of bestFactCos) scored.push({ kind: "fact", id, cos: x.cos, weighted: x.weighted, view: x.view });
+      scored.sort((a, b) => (b.weighted ?? b.cos) - (a.weighted ?? a.cos));
+      const top = scored.slice(0, Math.max(80, limit * 8));
+      top.forEach((x, i) => {
+        const rank = i + 1;
+        addChannel(x.kind, x.id, "vector", HYBRID_RRF.vectorWeight / (HYBRID_RRF.k + rank), {
+          vectorRank: rank,
+          vectorCos: x.cos,
+          ...(x.weighted != null ? { vectorScore: x.weighted } : {}),
+          ...(x.view ? { vectorView: x.view } : {}),
+        });
+      });
     }
 
+    // ── 多路融合重排：绝对余弦（多视图取最优）为主，BM25/精确词面/时态为结构化微调 ──
+    // 不再只靠名次 RRF：余弦差 0.02 与 BM25 名次差同级时，语义更近的候选应排在前面；
+    // 所有微调都由 query 与事实文本/字段动态算出，不引入任何谓词词表或领域规则。
+    const compactQ = normalizeValueKey(q);
+    const candidates: MemoryCandidate[] = [];
+    for (const [key, info] of fused) {
+      const sep = key.indexOf(":");
+      const kind = key.slice(0, sep) as "fact" | "episode";
+      const id = key.slice(sep + 1);
+      if (kind === "fact") {
+        const f = factById.get(id);
+        if (!f) continue;
+        let score = info.vectorScore ?? info.vectorCos ?? 0;
+        if (info.bm25Rank != null) score += 0.02 / Math.sqrt(info.bm25Rank);
+        const valueKey = normalizeValueKey(f.value);
+        let exactScore = 0;
+        if (valueKey.length >= 2 && compactQ.includes(valueKey)) {
+          exactScore = 0.06;
+          score += exactScore;
+        }
+        const pastish = f.status === "superseded" || f.temporal === "past";
+        if (pastIntent && pastish) score += 0.045;
+        else if (!pastIntent && !currentIntent && pastish) score -= 0.04;
+        candidates.push({
+          kind: "fact",
+          id,
+          text: factText(f),
+          score,
+          channels: info.channels,
+          signals: {
+            ...(info.vectorCos != null ? { vectorCos: info.vectorCos, vectorRank: info.vectorRank } : {}),
+            ...(info.vectorView ? { vectorView: info.vectorView } : {}),
+            ...(info.bm25Rank != null ? { bm25Rank: info.bm25Rank, ftsRank: info.bm25Rank } : {}),
+            ...(exactScore > 0 ? { exactScore } : {}),
+          },
+          fact: f,
+        });
+      } else {
+        const e = epById.get(id);
+        if (!e) continue;
+        let score = info.vectorCos ?? 0;
+        if (info.bm25Rank != null) score += 0.02 / Math.sqrt(info.bm25Rank);
+        // 问「什么时候/搬过家吗」是在问事件发生时间/经历，情景（带 occurredAt）优先于静态属性事实
+        if (asksWhen) score += 0.12;
+        if (asksExperience) score += 0.15;
+        candidates.push({
+          kind: "episode",
+          id,
+          text: e.summary,
+          score,
+          channels: info.channels,
+          signals: {
+            ...(info.vectorCos != null ? { vectorCos: info.vectorCos, vectorRank: info.vectorRank } : {}),
+            ...(info.bm25Rank != null ? { bm25Rank: info.bm25Rank, ftsRank: info.bm25Rank } : {}),
+          },
+          episode: e,
+        });
+      }
+    }
+    candidates.sort((a, b) => b.score - a.score);
     return candidates.slice(0, limit);
   }
 
@@ -1250,7 +1445,8 @@ export class MemoryPrimaryService {
       for (const h of hits) {
         if (h.kind === "fact" && h.fact) {
           if (h.fact.status !== "active" || includedFactIds.includes(h.id)) continue;
-          if (h.fact.usagePolicy === "only_when_asked" && !h.channels.includes("exact_predicate")) continue;
+          if (h.fact.temporal === "past") continue;
+          if (h.fact.usagePolicy === "only_when_asked") continue;
           extra.push({ kind: "fact", id: h.id, text: factText(h.fact) });
         } else if (h.kind === "episode" && h.episode) {
           if (includedEpisodeIds.includes(h.id)) continue;
@@ -1329,8 +1525,7 @@ export class MemoryPrimaryService {
     const actor = normalizeActorId(actorId);
     let n = 0;
     for (const f of this.store.findFacts(actor, { status: "active", limit: 5000 })) {
-      const text = factSearchText(f);
-      this.enqueueVector(actor, "fact", f.id, text);
+      this.enqueueFactVectorViews(actor, f);
       n += 1;
     }
     for (const e of this.store.listEpisodes(actor, { includeExpired: false, limit: 5000 })) {
@@ -1365,8 +1560,10 @@ export class MemoryPrimaryService {
   }
 
   /**
-   * 实体关系图谱多跳推理（读侧 BFS，2~3 跳，绝不把推导路径写回事实库）。
-   * 每条边都来自真实 L1 事实（带逐字 user L0 证据），按 validAt/asOf 过滤边有效性。
+   * 实体关系图谱多跳推理（读侧 BFS，2~3 跳，只读不写回）。
+   * 检索完全由 query 动态决定：起点 = query 里出现的实体名/别名（无实体名时从用户本人出发），
+   * 路径打分 = query token 在路径文本上的 IDF 加权重叠（BM25 同源的统计量），
+   * 不再维护「朋友/表姐/老板…」等关系词表或谓词提示正则；最终是否相关交给上层 Agent 精排。
    */
   queryGraph(
     actorId: string,
@@ -1378,7 +1575,7 @@ export class MemoryPrimaryService {
     const q = normalizeText(query);
     if (!q) return [];
 
-    // 1) 收集有效图边（直读 L1，保证墓碑/supersede/极性过滤即时生效）
+    // 1) 有效图边（直读 L1，墓碑/supersede/极性过滤即时生效）
     const edgePool = this.store.listRecallFacts(actor, {
       asOf: opts.asOf,
       txAt: opts.txAt,
@@ -1391,11 +1588,11 @@ export class MemoryPrimaryService {
         if (f.temporal === "past" && !f.validFrom && !f.validTo) return false;
         return true;
       }
-      return f.status === "active" && f.temporal === "current";
+      return f.status === "active" && f.temporal !== "past";
     });
     if (edgePool.length === 0) return [];
 
-    // 2) 名称/别名 -> entityKey 解析（含别名表与实体表，避免硬编码昵称映射）
+    // 2) 名称/别名 -> entityKey（只做实体指称匹配，不做关系词表）
     const nameToKeys = new Map<string, Set<string>>();
     const registerName = (name: string, key: string) => {
       const n = normalizeText(name);
@@ -1409,9 +1606,7 @@ export class MemoryPrimaryService {
       registerName(ent.entityKey, ent.entityKey);
       if (!keyDisplay.has(ent.entityKey)) keyDisplay.set(ent.entityKey, ent.name);
     }
-    for (const al of this.store.listEntityAliases(actor)) {
-      registerName(al.alias, al.entityKey);
-    }
+    for (const al of this.store.listEntityAliases(actor)) registerName(al.alias, al.entityKey);
     keyDisplay.set("user", "用户");
     for (const f of edgePool) {
       const fk = graphEntityKey(f.entity);
@@ -1422,49 +1617,15 @@ export class MemoryPrimaryService {
       registerName(f.value, tk);
     }
 
+    // 3) 起点：query 中出现的实体名/别名 + 用户本人
     const qLower = q.toLowerCase();
-    const nameSeeds = new Set<string>();
+    const anchors = new Set<string>(["user"]);
     for (const [name, keys] of nameToKeys) {
       if (name.length < 2 || name === "user") continue;
-      if (qLower.includes(name.toLowerCase())) for (const k of keys) nameSeeds.add(k);
+      if (qLower.includes(name.toLowerCase())) for (const k of keys) anchors.add(k);
     }
 
-    // 第一跳关系锚点：「我朋友…/我表姐…/我同事…」把 BFS 起点锚定在关系对象（林晓/苏晴/周凯），
-    // 避免从「我」出发遍历无关分支，也避免把「我→朋友」占用多跳预算。
-    const relationSeeds = new Map<string, MemoryFact>();
-    const seedRelSpecs: Array<{ re: RegExp; match: (pred: string) => boolean }> = [
-      { re: /朋友|好友|\bfriend/i, match: (p) => /^(朋友|好友)$/.test(p) || /friend/i.test(p) },
-      { re: /表姐|表哥|表妹|表弟|堂姐|堂哥/, match: (p) => /表姐|表哥|表妹|表弟|堂姐|堂哥/.test(p) },
-      { re: /同事|同僚|\bcolleague|\bcoworker/i, match: (p) => /^(同事|同僚)$/.test(p) || /colleague|coworker/i.test(p) },
-      { re: /老婆|妻子|媳妇|\bwife/i, match: (p) => /^(老婆|妻子|媳妇)$/.test(p) },
-      { re: /老公|丈夫|\bhusband/i, match: (p) => /^(老公|丈夫)$/.test(p) },
-      { re: /女朋友|\bgirlfriend/i, match: (p) => /女朋友|对象/.test(p) },
-      { re: /男朋友|\bboyfriend/i, match: (p) => /男朋友|对象/.test(p) },
-      { re: /同学|室友|\bclassmate|\broommate/i, match: (p) => /^(同学|室友)$/.test(p) || /classmate|roommate/i.test(p) },
-      { re: /邻居|\bneighbor/i, match: (p) => /^邻居$/.test(p) },
-    ];
-    for (const spec of seedRelSpecs) {
-      if (!spec.re.test(q)) continue;
-      for (const f of edgePool) {
-        if (graphEntityKey(f.entity) !== "user") continue;
-        if (!spec.match(f.predicate) && !(f.value.length >= 2 && f.value.length <= 12 && q.includes(f.value) && spec.re.test(f.predicate))) continue;
-        const tk = f.valueKey || graphEntityKey(f.value);
-        if (!relationSeeds.has(tk)) relationSeeds.set(tk, f);
-      }
-    }
-    const explicitEntitySeeds = new Set<string>();
-    for (const k of nameSeeds) {
-      if (!relationSeeds.has(k)) explicitEntitySeeds.add(k);
-    }
-    const anchors = new Map<string, MemoryFact | undefined>();
-    for (const [k, link] of relationSeeds) anchors.set(k, link);
-    for (const k of explicitEntitySeeds) {
-      if (!anchors.has(k)) anchors.set(k, undefined);
-    }
-    if (anchors.size === 0 && (/我|自己|本人/.test(q) || nameSeeds.has("user"))) anchors.set("user", undefined);
-    if (anchors.size === 0) return [];
-
-    // 3) 无向邻接表：LLM 三元组偶有主宾倒置，检索按图连通性遍历、展示保留原始三元组
+    // 4) 无向邻接表（LLM 三元组可能主宾倒置，按连通性遍历）
     interface AdjEdge { fact: MemoryFact; next: string }
     const adj = new Map<string, AdjEdge[]>();
     for (const f of edgePool) {
@@ -1477,65 +1638,54 @@ export class MemoryPrimaryService {
       adj.get(tk)!.push({ fact: f, next: fk });
     }
 
+    // 5) 路径打分：query token 在路径文本上的 IDF 加权覆盖（无任何领域词表）
+    const factTextOf = (f: MemoryFact) => `${f.entity === "user" ? "" : f.entity + " "}${f.predicate} ${f.value}`;
+    const factTokens = new Map<string, Set<string>>();
+    const df = new Map<string, number>();
+    for (const f of edgePool) {
+      const tks = tokenSetForOverlap(factTextOf(f));
+      factTokens.set(f.id, tks);
+      for (const t of tks) df.set(t, (df.get(t) ?? 0) + 1);
+    }
+    const N = Math.max(1, edgePool.length);
+    const idf = (t: string) => Math.log(1 + N / (1 + (df.get(t) ?? 0)));
     const queryTokens = tokenSetForOverlap(q);
-    // 仅排除首尾实体锚点名的关系内容词重叠：避免“问 Caroline 的教育背景”仅靠人名重叠命中 Painting/LGBTQ 链
-    const relTokensOf = (pathFacts: MemoryFact[]) => {
-      const text = pathFacts.map((f) => `${f.predicate} ${f.value}`).join(" ");
-      return tokenSetForOverlap(text);
-    };
-    const scorePath = (pathFacts: MemoryFact[], linkFact?: MemoryFact): number => {
-      const last = pathFacts[pathFacts.length - 1]!;
-      const relTokens = relTokensOf(pathFacts);
-      let relOverlap = 0;
-      for (const t of queryTokens) if (relTokens.has(t)) relOverlap += 1;
-      const lastPredHit = queryMentionsPredicate(q, last.predicate);
-      let anyPredHit = false;
-      for (const f of pathFacts) if (queryMentionsPredicate(q, f.predicate)) anyPredHit = true;
-      // 多跳路径必须命中关系谓词/宾语内容或关系提示；仅靠实体人名重合的路径直接丢弃
-      if (relOverlap === 0 && !lastPredHit && !anyPredHit) return 0;
-      const allText = pathFacts.map((f) => `${f.entity !== "user" ? f.entity : ""}${f.predicate}${f.value}`).join(" ");
-      const allTokens = tokenSetForOverlap(allText);
-      let overlap = 0;
-      for (const t of queryTokens) if (allTokens.has(t)) overlap += 1;
-      let s = relOverlap * 3 + overlap * 1 + pathFacts.length * 0.5;
-      if (lastPredHit) s += 7;
-      if (anyPredHit) s += 3;
-      return s;
+    const scorePath = (pathFacts: MemoryFact[]): number => {
+      const pathTokens = new Set<string>();
+      for (const f of pathFacts) for (const t of factTokens.get(f.id) ?? []) pathTokens.add(t);
+      let score = 0;
+      for (const qt of queryTokens) {
+        if (!pathTokens.has(qt)) continue;
+        let matched = false;
+        for (const f of pathFacts) if (factTokens.get(f.id)?.has(qt)) { matched = true; break; }
+        if (matched) score += idf(qt);
+      }
+      return score;
     };
 
-    interface Found { pathFacts: MemoryFact[]; displayFacts: MemoryFact[]; score: number }
+    interface Found { pathFacts: MemoryFact[]; score: number }
     const found: Found[] = [];
-    const stack: Array<{ key: string; visited: Set<string>; pathFacts: MemoryFact[]; linkFact?: MemoryFact }> = [];
-    for (const [k, link] of anchors) {
-      stack.push({ key: k, visited: link ? new Set([k, "user"]) : new Set([k]), pathFacts: [], ...(link ? { linkFact: link } : {}) });
-    }
+    const stack: Array<{ key: string; visited: Set<string>; pathFacts: MemoryFact[] }> = [];
+    for (const k of anchors) stack.push({ key: k, visited: new Set([k]), pathFacts: [] });
 
     const HUB_DEGREE_LIMIT = 16;
     const MAX_EXPANDED = 6000;
     let expanded = 0;
     while (stack.length > 0 && expanded < MAX_EXPANDED) {
       const cur = stack.pop()!;
-      const budget = cur.linkFact ? Math.max(1, maxHops - 1) : maxHops;
-      if (cur.pathFacts.length >= budget) continue;
+      if (cur.pathFacts.length >= maxHops) continue;
       expanded += 1;
-      const nextEdges = adj.get(cur.key) ?? [];
-      for (const { fact: f, next: tk } of nextEdges) {
+      for (const { fact: f, next: tk } of adj.get(cur.key) ?? []) {
         if (cur.visited.has(tk)) continue;
         const nextPath = [...cur.pathFacts, f];
-        const isMultiHop = nextPath.length >= 2;
-        const directPredicateHit = queryMentionsPredicate(q, f.predicate);
-        if (isMultiHop || directPredicateHit) {
-          const sc = scorePath(nextPath, cur.linkFact);
-          if (sc > 0) {
-            const displayFacts = cur.linkFact && nextPath[0]?.id !== cur.linkFact.id ? [cur.linkFact, ...nextPath] : nextPath;
-            found.push({ pathFacts: nextPath, displayFacts, score: sc });
-          }
+        if (nextPath.length >= 2) {
+          const sc = scorePath(nextPath);
+          if (sc > 0) found.push({ pathFacts: nextPath, score: sc });
         }
-        // 高度节点（如“喜欢/某通用爱好”交汇出的超级枢纽）可作为终点返回，但不继续作为中间桥扩散
         if ((adj.get(tk)?.length ?? 0) > HUB_DEGREE_LIMIT) continue;
         const visited = new Set(cur.visited);
         visited.add(tk);
-        stack.push({ key: tk, visited, pathFacts: nextPath, ...(cur.linkFact ? { linkFact: cur.linkFact } : {}) });
+        stack.push({ key: tk, visited, pathFacts: nextPath });
       }
     }
 
@@ -1543,7 +1693,7 @@ export class MemoryPrimaryService {
     const out: GraphPath[] = [];
     const seenText = new Set<string>();
     for (const item of found) {
-      const chainFacts = item.displayFacts;
+      const chainFacts = item.pathFacts;
       const firstEntity = graphEntityKey(chainFacts[0]!.entity);
       const chainKeys = [firstEntity, ...chainFacts.map((f) => f.valueKey || graphEntityKey(f.value))];
       const text = chainFacts
@@ -1698,40 +1848,11 @@ function shouldProjectGraphEdge(f: MemoryFact): boolean {
   return false;
 }
 
-function queryMentionsPredicate(query: string, predicate: string): boolean {
-  if (query.includes(predicate)) return true;
-  const hints: Record<string, RegExp> = {
-    朋友: /朋友|friend/i,
-    同事: /同事|coworker|colleague/i,
-    表姐: /表姐|表哥|cousin/i,
-    老板: /老板|boss/i,
-    总经理: /总经理|老板|总裁/i,
-    副总经理: /副总经理|副总|负责人|管理层/i,
-    妻子: /妻子|老婆|wife/i,
-    丈夫: /丈夫|老公|husband/i,
-    女儿: /女儿|daughter/i,
-    儿子: /儿子|son/i,
-    职业: /职业|工作|做什么|job|occupation|career/i,
-    工作地点: /在哪工作|哪里工作|工作地点|work/i,
-    居住地: /住哪|住在哪|居住地|live/i,
-    喜欢: /喜欢|爱好|爱干什么|like|love|hobby/i,
-    爱好: /爱好|喜欢|兴趣|hobby|like/i,
-    公司: /公司|company|work/i,
-    宠物: /宠物|猫|狗|叫什么|名字|pet|cat|dog/i,
-    开在: /哪条路|哪里|在哪|位置|地址|开在哪|where|location/i,
-    位于: /哪条路|哪里|在哪|位置|地址|位于|在哪条路|where|location/i,
-    名字: /名字|叫什么|叫啥|名称|name/i,
-    经营: /开.*店|经营|做什么生意/,
-    参加: /参加|加入|去|attend|join|go/i,
-  };
-  return hints[predicate]?.test(query) ?? false;
-}
-
 function tokenSetForOverlap(text: string): Set<string> {
   const s = (text ?? "").toLowerCase();
   const set = new Set<string>();
   for (const w of s.match(/[a-z0-9]{2,}/g) ?? []) set.add(w);
-  const cjk = s.replace(/[a-z0-9\W_]+/g, "");
+  const cjk = s.replace(/[^\u4e00-\u9fff]+/g, "");
   for (let i = 0; i < cjk.length - 1; i++) set.add(cjk.slice(i, i + 2));
   return set;
 }

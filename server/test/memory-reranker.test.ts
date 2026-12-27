@@ -54,6 +54,16 @@ test("rerank：llm 档正常 JSON → 按 relevance 降序", async () => {
   assert.ok(calls[0]!.includes("3. 用户住在杭州"), "候选编号进入 prompt");
 });
 
+test("rerank：llm 档紧凑数组格式 [0.1,0.95,0.4] → 按顺序映射候选并降序", async () => {
+  const client = makeLlmClient("```json\n[0.1, 0.95, 0.4]\n```");
+  const out = await rerankTexts("周末去哪玩", TEXTS, { mode: "llm", client });
+  assert.ok(out, "应成功解析紧凑数组");
+  assert.equal(out![0].index, 1);
+  assert.equal(out![0].relevance, 0.95);
+  assert.equal(out![1].index, 2);
+  assert.equal(out![2].index, 0);
+});
+
 test("rerank：llm 档显式 model 覆盖生效；无 model 且无绑定时不调用（模型按账号统一解析）", async () => {
   const calls: Array<{ model: string }> = [];
   const client: RerankLlmClient = {

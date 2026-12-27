@@ -40,44 +40,41 @@ test("注册表：每个槽位只有一个 owner，且禁止写入清单不含�
 });
 
 test("注册表：越权写入一律抛错（恒为严格模式，无灰度开关）", () => {
-  // 未登记的模块一律越权（2026-11-13：契约从「只有 owner 能写」改为
-  // 「只有登记过的 producer 能写」——memory_summary 有 6 个合法生产者，
-  // 它们都经 owner 落地，不再是各自直写）。
+  // 未登记的模块一律越权
   assert.throws(
-    () => assertMemoryWriter("memory_summary", "SomeUnregisteredModule"),
+    () => assertMemoryWriter("agent_name", "SomeUnregisteredModule"),
     /越权写入/,
   );
   assert.throws(
     () =>
       assertMemoryWriter(
-        "memory_summary",
-        "AgentMemorySyncService",
-        "file:long-term-memory/x.json",
+        "memory_primary",
+        "UnifiedExtractionHook",
+        "sqlite:agentic-memory.db#structured_facts",
       ),
     /越权写入/,
   );
-  assert.doesNotThrow(() => assertMemoryWriter("memory_summary", "AgentMemorySyncService"));
-  // 摘要槽已退役：旧整理器/热路径不再是合法生产者
+  assert.doesNotThrow(() => assertMemoryWriter("agent_name", "AgentIdentityTools"));
+  // 旧整理器/热路径已全部退场
   assert.throws(
-    () => assertMemoryWriter("memory_summary", "MemoryManagerService"),
+    () => assertMemoryWriter("agent_name", "MemoryManagerService"),
     /越权写入/,
   );
   assert.throws(
-    () => assertMemoryWriter("memory_summary", "TurnLifecycle"),
+    () => assertMemoryWriter("agent_name", "TurnLifecycle"),
     /越权写入/,
   );
-  // 档案字段槽位：登记的写者放行，未登记的拦下
-  assert.doesNotThrow(() => assertMemoryWriter("structured_facts", "UnifiedExtractionHook"));
+  // 唯一长期记忆主库：兼容门面登记为合法生产者，未登记模块一律拦下
+  assert.doesNotThrow(() => assertMemoryWriter("memory_primary", "PrimaryFactFacade"));
+  assert.doesNotThrow(() => assertMemoryWriter("memory_primary", "PrimaryUnderstandingFacade"));
   assert.throws(
-    () => assertMemoryWriter("structured_facts", "SomeRandomModule"),
+    () => assertMemoryWriter("memory_primary", "SomeRandomModule"),
     /越权写入/,
   );
 });
 
-test("写入：摘要槽已下线，任务型句子不再落 KV", async () => {
+test("写入：摘要槽已彻底退役，KV 不再保留摘要键", async () => {
   const svc = new AgentMemorySyncService(tempFile("sync.json"));
-  svc.appendMemorySummaryLine(ACTOR, "用户在为小米 18 Pro 比价，纠结性价比，后续还要再看看", "phone");
-  svc.appendMemorySummaryLine(ACTOR, "别再提小米 18 Pro 比价的事了", "phone");
   await svc.flush();
 
   const snap = svc.getSnapshot(ACTOR, [

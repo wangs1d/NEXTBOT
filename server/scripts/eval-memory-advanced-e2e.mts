@@ -31,7 +31,8 @@ const { extractUnified } = await import("../src/agentic-memory/unified-extractor
 const { MemoryPrimaryStore } = await import("../src/memory-primary/store.js");
 const { MemoryPrimaryService, factText, parseAsOf, isPastQuery } = await import("../src/memory-primary/service.js");
 const { NarrativeMemoryFacade } = await import("../src/services/narrative-memory-port.js");
-const { buildPrimarySyncCandidates, searchPrimaryRecallCandidates } = await import("../src/agent/primary-memory-candidates.js");
+const { recallResultToPromptCandidates } = await import("../src/agent/primary-memory-candidates.js");
+const { getMemoryRecallKernel } = await import("../src/memory-primary/recall-kernel.js");
 
 const apiKey = process.env.OPENAI_API_KEY!;
 const baseURL = "https://api.deepseek.com/v1";
@@ -151,9 +152,8 @@ async function main() {
   }
 
   async function retrieveAfter(actor: string, q: string): Promise<{ recall: string[]; rules: string[] }> {
-    const sync = buildPrimarySyncCandidates(primary, actor, q);
-    const asyncC = await searchPrimaryRecallCandidates(primary, actor, q, { limit: 12 }).catch(() => []);
-    const all = [...sync.candidates, ...asyncC];
+    const rr = await getMemoryRecallKernel(primary).recall({ actorId: actor, query: q, scene: "prompt", limit: 12 });
+    const all = recallResultToPromptCandidates(primary, actor, rr);
     all.sort((a, b) => Number(!!b.explicit) - Number(!!a.explicit) || (b.relevance ?? 0) - (a.relevance ?? 0));
     const lines: string[] = [];
     const ids = new Set<string>();

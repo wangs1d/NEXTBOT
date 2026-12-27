@@ -1,14 +1,13 @@
 import { getDataDir } from "../config/data-dir.js";
 import { backgroundRuntime } from "./background-scheduler.js";
 import { decideMemoryAdmission } from "../memory-hub/admission.js";
-import type { MemoryManagerService } from "./memory-manager-service.js";
 import type { AgentMemorySyncService } from "./agent-memory-sync-service.js";
 import type { NarrativeMemoryPort } from "./narrative-memory-port.js";
 import type { UnifiedExtraction } from "../agentic-memory/unified-extractor.js";
 import { isReverseAddressClaim } from "../agentic-memory/unified-extractor.js";
 import type { StructuredFactStore } from "../agentic-memory/structured-fact-store.js";
 import { tailCategoryFor, tailKindOf } from "../agentic-memory/structured-fact-store.js";
-import { extractFactSubject, type UserFactKind } from "./user-fact-store.js";
+import { extractFactSubject, type UserFactKind } from "./user-personalization/user-profile-facts.js";
 import {
   compileRunInputHash,
   getMemoryCompileLedger,
@@ -21,11 +20,9 @@ import {
   normalizeDetectedProfileFact,
 } from "../memory/fact-vocabulary.js";
 import { getDailyJournalService } from "./daily-journal-service.js";
-import { getDailyDigestService } from "./daily-digest-service.js";
 import { getShortTermMemoryGatewayService } from "./short-term-memory-gateway.js";
 import { bypassChatRequestExtras } from "../external-model/resolve-provider.js";
 import { unifiedLlmClient } from "../external-model/unified-llm.js";
-import { UserFactStore } from "./user-fact-store.js";
 import { mkdir } from "node:fs/promises";
 import { mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -544,8 +541,6 @@ export class NightlyMemoryTaskService {
   private runStateLoaded = false;
   /** 正在处理中的 actor（防止同一 actor 的夜间任务并发重入） */
   private readonly actorsInFlight = new Set<string>();
-  private memoryManager: MemoryManagerService | null = null;
-  private factStore: UserFactStore | null = null;
   /** 经历片段来源（life_episodes）；未注入时跳过经历沉淀 */
   private lifeModel: { loadEpisodes(actorId: string): SedimentEpisodeRow[] } | null = null;
   /**
@@ -602,11 +597,9 @@ export class NightlyMemoryTaskService {
   }
 
   setDependencies(
-    memoryManager: MemoryManagerService | null,
     memorySync: AgentMemorySyncService | null,
     narrativeMemory?: NarrativeMemoryPort | null,
   ): void {
-    this.memoryManager = memoryManager;
     this.memorySync = memorySync;
     this.narrativeMemory = narrativeMemory ?? null;
   }
@@ -740,9 +733,8 @@ export class NightlyMemoryTaskService {
     consolidated: boolean;
     archived: boolean;
     slotResync?: Record<string, { facts: number; preferences: number; keptRecent: number }>;
-    /** ⑥ 巩固流水线收尾统计（关闭的悬空问句 / 生成的一日回顾条数 / 遗忘衰减扫描） */
+    /** ⑥ 巩固流水线收尾统计（关闭的悬空问句 / 遗忘衰减扫描） */
     pipeline?: {
-      recaps: number;
       questionsClosed: number;
       decay?: { scanned: number; decayed: number; pruned: number };
     };
@@ -753,7 +745,6 @@ export class NightlyMemoryTaskService {
       archived: false,
       pipeline: undefined as
         | {
-            recaps: number;
             questionsClosed: number;
             decay?: { scanned: number; decayed: number; pruned: number };
           }
@@ -1097,7 +1088,6 @@ export class NightlyMemoryTaskService {
     await this.consolidateSummaries(ids);
     await this.consolidateDailyJournals(ids);
     await this.runDreamPhase(ids);
-    await this.migrateLegacyTailFacts(ids);
     // M3：提交后不变量自检（同 kind+subject 不得双 active / active 必须有非空证据值）。
     await this.auditFactStoreInvariants(ids);
     await this.runHubLifecycle(ids);
@@ -1120,18 +1110,12 @@ export class NightlyMemoryTaskService {
   private async auditFactStoreInvariants(actorIds: string[]): Promise<void> {
     try {
       const structured = await this.getStructuredFactStore();
-      const legacy = this.getFactStore();
+      if (!structured) return;
       for (const actorId of actorIds) {
-        // 长尾事实的家是 structured_facts（category=tail:*）；JSON 库只在
-        // 结构化库不可用时才是写入侧，此时按同一口径审计它的存量。
+        // 长尾事实统一由主库/结构化投影承载；旧行式 JSON 事实库已退役。
         const facts = structured
-          ? structured
-              .getTailFacts(actorId)
-              .map((f) => ({ key: f.field, value: f.value }))
-          : (await legacy.getFacts(actorId)).map((f) => ({
-              key: `${f.kind}:${f.subject}`,
-              value: f.value,
-            }));
+          .getTailFacts(actorId)
+          .map((f) => ({ key: f.field, value: f.value }));
         const seen = new Set<string>();
         let anomalies = 0;
         for (const fact of facts) {
@@ -1147,32 +1131,6 @@ export class NightlyMemoryTaskService {
       }
     } catch (err) {
       console.warn("[NightlyMemory] 不变量自检失败:", err);
-    }
-  }
-
-  /**
-   * 存量收敛：legacy user-facts JSON 里的长尾事实搬进 structured_facts
-   * （category=tail:<kind>）。幂等——按值去重，已存在的跳过；JSON 不再被
-   * 写入，迁移完成后只是只读历史。
-   */
-  private async migrateLegacyTailFacts(actorIds: string[]): Promise<void> {
-    const structured = await this.getStructuredFactStore();
-    if (!structured) return;
-    let migrated = 0;
-    for (const actorId of actorIds) {
-      try {
-        migrated += await migrateLegacyTailFactValues(
-          structured,
-          actorId,
-          await this.getFactStore().getFacts(actorId),
-          "NightlyMemoryTaskService",
-        );
-      } catch (err) {
-        console.warn(`[NightlyMemory] 长尾事实迁移失败（actor=${actorId}）:`, err);
-      }
-    }
-    if (migrated > 0) {
-      console.log(`[NightlyMemory] 长尾事实迁移: ${migrated} 条 user-facts JSON → structured_facts(tail:* )`);
     }
   }
 
@@ -1465,34 +1423,16 @@ export class NightlyMemoryTaskService {
   }
 
   /**
-   * ⑥ 巩固流水线收尾（一次跑完，2026-11-08）。
-   *
-   * 与现有 dreaming 共用同一入口，不新建独立巩固器：
-   *   日结摘要（digest）→ 事实升格（extractFactsFromJournals 已在上游完成）
-   *   → 关闭悬空问句（STM 会话状态槽）→ 一句话回顾（digest summaryLayer）
-   *
-   * 问句本体不删除：①原文窗口与情景日志里的 agent 问句保持原样，这里只清
-   * 「待追问」标记，保证夜间之后不会跨天复读同一个问题。
+   * 夜间巩固收尾：关闭悬空问句、补扫重要日子并执行遗忘衰减。
+   * 原始事件与长期记忆已在同一夜间主链路处理，不再生成第二份日结摘要。
    */
   private async runConsolidationPipeline(actorIds?: string[]): Promise<{
-    recaps: number;
     questionsClosed: number;
     decay: { scanned: number; decayed: number; pruned: number };
     importantDates: number;
   }> {
     const targets = actorIds ?? this.getAllActorIds();
-    // 按目标账号收口悬空问句：禁止一次夜间巩固把其他用户的会话状态一并清掉
     const questionsClosed = getShortTermMemoryGatewayService()?.closePendingQuestions(targets) ?? 0;
-
-    const digest = getDailyDigestService();
-    let recaps = 0;
-    for (const actorId of targets) {
-      try {
-        if (digest.consolidateDayRecap(actorId)) recaps += 1;
-      } catch (err) {
-        console.error(`[NightlyMemory] day recap failed for ${actorId}:`, err);
-      }
-    }
 
     // 重要日子回扫（2026-12-24）：从结构化事实/画像里补抽显式生日、纪念日（规则抽取，幂等），
     // 给对话实时抽取漏掉的存量信息补链；由 create-app-services 注入，缺省跳过。
@@ -1520,11 +1460,11 @@ export class NightlyMemoryTaskService {
     }
 
     console.log(
-      `[NightlyMemory] Consolidation pipeline: questionsClosed=${questionsClosed} recaps=${recaps} ` +
+      `[NightlyMemory] Consolidation pipeline: questionsClosed=${questionsClosed} ` +
         `importantDates=${importantDates} ` +
         `decay(scanned=${decay.scanned}/decayed=${decay.decayed}/pruned=${decay.pruned})`,
     );
-    return { recaps, questionsClosed, decay, importantDates };
+    return { questionsClosed, decay, importantDates };
   }
 
   /** 注入重要日子夜间回扫（create-app-services 接线；返回本轮新写入/更新的条数） */
@@ -1546,15 +1486,6 @@ export class NightlyMemoryTaskService {
   private decayRunner:
     | ((actorIds: string[]) => Promise<{ scanned: number; decayed: number; pruned: number }>)
     | null = null;
-
-  /** 事实主库（懒初始化；可用 USER_FACT_STORE_DIR 覆盖存储目录，测试注入用） */
-  getFactStore(): UserFactStore {
-    if (!this.factStore) {
-      const dir = process.env.USER_FACT_STORE_DIR?.trim();
-      this.factStore = dir ? new UserFactStore(dir) : new UserFactStore();
-    }
-    return this.factStore;
-  }
 
   /**
    * 计划到期扫描（独立入口，2026-10-19 P0 修复）。
@@ -1595,10 +1526,6 @@ export class NightlyMemoryTaskService {
     } catch {
       return null;
     }
-  }
-
-  setFactStore(store: UserFactStore): void {
-    this.factStore = store;
   }
 
   /** 注入经历片段来源（LifeModelStore），启用夜间「经历 → 长期事实」沉淀。 */
@@ -1966,28 +1893,38 @@ export class NightlyMemoryTaskService {
           duplicated += 1;
           continue;
         }
-        const structuredStore = await this.getStructuredFactStore();
-        const tailWritten = structuredStore
-          ? structuredStore.applyFact(
-              {
-                actorId,
-                field: extractFactSubject(fact.kind, text),
-                value: text,
-                confidence: 0.7,
-                sourceRef: "nightly-extract",
-                category: tailCategoryFor(fact.kind),
-              },
-              "NightlyMemoryTaskService",
-            ) !== null
-          : false;
-        if (!tailWritten) {
-          // 降级：结构化事实库不可用（未启用/被拒）时才退回行式 JSON 库。
-          await this.getFactStore().upsertFact(actorId, {
-            kind: fact.kind,
+        let tailWritten = false;
+        const { getMemoryComponents } = await import("../agentic-memory/index.js");
+        const primary = getMemoryComponents().primary;
+        if (primary) {
+          const { getMemoryWriteGateway } = await import("../memory-primary/write-gateway.js");
+          const res = getMemoryWriteGateway(primary).writeFact(actorId, {
+            entity: "user",
+            predicate: extractFactSubject(fact.kind, text),
             value: text,
-            source: "nightly-extract",
-            confidence: 0.7,
+            temporal: "current",
+            confidence: 0.55,
+            epistemic: "inferred",
+            sourceRef: "nightly-extract",
+            metadata: { source: "nightly-extract", tailKind: fact.kind },
           });
+          tailWritten = res.ok;
+        } else {
+          const structuredStore = await this.getStructuredFactStore();
+          tailWritten = structuredStore
+            ? structuredStore.applyFact(
+                {
+                  actorId,
+                  field: extractFactSubject(fact.kind, text),
+                  value: text,
+                  confidence: 0.7,
+                  sourceRef: "nightly-extract",
+                  category: tailCategoryFor(fact.kind),
+                },
+                "NightlyMemoryTaskService",
+              ) !== null
+            : false;
+
         }
         ledger.markOp(tailOp);
         canonical += 1;
@@ -2038,6 +1975,23 @@ export class NightlyMemoryTaskService {
     sourceText: string,
   ): Promise<boolean> {
     try {
+      const { getMemoryComponents } = await import("../agentic-memory/index.js");
+      const primary = getMemoryComponents().primary;
+      // 单一写入：主库启用后夜间档案字段直接走统一写网关，不再写旧 structured_facts 等启动同步回灌。
+      if (primary) {
+        const { getMemoryWriteGateway } = await import("../memory-primary/write-gateway.js");
+        const outcome = getMemoryWriteGateway(primary).writeFact(actorId, {
+          entity: "user",
+          predicate: field,
+          value,
+          temporal: "current",
+          confidence: 0.55,
+          epistemic: "inferred",
+          sourceRef: "nightly-extract",
+          metadata: { source: "nightly-extract", sourceText: sourceText.slice(0, 120) },
+        });
+        return outcome.ok;
+      }
       const factStore = await this.getStructuredFactStore();
       if (!factStore) return false;
       const result = factStore.applyFact(
@@ -2222,7 +2176,6 @@ export class NightlyMemoryTaskService {
    * 也只是本地计算，不再产生 LLM 调用。
    */
   private async runDreamPhase(actorIds?: string[]): Promise<{
-    recaps: number;
     questionsClosed: number;
     decay: { scanned: number; decayed: number; pruned: number };
   }> {

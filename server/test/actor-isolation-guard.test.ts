@@ -84,7 +84,6 @@ const GLOBAL_TABLES: Record<string, string> = {
   resource_schema: "工具资源 Schema",
   // 全局元信息 / 游标 / 内部回执
   hm_meta: "图谱存储全局元信息",
-  lifecycle_kv: "生命周期全局游标 KV",
   memory_inbox_meta: "记忆收件箱全局元信息",
   memory_meta: "记忆主库 schema 版本元信息",
   meta: "各类 schema 版本 meta",

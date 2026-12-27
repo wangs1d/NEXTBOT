@@ -10,9 +10,8 @@ const SAMPLE_MEMORY: AgentPromptMemoryContext = {
   toneGuidance: "brief",
   relationshipGuidance: "warm",
   taskContext: "Handle the current user request only.",
-  userProfile: "Prefers conclusion first.",
+  residentProfile: "【常驻画像】\n- 称呼：大哥\n- 姓名：王铭川",
   narrativeRecall: "The user has been tracking AI news recently.",
-  memorySummary: "Has two meetings today.",
   memoryCurrentMission: "Check news and today's schedule.",
   currentTime: "2026-07-18 20:00:00",
 };
@@ -43,7 +42,7 @@ test("dynamic mode strips stable prompt fields and keeps dynamic ones", () => {
   assert.equal(sanitized?.relationshipGuidance, undefined);
   assert.equal(sanitized?.taskContext?.includes("Handle the current user request only."), true);
   assert.equal(sanitized?.narrativeRecall, SAMPLE_MEMORY.narrativeRecall);
-  assert.equal(sanitized?.memorySummary, SAMPLE_MEMORY.memorySummary);
+  assert.equal(sanitized?.residentProfile, SAMPLE_MEMORY.residentProfile);
 });
 
 test("minimal mode keeps on-demand event recall block", () => {

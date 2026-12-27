@@ -13,6 +13,7 @@
 import { createHash } from "node:crypto";
 import type { FactPolarity, FactValueArity } from "./types.js";
 import type { MemoryPrimaryService } from "./service.js";
+import { getMemoryWriteGateway } from "./write-gateway.js";
 import { makeEvidence } from "../agentic-memory/claim-metadata.js";
 
 export interface ManualFactDraft {
@@ -29,6 +30,9 @@ const EXPLICIT_PREDICATES = [
   "职位", "工作年限", "饮食口味", "饮食偏好", "饮食禁忌", "忌口", "过敏", "宠物", "宠物昵称", "爱好",
   "兴趣", "喜欢", "不喜欢", "技能", "技术栈", "运动", "电影", "书籍", "计划", "目标",
   "妻子", "丈夫", "配偶", "伴侣", "女儿", "儿子", "父亲", "母亲", "朋友", "公司地点", "办公地点",
+  // 财务资产（敏感类；用户手动录入/导入时同样走主库统一入口）
+  "持仓", "重仓", "重仓股", "持仓最重", "仓位", "持股", "股票", "基金", "证券", "投资", "理财",
+  "收入", "工资", "薪资", "年薪", "月薪", "总资产", "资产", "存款", "负债", "房贷", "车贷", "贷款",
 ];
 
 const PREDICATE_ALT = [...EXPLICIT_PREDICATES]
@@ -190,7 +194,7 @@ export function writeManualFactsToPrimary(
   let written = 0;
   const rejected: Array<{ predicate: string; reason: string }> = [];
   for (const d of drafts) {
-    const outcome = primary.recordFact(actorId, {
+    const outcome = getMemoryWriteGateway(primary).writeFact(actorId, {
       predicate: d.predicate,
       value: d.value,
       ...(d.valueArity ? { valueArity: d.valueArity } : {}),

@@ -515,8 +515,12 @@ export class UserProfileAggregator {
     memorySync?: ProfileAuthorityDeps["memorySync"],
     forgottenFields?: readonly string[],
   ): Promise<ProfileAuthorityReport> {
+    const { getMemoryComponents } = await import("../agentic-memory/index.js");
+    if (getMemoryComponents().primary) {
+      // 主库唯一权威：旧 markdown 收敛会按单值 canonical 重投影并误删主库多值事实。
+      return { actorId, fields: {}, profileChanged: false, legacyProfileKvCleared: false };
+    }
     return this.runSerialized(actorId, async () => {
-      const { getMemoryComponents } = await import("../agentic-memory/index.js");
       return reconcileProfileFactsFromStores(actorId, {
         profileStore: this.store,
         factStore: getMemoryComponents().factStore,

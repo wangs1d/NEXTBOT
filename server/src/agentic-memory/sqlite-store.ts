@@ -22,9 +22,13 @@ import { openSqlite } from "../storage/sqlite.js";
 import { getAgenticMemoryDir } from "./env.js";
 
 export function getAgenticSqlitePath(): string {
+  // 2026-12-27 统一单库：旧的 agentic-memory.db 已退役，所有仍活跃的辅助表
+  // （memory_doc / commitments / memory_events / 重要日子 / 清空屏障 / 生命周期票据等）
+  // 一律落进唯一主库 memory-primary.db，不再产生第二份数据库文件。
   return (
     process.env.AGENT_AGENTIC_MEMORY_DB?.trim() ||
-    join(getAgenticMemoryDir(), "agentic-memory.db")
+    process.env.AGENT_MEMORY_PRIMARY_DB?.trim() ||
+    join(getAgenticMemoryDir(), "memory-primary.db")
   );
 }
 

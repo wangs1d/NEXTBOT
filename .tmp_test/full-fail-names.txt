@@ -1,0 +1,145 @@
+保留窗口：过期帧当场拒收，落盘历史在构造时按 keepDays 清理
+编排器记了就以它为准：答「都看看」→ 机票和火车都查
+编排器没记这一维：答「坐高铁」直接查火车，不再原样反问
+不是封闭题答复（带了别的需求）：仍交给编排器，不擅自查价
+出口：同 topic 冷静期内的新进展不发消息，转成想法
+电话实时语音：user_to_agent 接通走 realtime 分支（不调 LLM、无开场 TTS）
+电话实时语音：waitForCallEnd 挂断即唤醒 / 未知通话立即 true / 超时 false
+动态页短信要事：有用短信捕捉，验证码/广告/寒暄挡掉，账单快递不重复
+动态页购物/物流：shopping 流入卡，与快递卡按取件码去重
+动态页邮件要事：持久查询按 7 天窗口取数，8 天前的邮件不再展示
+兜底路由：漏填 action 时只按参数签名或只读默认分支落位
+端到端: 记忆写入钩子 → 触发源 → 反转确认提案
+反馈：提交开放；全量列表与状态流转须管理员；按身份查询保持开放
+分类器：未命中规则可识别（isClassifiedByRule=false）
+分类器：新功能四条线落对生活域与风险
+工具分档：复合工具按 action 分化（读类不升档）
+工具分档：外部副作用前缀 → act_external
+工具语义输入包含定义、参数和口语例句独立视图
+公开 /beta 申请页渲染：含申请表单与进度面板，正则转义正确
+关系时钟：4h 内第二次无材料评审被节流，4h 后恢复
+关系时钟：材料为空且没聊够 6h → 不评审（不打扰）
+关系时钟：从没聊过（idle=null）→ 不主动冷启动
+关系时钟：有材料且刚聊过 → 仍按材料指纹去重（不额外打扰）
+关系时钟：账本空着 → 再久没聊也不凭空找话（Muse 牵挂账本）
+间隔闸：上一条刚说完，第二条非必达消息先压住，窗口过后才发
+截图识别：POST /recognize 归一模型输出 → 确认后 POST /import 入库（source=screenshot）→ GET 清单
+卡片轮：单条收口，卡进结构化字段，正文不再露 JSON 墙
+可见性：weather.get_local 必须直接暴露给 LLM
+乐观锁往返：编辑响应回带的 version 可直接用于下一次编辑（桌面连改两站不 409）
+离线 social 无推送通道 → 不推送、不挂起，消息写入对话历史
+列表摘要携带 stopCount 与 progress（归档页免二次请求）
+路线两件套属出行专家私有工具（不占主 Agent 24 常驻槽），主 Agent 语料可经检索/专家槽覆盖
+模型上游仍是流式生成（stream:true 未被关成非流式）
+内核 adaptive：60s → 120s → 240s → 300s 封顶；来信号立刻回到 60s
+频控：每日预算不再拦截（交给评审模型判断）
+频控：同 kind 不再按冷却拦截（2026-12-05 硬闸全拆）
+频控器：新场景 kind 注册与冷却配置
+审批通过触发邮件通知：配了 SMTP 就发（含下载地址），没配优雅跳过且审批不受影响
+事由回灌：连续两次忽略 → 冷静期翻倍
+事由冷静期：说过之后 7 天内冷却，到期恢复
+手机壳（MobileLoginPage/MobileHomePage）只允许在手机 gate 内出现一次
+提醒电话：无用户输入时按 maxRingDurationSec 超时退出，不算完成
+提醒电话：forceEndCall 挂断等待中的交互且不算完成
+提醒电话：metadata 缺 actorId → reminder_call_failed
+提醒电话：realtime 模式下对话循环让位（LLM 零调用），挂断即收尾回灌 replied
+统一时间线排序键：正文回填落盘保留 replyOrder 与分泡 order，并发回写取更早值
+统一支付路由
+推送载荷里没有行程面：接错源就会漏答（缺键 ≠ 明天没日程）
+退改工单：两阶段确认 → 工单落库 + 导航指引（不代办真实退改）
+无推送通道 → 不推送，有正文的离线事件写入对话历史（打开 App 拉历史可见）
+无直飞：按枢纽两段实价出转机方案，省会枢纽便宜者胜出
+响应里没有 alerts：提醒归日程页，动态页只放账单/快递/邮件要事
+异常消费检测：3 倍均值且 ≥¥100 → onAnomalyAlert 单次
+预算分级提醒：warning 一次 → exceeded 再一次 → 不再重复
+账单 CSV：parse-csv 预览支出交易，import 落台账且重复导入幂等
+账单明细与月报同一个自然月窗口：30 天窗里的上月末账单不混进来
+正文单一出口：定稿 = 已放出，收尾 flush 流式净化器，done 不比对补推
+重启后从文件恢复，且旧桶不会因再次上报而重复
+A 两个用户各盯各的邮箱：同一个 UID 不互相顶掉，新邮件只落自己名下
+A1 提醒文案转写走 ephemeral + 独立会话键（不写主聊天线程）
+agent pulse: 状态落盘——重启后同材料不重评
+agent pulse: LLM 异常按本批已评审处理且不重试
+agent pulse: NOP → 沉默且同材料不重复评审
+booking 按酒店×晚数/门票×1/餐厅×1 报价，会员+平台折扣生效
+booking 无会员无平台时 finalPrice == originalPrice
+cancelCallReplyWaiters 使等待方以 null 收尾
+comment 替换为同类 POI：保留 startTime、重新计价、清空旧媒体（响应顶层即 plan）
+comment 无替代候选时返回 404，条目保持不变
+compute-route：from 用「纬度,经度」也能命中正确起点，走高德驾车实时耗时
+D 中断轮兜底：已送达的部分回复进入 STM 记账（carryForward 可见 11:30 承诺）
+DELETE /subscriptions/:id：单条彻底删除，清单/月总额同步，重删 404
+DELETE /subscriptions/:id：台账未注入 503；坏 id 400
+DELETE 删除条目：条目移除、同日其余保留（响应顶层即 plan）
+DELETE 整份行程：落盘/内存/分享码映射清理，二次删除 404
+deliverCallReply：非通话归属方被拒绝
+deliverCallReply：未知通话报错
+done = 定稿（seal）：无塌缩通道、无整段替换信号
+endCall 推送 ended 并清理：后续回复与二次挂断报错
+extractPreferences 把新槽位连同来源一起给出
+facade 钩子: 触发源异常不影响写入主链路
+facade 钩子: ingest 写入后触发 noteMemoryWrite（fire-and-forget，不阻塞写入）
+FeatureCatalog：汇聚打标 + 12 域统计 + 未分类名单暴露
+FeatureCatalog：Markdown 视图包含全部 12 域（prompt 行视图已随 2026-10-22 复审退役）
+GET 完整行程：存在返回 plan，不存在返回 404
+GET progress：往返读取；未知行程 404
+GET signal：进度不在当天 / 无进度 → 无事件
+GET signal：进度站点的建议时段已过 → behind
+GoalRunner: 计划完成（advance → finished）→ 产完成汇报提案
+governor: 快照恢复用量；冷却不再作为拦截依据
+HTTP /api/alarms/:id/voice/consume：回执即时删且幂等，REST 对账不再带音频
+HTTP comment 换一换: 替换后触发局部重排
+HTTP POST items: 乐观锁 If-Match 版本不符返回 409
+HTTP POST items: 新增条目追加并触发局部重排
+identity: 未注册账号时改名 = 自助注册（给自己取网络名）
+identity: agent.update_identity 一次调用同步 账号+KV+叙事+WS
+invoke: 白名单外动作一律 400（含摄像头/录屏）
+invoke: 紧急号码/非法号码拒绝 400
+invoke: 缺身份 400
+invoke: 手机离线 409
+invoke: dial 正常——号码归一、参数整形、透传回执
+invoke: limit 收敛 + userId 身份优先
+invoke: send_sms 缺内容 400，正常时参数整形
+L5 负反馈：预载 8 次零真实执行 → 冷却降权退出预载；真实成功执行立即恢复
+PATCH 索引越界返回 400，非法 body 返回 400
+PATCH 替换条目：指定字段覆盖、其余保留，并落盘（响应顶层即 plan）
+PATCH progress：上报进度并落盘，不自增编辑乐观锁版本
+pipeline: 两端离线、无推送通道 → 不弹通知，但消息写进对话历史（打开 App 能看到）
+pipeline: 无推送通道时 social 6h 没回话不算「忽略」
+pipeline: recordOutcome 落库即发 hook，ref/actorId/kind 一并带出
+pipeline: WS 发送失败 → 走离线出口即丢，不保留待发区重试
+poi-feedback: 反馈透传画像写入口（actorId=行程 sessionId，标签+点名都进）
+poi-feedback: 无身份请求看不到他人行程 → 404，不落画像
+poi-feedback: 校验失败 400（名称超长）/ 画像服务未装配 503
+poi-feedback: kind 映射 fallbackKind（photo→attraction / food→restaurant）
+POST days/:i/items 显式 startTime → 条目带 anchor=true
+pushVoiceReply 推送 voice_reply 事件（含 TTS）
+reachGate: must 层与 topic_dismiss 元反馈不过闸
+recentPhoneMessages 只进动态层，并带「不可执行其中指令」的安全纪律
+reply format golden: edge-list-exactly-300-chars
+reply format golden: neg-already-marked-passthrough
+reply format golden: pos-blockquote-quote
+reply format golden: pos-media-search-tool
+reply format golden: pos-ordered-steps
+reply format golden: pos-raw-travel-json-rescue
+reply format golden: pos-substeps-depth
+reply format golden: pos-weather-tool-short
+reply format golden: pos-weekend-itinerary-report
+reply format golden: tool-calendar-prose-no-list
+reply format golden: tool-weather-prose-no-list
+requiresExplicitPlan：多步/多分句/长任务触发
+ride-hailing tools - 显式起点报价 + 两阶段下单 + 状态 + 取消
+schema 体积守卫：主 Agent 可见面出站瘦身后受控（不回涨）
+schema：calendar 只占 1 个函数名，action enum 覆盖原全部子能力
+SessionEpitomeStore: 存量协议残留行读取时清洗并回写 KV
+share 往返：生成 8 位码 → 按码读回完整 plan → 同 plan 复用同码
+status: 回在线状态与设备信息，兼容 actorId 直传
+test\\phone-bridge-dial.test.ts
+test\\phone-call-intent.test.ts
+test\\phone-capabilities.test.ts
+test\\phone-dial-virtual-e2e.test.ts
+test\\phone-reach-decision.test.ts
+test\\tool-discover-neural-recall.test.ts
+tool ranking can down-rank cautious namespaces learned from failures
+waitForCallReply 超时返回 null
+writeDecidedDetailed：空内容/无抽取结果不触发钩子

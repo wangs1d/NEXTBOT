@@ -124,9 +124,12 @@ test("identity: agent.update_identity 一次调用同步 账号+KV+叙事+WS", a
   assert.ok(identity);
   assert.equal(identity.displayName, "晚潮");
   assert.equal(identity.origin, "self");
-  // 3) 叙事记忆已落（人生史事件）
-  const summary = String(memorySync.getSnapshot(actorId, ["memory_summary"]).entries["memory_summary"] ?? "");
-  assert.match(summary, /我为自己取名「晚潮」/);
+  // 3) 旧 KV memory_summary 槽位已退役：改名只写身份权威与人生史事件，不再写摘要副本
+  assert.equal(
+    memorySync.getSnapshot(actorId, ["memory_summary"]).entries["memory_summary"],
+    undefined,
+    "memory_summary 槽已删除，不得再写入",
+  );
   // 4) WS 广播已发（客户端即时刷新）
   assert.ok(sent.some((m) => m.type === "identity_renamed"));
 });
@@ -161,12 +164,10 @@ test("identity: 未注册账号时改名 = 自助注册（给自己取网络名�
   assert.equal(account.displayName, "17赫兹");
   assert.equal(account.setupComplete, true);
 
-  // 5) 叙事记忆：只有 displayName、没有 handle 时不许拼出「（@）」残括号
-  //    （2026-11-09 真实数据里出现过「用户为我取名「17赫兹」（@）」）
+  // 5) 旧 KV memory_summary 已退役：只有 displayName、没有 handle 时也不会再拼出「（@）」残括号
   await memorySync.flush();
-  const summary = String(memorySync.getSnapshot(actorId, ["memory_summary"]).entries["memory_summary"] ?? "");
-  assert.match(summary, /取名「17赫兹」/);
-  assert.ok(!summary.includes("（@）"), `叙事行残留空 handle 括号: ${summary}`);
+  const summary = memorySync.getSnapshot(actorId, ["memory_summary"]).entries["memory_summary"];
+  assert.equal(summary, undefined, "memory_summary 槽已删除，不再产生空 handle 残括号");
 });
 
 test("identity: prefs 落盘持久化（重启不丢名字）", async () => {

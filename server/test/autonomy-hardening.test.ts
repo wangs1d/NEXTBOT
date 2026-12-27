@@ -242,7 +242,8 @@ test("ToolCallGuard：TTL 内同参成功回放、异参放行、审计脱敏、
 });
 
 test("风险分级口径：money/irreversible 命中、未知工具保守归 write", () => {
-  assert.equal(classifyToolRisk("alipay.balance.query"), "money");
+  assert.equal(classifyToolRisk("alipay.pay-402"), "money");
+  assert.equal(classifyToolRisk("alipay.balance.query"), "read_only");
   assert.equal(classifyToolRisk("wallet.transfer"), "money");
   assert.equal(classifyToolRisk("shopping.order.place"), "money");
   assert.equal(classifyToolRisk("payment.create_order"), "money");

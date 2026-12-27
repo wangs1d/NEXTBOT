@@ -32,6 +32,12 @@ export async function reconcileProfileFactsRuntime(
   memorySync: MemorySyncLike | null,
   forgottenFields?: readonly string[],
 ): Promise<ProfileAuthorityReport> {
+  // memory-primary 是唯一事实源后，旧「结构化事实→画像 markdown」收敛必须停用：
+  // 旧 factStore 门面只给单值 canonical 投影，legacy 净噪/压缩还会删掉多值事实与原句，
+  // 再经行级 diff 反向遗忘主库（2026-12-27 实测会误删 饮食偏好/爱好/作息）。
+  if (getMemoryComponents().primary) {
+    return { actorId, fields: {}, profileChanged: false, legacyProfileKvCleared: false };
+  }
   const profileStore = new UserProfileStore();
   return reconcileProfileFactsFromStores(actorId, {
     profileStore,

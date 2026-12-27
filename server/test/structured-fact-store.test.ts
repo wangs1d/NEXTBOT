@@ -33,8 +33,6 @@ import {
   normalize,
   parseJsonObject,
 } from "../src/agentic-memory/unified-extractor.js";
-import { AgenticMemoryIngestService } from "../src/agentic-memory/ingest.js";
-import type { MemoryIndex as Memory } from "../src/agentic-memory/memory-index.js";
 
 async function withStore(fn: (store: StructuredFactStore) => Promise<void>): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), "structured-facts-"));
@@ -162,30 +160,6 @@ test("clearFact: 字段级遗忘（用户明确要求忘掉）supersede 下线�
   });
 });
 
-test("renderForPrompt: 低置信条目带「不要把话说满」标注，高置信不带", async () => {
-  await withStore(async (store) => {
-    store.applyFact({ actorId: "user-1", field: "居住地", value: "兴义", confidence: 0.9 });
-    store.applyFact({ actorId: "user-1", field: "生日", value: "3 月 15 日", confidence: 0.4 });
-
-    const block = store.renderForPrompt("user-1");
-    assert.ok(block);
-    assert.ok(block!.includes("- 居住地：兴义"));
-    // 高置信条目不带标注
-    const locationLine = block!
-      .split("\n")
-      .find((l) => l.startsWith("- 居住地："));
-    assert.ok(locationLine);
-    assert.ok(!locationLine!.includes("置信度低"));
-    // 低置信条目有标注（断言标注紧跟在生日行）
-    const birthdayLine = block!
-      .split("\n")
-      .find((l) => l.startsWith("- 生日："));
-    assert.ok(birthdayLine);
-    assert.ok(birthdayLine!.includes("置信度低"));
-    assert.ok(birthdayLine!.includes("不要把话说满"));
-  });
-});
-
 test("normalize: 解析 forget（用户明确要求忘掉的字段），reject 决策下清空", () => {
   const raw = parseJsonObject(
     JSON.stringify({
@@ -246,27 +220,6 @@ test("matchFieldsInText: 问句命中字段名直达当前值；单字字段不�
     assert.equal(hit.length, 1);
     assert.equal(hit[0]!.field, "职业");
     assert.equal(store.matchFieldsInText("user-1", "今天天气怎么样").length, 0);
-  });
-});
-
-test("renderForPrompt: 渲染事实块，命中字段带寻址标记，换值附演变历史", async () => {
-  await withStore(async (store) => {
-    store.applyFact({ actorId: "user-1", field: "居住地", value: "杭州" });
-    store.applyFact({ actorId: "user-1", field: "居住地", value: "上海" });
-    store.applyFact({ actorId: "user-1", field: "职业", value: "全栈开发" });
-
-    const block = store.renderForPrompt("user-1", new Set(["职业"]));
-    assert.ok(block);
-    assert.ok(block!.includes("【用户档案·结构化事实】"));
-    assert.ok(!block!.includes("确定性高于其他记忆来源"), "无证据旧记录不能宣称绝对权威");
-    assert.ok(block!.includes("- 职业：全栈开发"));
-    assert.ok(block!.includes("- 居住地：上海"));
-    assert.ok(block!.includes("（此前：杭州"));
-    assert.ok(block!.includes("← 本轮提问相关，基于此回答"));
-    // 未命中的字段不带寻址标记
-    const idx = block!.indexOf("居住地：上海");
-    assert.ok(!block!.slice(idx, idx + 30).includes("←"));
-    assert.equal(store.renderForPrompt("user-none"), null);
   });
 });
 
@@ -332,144 +285,27 @@ test("normalize: 无 facts 键时返回空数组（旧输出协议兼容）", ()
   assert.deepEqual(result.facts, []);
 });
 
-// ============================================================
-// 4. ingest 钩子贯通：facts 经 Mem0WriteEvent 到达钩子
-// ============================================================
-
-test("persistUnifiedExtraction: 高信号直写路径钩子携带 facts", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "facts-ingest-"));
-  try {
-    const fakeMemory = {
-      async add(entries: Array<{ content: string }>, opts: { infer?: boolean }) {
-        return { results: [{ id: "mem0-1", memory: entries[0]!.content, ...(opts ?? {}) }] };
-      },
-    } as unknown as Memory;
-    const ingest = new AgenticMemoryIngestService(fakeMemory);
-
-    let hookFacts: Array<{ field: string; value: string }> | undefined = undefined;
-    ingest.addWriteHook((event) => {
-      hookFacts = event.facts;
-    });
-
-    await ingest.persistUnifiedExtraction(
-      "user-1",
-      "chat:turn-1",
-      {
-        decision: "remember",
-        semanticClass: "事实",
-        memories: ["用户自我介绍：张三"],
-        commitments: [],
-        corrections: [],
-        understandings: [],
-        facts: [{ field: "称呼", value: "张三", confidence: 0.95 }],
-      },
-      "main",
-      true,
-    );
-
-    assert.ok(hookFacts);
-    assert.equal(hookFacts![0]!.field, "称呼");
-    assert.equal(hookFacts![0]!.value, "张三");
-  } finally {
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
-  }
-});
-
-test("persistUnifiedExtraction: reject 决策记忆不落库，facts 仍进钩子", async () => {
-  const fakeMemory = {
-    async add() {
-      throw new Error("reject 路径不应落库");
-    },
-  } as unknown as Memory;
-  const ingest = new AgenticMemoryIngestService(fakeMemory);
-  let hookFacts: Array<{ field: string; value: string }> | undefined;
-  ingest.addWriteHook((event) => {
-    hookFacts = event.facts;
-  });
-
-  const results = await ingest.persistUnifiedExtraction(
-    "user-1",
-    "chat:turn-2",
-    {
-      decision: "reject",
-      memories: [],
-      commitments: [],
-      corrections: [],
-      understandings: [],
-      facts: [{ field: "技术栈", value: "Rust" }],
-    },
-    "main",
-    false,
-  );
-  assert.equal(results.length, 0);
-  assert.ok(hookFacts);
-  assert.equal(hookFacts![0]!.field, "技术栈");
-});
-
-test("persistUnifiedExtraction: forget 字段遗忘经钩子携带（钩子走字段级 supersede）", async () => {
-  const fakeMemory = {
-    async add() {
-      throw new Error("forget 路径不应落库 Mem0");
-    },
-  } as unknown as Memory;
-  const ingest = new AgenticMemoryIngestService(fakeMemory);
-  let hookForget: string[] | undefined;
-  ingest.addWriteHook((event) => {
-    hookForget = event.forget;
-  });
-
-  await ingest.persistUnifiedExtraction(
-    "user-1",
-    "chat:turn-4",
-    {
-      decision: "remember",
-      memories: ["用户要求忘掉居住地"],
-      commitments: [],
-      corrections: [],
-      understandings: [],
-      facts: [],
-      forget: ["居住地"],
-    },
-    "main",
-    true,
-  );
-  assert.ok(hookForget);
-  assert.deepEqual(hookForget, ["居住地"]);
-});
-
-// 低信号轮不再有第二条抽取路径（2026-11-13）：PROFILE_WRITE_SCHEDULING=legacy
-// 回滚档已删除，画像/理解/事实的抽取统一由夜间批（profile-write-scheduler 的 T2）
-// 承担，低信号内容先进整合队列由统一写入者裁决。因此本文件跑在默认路径时，
-// "orphan 路径 facts 进钩子" 不再成立——低信号轮根本不自行抽取。
+// 4.（已退役）Mem0 ingest 写钩子贯通测试随第二套索引整体下线；
+// facts 分发现由 unified-side-channels + 显式存储直写承担（见 memory-architecture-v2.test.ts）。
 
 // ============================================================
-// 5. 端到端闭环：抽取 facts → 钩子落库 → 换值覆盖旧档
+// 5. 端到端闭环：归一化 facts 落库 → 换值覆盖旧档
 // ============================================================
 
-test("端到端：'我叫张三'→'我叫李四' 实时更新姓名字段并保留历史", { timeout: 30_000 }, async () => {
+test("端到端：'我叫张三'→'我叫李四' 归一字段并保留历史", async () => {
   await withStore(async (store) => {
-    const fakeMemory = { async add() { return { results: [{ id: "test-write-receipt" }] }; } } as unknown as Memory;
-    const ingest = new AgenticMemoryIngestService(fakeMemory);
-    ingest.addWriteHook((event) => {
-      for (const fact of event.facts ?? []) {
+    const apply = async (rawInput: Record<string, unknown>, sourceId: string) => {
+      const normalized = normalize(rawInput as never);
+      assert.ok(normalized);
+      for (const fact of normalized.facts) {
         store.applyFact({
-          actorId: event.actorId,
+          actorId: "user-1",
           field: fact.field,
           value: fact.value,
-          sourceRef: event.sourceId,
+          sourceRef: sourceId,
           confidence: fact.confidence ?? null,
         });
       }
-    });
-
-    const apply = async (raw: Record<string, unknown>, sourceId: string) => {
-      await ingest.persistUnifiedExtraction(
-        "user-1",
-        sourceId,
-        normalize(raw as never)!,
-        "main",
-        true,
-      );
     };
 
     await apply(
@@ -529,7 +365,6 @@ test("tail: 落库后只出现在 getTailFacts，不冒充档案字段", async (
     // 档案面：不算字段、不进档案块、不参与问句寻址
     assert.equal(store.getActiveFacts("user-1").length, 0);
     assert.equal(store.getFact("user-1", "自助餐"), null);
-    assert.equal(store.renderForPrompt("user-1"), null);
     assert.deepEqual(store.matchFactsInText("user-1", "我喜欢吃自助餐"), []);
   });
 });

@@ -81,48 +81,10 @@ function allowedFor(rule: WriteRule): string[] {
 
 const WRITE_RULES: readonly WriteRule[] = [
   {
-    slot: "memory_index",
-    scope: "owner",
-    pattern: /\bmemory\.add\(/g,
-    why: "长期语义索引（native-index.db）的唯一物理写入口。其它模块要写必须经 ingest 的 writer 契约参数，不得直接调 memory.add",
-  },
-  {
     slot: "memory_primary",
     scope: "owner",
     pattern: /(?:INSERT INTO|UPDATE|DELETE FROM)\s+memory_(?:facts|source_events|episodes)\b/g,
     why: "独立事实主库（memory-primary.db）是长期记忆唯一权威源，直接 SQL 写只允许权威 store 自己；其它模块必须走 MemoryPrimaryService",
-  },
-  {
-    slot: "structured_facts",
-    scope: "producers",
-    pattern: /\bapplyFact\(/g,
-    why: "档案字段写入口：统一抽取写钩子、夜间画像批钩子、画像聚合器、画像管理接口、引导流程",
-  },
-  {
-    slot: "structured_facts",
-    scope: "owner",
-    pattern: /(?:INSERT INTO|UPDATE|DELETE FROM)\s+structured_facts/g,
-    why: "structured_facts 表的直接 SQL 写只允许权威 store 自己；其它模块必须走 applyFact",
-  },
-  {
-    slot: "user_understanding",
-    scope: "owner",
-    pattern: /(?:INSERT INTO|UPDATE|DELETE FROM)\s+user_understanding/g,
-    why: "理解档案表的直接 SQL 写只允许权威 store 自己",
-  },
-  {
-    slot: "life_models",
-    scope: "owner",
-    pattern: /(?:INSERT INTO|UPDATE|DELETE FROM)\s+life_/g,
-    why: "生活模型表的直接 SQL 写只允许权威 store 自己",
-  },
-  {
-    allowedFiles: ["agentic-memory/ledger.ts"],
-    scope: "owner",
-    pattern: /(?:INSERT INTO|UPDATE|DELETE FROM)\s+ledger_records/g,
-    why:
-      "声明账本表：单写者存储（AgenticLedger），无竞争写点，因此不进权威契约；" +
-      "直接 SQL 写只允许它自己",
   },
   {
     slot: "memory_events",
@@ -135,20 +97,6 @@ const WRITE_RULES: readonly WriteRule[] = [
     scope: "owner",
     pattern: /(?:INSERT INTO|UPDATE|DELETE FROM)\s+commitments/g,
     why: "承诺表的直接 SQL 写只允许权威 store 自己",
-  },
-  {
-    slot: "memory_summary",
-    scope: "producers",
-    pattern: /\b(?:replaceSummaryLines|appendMemorySummaryLine)\(/g,
-    why: "KV memory_summary 的写入口（都经 AgentMemorySyncService 这唯一 owner）",
-  },
-  {
-    allowedFiles: ["services/user-fact-store.ts", "services/nightly-memory-task-service.ts"],
-    scope: "owner",
-    pattern: /\bupsertFact\(/g,
-    why:
-      "行式 JSON 事实库的写入口。该库是档案字段的**遗留投影面**（契约里 structured_facts " +
-      "的 forbiddenWrites 已登记它），当前仅夜间巩固在写——迁移到权威库后应只剩定义处。",
   },
 ];
 

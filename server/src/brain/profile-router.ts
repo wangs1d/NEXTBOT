@@ -12,8 +12,9 @@
  * 自然变化（「多少岁」漏出 /多大|年龄|几岁/ 即现行案例），恒带全量则是
  * 「问年龄连带报名字」的结构性根因。业界共识（Mem0/Zep/ChatGPT）：读取是
  * query 条件的。现行通道：
- *   - T2 字面命中 + T3 语义召回：见 brain/profile-semantic-recall.ts
- *     （轮前预取 + buildUserFactsBlock 同步打分），命中才注入、未命中零注入；
+ * 现行通道：长期记忆召回统一由 memory-primary 动态内核承担
+ * （query 原文同时驱动 FTS5 BM25 + bge-m3 向量，RRF 融合后由 Agent 精排）；
+ * 画像/理解/生活模型仅在主库未装配的旧测试或降级路径作只读兼容。
  *   - Agent 自查：profile.query 工具（本类 query()，Letta 型兜底通道）；
  *   - 恒带只保留「称呼」单字段（SNAPSHOT_CONSTANT_FIELDS）——每轮回复都要
  *     用它称呼用户，这是 Letta core memory 量级的合理常驻。

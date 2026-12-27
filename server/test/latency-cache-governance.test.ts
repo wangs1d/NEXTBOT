@@ -2,38 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
 
-import { assessSearchNeed, shouldPreSearch } from "../src/agent/search-need-signal.js";
 import { shouldAwaitTurnLocationRefresh } from "../src/services/turn-location-hook.js";
 import { looksLikeTravelPlanRequest } from "../src/skills/travel-planning/intent-parser.js";
 import {
   applyPromptCacheMessages,
   applyToolWaveCacheMessages,
 } from "../src/external-model/prefix-cache.js";
-
-test("预搜索排除个人记忆/过敏/本地资产，不误伤公网事实与显式上网", () => {
-  for (const t of [
-    "我对什么过敏？",
-    "帮我查一下我对什么过敏",
-    "查一下记忆我对什么过敏",
-    "你记得我喜欢什么吗",
-    "我上次跟你说过的过敏原是啥",
-    "帮我查一下记忆",
-    "图库里有哪些海边的照片",
-  ]) {
-    assert.equal(assessSearchNeed(t).search, false, t);
-    assert.equal(shouldPreSearch(t), false, t);
-  }
-  // 公网事实/时效/显式上网仍应搜
-  for (const t of [
-    "GPT-6 出了吗",
-    "茅台股价现在多少",
-    "今年高考是哪几天",
-    "帮我上网查一下过敏源怎么检测",
-    "Python 3.13 有哪些新特性",
-  ]) {
-    assert.equal(assessSearchNeed(t).search, true, t);
-  }
-});
 
 test("位置按需等待：位置敏感诉求同步等 GPS，普通短任务零等待后台刷新", () => {
   for (const t of [

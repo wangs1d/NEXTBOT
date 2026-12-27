@@ -45,23 +45,6 @@ export type AgentPromptMemoryContext = {
   /** BM25+Qdrant+RRF 融合后的履历/叙事摘录，供本轮推理引用 */
   narrativeRecall?: string;
   /**
-   * 用户理解档案块（agent 对用户理解的结构化沉淀：topic + 理解句 + 性质标注
-   * + 演变历史）。被问及用户相关话题时以此为准，按性质回应（玩笑/粉丝式
-   * 称呼不当真实事实转述）。
-   */
-  userUnderstanding?: string;
-  /**
-   * 结构化事实块（用户档案字段的确定性记录：称呼/职业/居住地/技术栈…）。
-   * KV 式精确记录，确定性高于语义检索来源；同字段新值实时覆盖旧值。
-   */
-  userFacts?: string;
-  /**
-   * 用户关系一览块（2026-10-20 生活模型）：用户生活中人物/宠物的结构化一览
-   * （「妹妹·小满；好友·老王」）。供理解人物关系与自然称呼，确定性高于语义检索；
-   * 仅作背景，不暴露记忆系统存在。
-   */
-  lifeRelations?: string;
-  /**
    * 时间问句定位块（2026-10-19）：用户问「2024 年 6 月我住哪」这类带时间词的
    * 问题且命中档案字段时，程序化给出那个时间点有效的值（来自 valid_from/valid_to
    * 区间查询）。确定性答案，不靠语义召回猜。
@@ -74,9 +57,6 @@ export type AgentPromptMemoryContext = {
    * 改由本块沉底注入动态层，功能等价（"我老婆是谁"仍直达对应条目）。
    */
   turnAddressing?: string;
-  memorySummary?: string;
-  memoryPreferences?: string;
-  memoryFacts?: string;
   memoryCommitments?: string;
   memoryOpenLoops?: string;
   /**
@@ -87,7 +67,16 @@ export type AgentPromptMemoryContext = {
    */
   reminderDeliveryReceipt?: string;
   /**
-   * 编译块一·当前状态（≤500 字）：事实/理解/关系/画像四源去重后的当前值。
+   * 常驻核心画像（2026-12-27）：不看本轮 query 也必须知道的少量稳定事实
+   * （称呼/沟通偏好/理解/配偶/宠物/计划/作息/饮食偏好）。
+   * 由 agent/resident-profile 按主库快照内容寻址渲染（不含时间戳/相对日期），
+   * 进**稳定层最底部**（易变性分带 MEMORY 之后）；它变了只分歧在块内，
+   * 会话内由 prefix-cache 快照冻结 + revision 版本切换兜底。
+   * 不走编译器（不占 1200 字动态预算），本轮召回同源条目由 residentFingerprints 去重。
+   */
+  residentProfile?: string;
+  /**
+   * 编译块一·当前状态：事实/理解/关系/画像四源去重后的当前值（本轮按需召回部分）。
    * 由 memory-context-compiler 唯一产出；上游各块被清空，不再单独渲染。
    */
   memoryCurrentState?: string;
@@ -112,23 +101,11 @@ export type AgentPromptMemoryContext = {
   turnAside?: string;
   /** Per-turn task profile and operating policy injected into the system prompt. */
   taskContext?: string;
-  /** `USER_PROFILE.md` 摘录：长期用户画像 */
-  userProfile?: string;
   /** 本轮语气与情绪适配指引（幽默/正式/温馨、安抚等） */
   toneGuidance?: string;
   relationshipGuidance?: string;
-  /** 当日滚动摘要（跨 session 同日上下文，短期工作记忆 L1） */
-  dailyDigest?: string;
-  /** 后台记忆管理服务自动合成的用户长期画像（偏好/话题/意图/风险标记） */
-  userProfileSummary?: string;
   /** 冷启动引导（P2）：画像还是模板且会话首轮时的一条自然破冰提示（动态层） */
   onboardingHint?: string;
-  /**
-   * 记忆目录（元认知）：MemoryInventory 统计的记忆规模/时间分布/高频主题摘要。
-   * 让 LLM "知道自己记住了什么"，用户问"你知道我什么"时有真实依据可答。
-   * 由 PromptContextBuilder 同步读 MemoryInventory 缓存注入（cognize 阶段刷新）。
-   */
-  memoryInventory?: string;
   /** 短句追问时锚定上一轮对话，避免跨话题串台 */
   followUpAnchor?: string;
   /** 服务端 ScheduleTaskService 实时日程快照（每轮刷新） */
@@ -198,12 +175,6 @@ export type AgentPromptMemoryContext = {
    * 的 slice(0,4) 截断或块结构被拍平。解决"上下文跳转、不能针对当前话回复"的连续性问题。
    */
   workingMemorySummary?: string;
-  /**
-   * 最近对话回顾（thread 较短时注入，用于指代消解与话题衔接）。
-   * 仅在 thread 消息 < 12 条时填充（与消息数组重复时跳过），块内含"非用户最新指令"提示。
-   * 作为独立块注入，避免被 formatNarrativeRecallPrompt 当作召回条目丢弃。
-   */
-  recentConversationHistory?: string;
   /**
    * 当日对话日志检索命中（DailyJournalService.searchToday 结果）。
    * 短期记忆：当天对话由 md 文件承载，注入 prompt 供 agent 读取当前对话历史；

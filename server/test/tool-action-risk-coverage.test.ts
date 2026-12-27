@@ -13,7 +13,7 @@ import test from "node:test";
 import { CALENDAR_CHAT_TOOLS } from "../src/external-model/builtin-chat-tools.js";
 import { BLUETOOTH_CHAT_TOOLS } from "../src/tools/capability-modules/bluetooth/chat-tools.js";
 import { HOME_CHAT_TOOLS } from "../src/tools/capability-modules/home/chat-tools.js";
-import { classifyToolRisk, listActionRiskOverrides } from "../src/services/tool-risk.js";
+import { classifyToolRisk, hasInToolApproval, listActionRiskOverrides } from "../src/services/tool-risk.js";
 
 type ActionSchema = {
   function?: {
@@ -63,7 +63,8 @@ test("风险表不残留 schema 里已删除的 action", () => {
 
 test("关键 action 的分级符合语义（写操作不得被判成只读）", () => {
   assert.equal(classifyToolRisk("calendar", { action: "list_tasks" }), "read_only");
-  assert.equal(classifyToolRisk("calendar", { action: "delete_task" }), "irreversible");
+  // 2026-12-25：删除日程是本应用内可逆写，与 create/update_task 同档（不再是 irreversible）
+  assert.equal(classifyToolRisk("calendar", { action: "delete_task" }), "write");
   // 2026-12-01 补登记：这两个此前落到按名兜底，靠默认值侥幸算 write。
   assert.equal(classifyToolRisk("calendar", { action: "skip_occurrence" }), "write");
   assert.equal(classifyToolRisk("calendar", { action: "reschedule_occurrence" }), "write");
@@ -86,4 +87,18 @@ test("未登记的 action 不会静默升级为只读", () => {
   // 兜底口径：未知 action 一律按 write（保守），不得回落 read_only。
   const risk = classifyToolRisk("calendar", { action: "not_a_real_action" });
   assert.equal(risk, "write");
+});
+
+test("自带确认流程的支付/下单动作可放行到工具自己的确认卡", () => {
+  assert.equal(hasInToolApproval("payment", { action: "pay" }), true);
+  assert.equal(hasInToolApproval("payment", { action: "confirm" }), true);
+  assert.equal(hasInToolApproval("shopping", { action: "order_place" }), true);
+  assert.equal(hasInToolApproval("ride_hailing", { action: "book" }), true);
+  assert.equal(hasInToolApproval("finance", { action: "pay_bill" }), true);
+  assert.equal(hasInToolApproval("alipay.submit-payment"), true);
+  assert.equal(hasInToolApproval("booking.travel-pay"), true);
+  // 仅依赖外部审批（approval=required）或普通工具不在此列
+  assert.equal(hasInToolApproval("payment", { action: "refund" }), false);
+  assert.equal(hasInToolApproval("calendar", { action: "delete_task" }), false);
+  assert.equal(hasInToolApproval("payment", { action: "authorization_status" }), false);
 });

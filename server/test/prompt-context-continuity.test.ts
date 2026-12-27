@@ -39,39 +39,24 @@ test("finalizeChatSystemPrompt 始终注入事实可靠性约束", () => {
   );
 });
 
-test("buildLayeredSystemPrompt 把 recentConversationHistory 并入【短期上下文】家族块且完整注入", () => {
-  // 模拟 thread 较短时 agent-core 产出的最近 6 轮对话（多行，远超 4 行）
-  const recentConversationHistory = [
-    "用户：帮我查一下北京明天的天气",
-    "Agent：北京明天晴，最高 28 度。",
-    "用户：那上海呢",
-    "Agent：上海明天多云，最高 26 度。",
-    "用户：后天呢",
-    "Agent：后天两地都有雨。",
+test("buildLayeredSystemPrompt 把 workingMemorySummary 多行状态完整并入【短期上下文】", () => {
+  const workingMemorySummary = [
+    "活跃目标：查询天气",
+    "已知槽位：城市=北京",
+    "补充槽位：城市=上海",
+    "时间范围：后天",
+    "待办：明天出门带伞",
+    "状态：等待用户选择出发地",
   ].join("\n");
 
-  const memory: AgentPromptMemoryContext = { recentConversationHistory };
+  const memory: AgentPromptMemoryContext = { workingMemorySummary };
   const prompt = buildLayeredSystemPrompt(BASE_SYSTEM, memory);
 
-  // 家族合并后进入【短期上下文】块，以「最近对话」小节标签呈现
   assert.ok(prompt.includes("【短期上下文】"), "应包含【短期上下文】家族块标题");
-  assert.ok(
-    prompt.includes("最近对话："),
-    "recentConversationHistory 应作为【短期上下文】的「最近对话」小节注入",
-  );
-
-  // "非用户最新指令"提示存在（全局记忆规则 + 短期上下文头部免责，防止 LLM 把回顾误读为最新指令）
-  assert.ok(
-    prompt.includes("不是用户的最新指令"),
-    "应包含「不是用户的最新指令」提示，防止 LLM 把回顾误读为最新指令",
-  );
-
-  // 关键回归：每一行对话都应完整出现在 prompt 中（不被 slice(0,4) 丢弃）
-  for (const line of recentConversationHistory.split("\n")) {
-    assert.ok(
-      prompt.includes(line),
-      `最近对话行应完整保留（修复前会被 formatNarrativeRecallPrompt 的 slice(0,4) 丢弃）：${line}`,
-    );
+  assert.ok(prompt.includes("工作记忆："), "工作记忆应作为独立小节注入");
+  assert.ok(prompt.includes("不构成主动提及许可"), "可见上下文不等于允许主动翻旧话头");
+  for (const line of workingMemorySummary.split("\n")) {
+    assert.ok(prompt.includes(line), `工作记忆状态行应完整保留：${line}`);
   }
 });
 
@@ -94,8 +79,7 @@ test("buildLayeredSystemPrompt 把 workingMemorySummary 并入【短期上下文
   assert.ok(prompt.includes("待办：明天出门带伞"), "工作记忆待办项应完整保留");
 });
 
-test("修复后：narrativeRecall 被压缩为 6 条，recentConversationHistory 仍完整保留", () => {
-  // 模拟 agent-core 修复后的分离结构：narrativeRecall 只含召回条目
+test("narrativeRecall 受条目预算约束，workingMemorySummary 不被截断", () => {
   const recallItems = [
     "用户偏好素食",
     "用户下周要出差",
@@ -105,42 +89,29 @@ test("修复后：narrativeRecall 被压缩为 6 条，recentConversationHistory
     "用户周末通常去爬山",
     "用户还有第 7 条会被截断的记忆",
   ].join("\n");
+  const workingMemorySummary = "活跃目标：跟进那个事情\n当前状态：还在处理中";
 
-  const recentConversationHistory = "用户：那个事情怎么样了\nAgent：还在处理中。";
-
-  // formatNarrativeRecallPrompt 只保留前 6 条召回条目（当前设计上限）
   const formattedRecall = formatNarrativeRecallPrompt(recallItems);
   assert.ok(formattedRecall, "召回格式化后应有内容");
-  assert.equal(
-    (formattedRecall!.match(/- r\d+\|/g) || []).length,
-    6,
-    "formatNarrativeRecallPrompt 应只保留 6 条召回条目",
-  );
-  assert.ok(!formattedRecall!.includes("第 7 条"), "超出上限的召回条目应被截断");
+  assert.equal((formattedRecall.match(/- r\d+\|/g) || []).length, 6);
+  assert.ok(!formattedRecall.includes("第 7 条"));
 
-  // 关键：recentConversationHistory 作为独立字段，不经过 formatNarrativeRecallPrompt
   const memory: AgentPromptMemoryContext = {
     narrativeRecall: formattedRecall,
-    recentConversationHistory,
+    workingMemorySummary,
   };
   const prompt = buildLayeredSystemPrompt(BASE_SYSTEM, memory);
 
-  // 召回块存在且只有 6 条
-  assert.ok(prompt.includes("【记忆图联想检索】"), "应包含【记忆图联想检索】块");
-  assert.ok(prompt.includes("NR|hits=6"), "召回块应标注 hits=6");
-
-  // 最近对话并入【短期上下文】家族块完整存在（关键回归点）
-  assert.ok(prompt.includes("【短期上下文】"), "应包含【短期上下文】家族块");
-  assert.ok(
-    prompt.includes("那个事情怎么样了"),
-    "最近对话内容应完整保留，不被召回条目的条目上限截断影响",
-  );
+  assert.ok(prompt.includes("【记忆图联想检索】"));
+  assert.ok(prompt.includes("NR|hits=6"));
+  assert.ok(prompt.includes("【短期上下文】"));
+  assert.ok(prompt.includes("那个事情"));
+  assert.ok(prompt.includes("还在处理中"));
 });
 
 test("buildLayeredSystemPromptSections 把短期上下文家族块归入 dynamicContext", () => {
   const memory: AgentPromptMemoryContext = {
     workingMemorySummary: "活跃目标：测试",
-    recentConversationHistory: "用户：你好",
   };
   const sections = buildLayeredSystemPromptSections(memory);
 
@@ -159,10 +130,6 @@ test("buildLayeredSystemPromptSections 把短期上下文家族块归入 dynamic
   assert.ok(
     sections.dynamicContext.some((s) => s.includes("工作记忆：")),
     "workingMemorySummary 应在 dynamicContext 的【短期上下文】家族块中",
-  );
-  assert.ok(
-    sections.dynamicContext.some((s) => s.includes("最近对话：")),
-    "recentConversationHistory 应在 dynamicContext 的【短期上下文】家族块中",
   );
 });
 

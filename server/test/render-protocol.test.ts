@@ -5,7 +5,8 @@
  *   1. 可逆门：projectToText(decodeLegacyText(t)) === t（历史载荷逐字节不变）；
  *   2. 差分门：信封投影的 done 字段与升级前手工展开逐字段一致；
  *   3. 单入口门：decideRender / applyBodyForm / applyCards 只经 renderTurn；
- *   4. 恒返回门：任意畸形输入都至少一个 text 块、finalText 不丢、降级可诊断。
+ *   4. 恒返回门：任意畸形输入不抛、finalText 不丢、降级可诊断；空文本轮零块
+ *      （2026-12-25：不再伪造 text="" 的假块——那是语音轮空气泡的根源）。
  */
 
 import test from "node:test";
@@ -71,7 +72,9 @@ test("可逆门：projectToText(decodeLegacyText(t)) 逐字节还原任意文本
   for (const sample of samples) {
     const blocks = decodeLegacyText(sample);
     assert.equal(projectToText(blocks), sample, `往返失败: ${JSON.stringify(sample.slice(0, 60))}`);
-    assert.ok(blocks.length > 0, "恒至少一个块");
+    // 空文本 → 零块（不再伪造空 text 块）；其余样本恒至少一个块
+    if (sample === "") assert.equal(blocks.length, 0, "空文本不得产出任何块");
+    else assert.ok(blocks.length > 0, `非空样本恒至少一个块: ${JSON.stringify(sample.slice(0, 30))}`);
   }
 });
 
@@ -204,8 +207,8 @@ test("单入口门：decideRender / applyBodyForm / applyCards 生产调用点�
   }
 });
 
-/** 5. 恒返回门：畸形输入 × 两种模式都给落点 */
-test("恒返回门：renderTurn 在畸形输入下不抛异常且恒有正文落点", () => {
+/** 5. 恒返回门：畸形输入 × 两种模式都给落点（空文本轮不再伪造空 text 块） */
+test("恒返回门：renderTurn 在畸形输入下不抛异常，正文/结构有落点、空轮零块", () => {
   const malformed: Array<Record<string, unknown>> = [
     { text: "" },
     { text: "   " },
@@ -217,11 +220,41 @@ test("恒返回门：renderTurn 在畸形输入下不抛异常且恒有正文落
     for (const mode of ["full", "cards-only"] as const) {
       const result = renderTurn(input as never, mode);
       assert.equal(typeof result.text, "string");
-      assert.ok(result.envelope.blocks.some((b) => b.type === "text"), "必须至少一个 text 块");
+      if (String(input.text ?? "") === "") {
+        // 空文本轮：没有任何块，绝不伪造 text="" 的假块
+        assert.deepEqual(result.envelope.blocks, [], "空轮不得产出任何块（含空 text 块）");
+      } else {
+        assert.ok(result.envelope.blocks.some((b) => b.type === "text"), "必须至少一个 text 块");
+      }
       assert.equal(result.envelope.finalText, result.text);
       assert.ok(Array.isArray(result.envelope.meta.failures));
     }
   }
+});
+
+/** 5b. 根因回归（2026-12-25）：空正文无结构轮（语音投递轮）不得产出空 text 块 */
+test("空轮零空块：空正文 + 无卡/无媒体/无接续建议 → 信封 blocks 为空，线格式无空 text 块", () => {
+  const empty = buildRenderEnvelope({ finalText: "", mediaCards: [], renderBlocks: [], followups: [] });
+  assert.deepEqual(empty.blocks, [], "空轮 blocks 必须为空");
+  assert.equal(empty.finalText, "");
+  assert.equal(empty.speechText, "");
+  const wire = compactEnvelopeForWire(empty) as { blocks: Array<Record<string, unknown>> };
+  assert.deepEqual(wire.blocks, [], "线格式不得携带任何空 text 块");
+
+  // 有非文本块（卡片 / 接续建议）时仍保留空 text 正文落点，且排在最前
+  const card = buildRenderEnvelope({
+    finalText: "",
+    pushedCards: [{ cardType: "weather", title: "示例" }],
+    followups: ["换一张"],
+  });
+  assert.equal(card.blocks[0]?.type, "text");
+  assert.deepEqual(card.meta.blockTypes, ["text", "card", "followups"]);
+  assert.equal(card.finalText, "");
+
+  // 形态块占满正文（video 卡轮）时同样保留空 text 落点
+  const video = buildRenderEnvelope({ finalText: "[RENDER_AS:video]\n" });
+  assert.equal(video.blocks[0]?.type, "text");
+  assert.deepEqual(video.meta.blockTypes, ["text", "form"]);
 });
 
 /** 6. 两种模式语义：cards-only 不重跑正文形态、不整体换稿 */

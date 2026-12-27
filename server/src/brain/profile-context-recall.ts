@@ -5,7 +5,8 @@ import { rerankTexts } from "../agentic-memory/reranker.js";
 import { deriveMemoryNeeds, profileFieldMatchesNeed, sensitiveMemoryAllowed } from "../agent/memory-needs.js";
 import type { StructuredFact, StructuredFactStore } from "../agentic-memory/structured-fact-store.js";
 import { factCandidate, understandingCandidate, type MemoryContextCandidate } from "../agent/memory-context-candidate.js";
-import { buildPrimarySyncCandidates, searchPrimaryRecallCandidates } from "../agent/primary-memory-candidates.js";
+import { recallResultToPromptCandidates } from "../agent/primary-memory-candidates.js";
+import { getMemoryRecallKernel } from "../memory-primary/recall-kernel.js";
 import { readProfileMeta, profileFilesRevision, parseProfileLines } from "./profile-lines-meta.js";
 import { UserProfileStore } from "../services/user-personalization/user-profile-store.js";
 import { peekMemorySuppressionStore } from "../agentic-memory/memory-suppression.js";
@@ -126,7 +127,8 @@ function combinedProfileRecallRevision(actorId: string): string {
   if (!primary) return profileRecallRevision(actorId);
   let pRev = "";
   try { pRev = primary.revision(actorId); } catch { /* ignore */ }
-  return contentRevision([profileRecallRevision(actorId), pRev]);
+  // 主库存在时画像/记忆只认主库 + 抑制表，不再把旧 factStore/understandingStore/文件版本掺进缓存版本。
+  return contentRevision([pRev, peekMemorySuppressionStore()?.getRevision(actorId)]);
 }
 
 /** Identifies the vector space; a packet must not survive an embedding/config change. */
@@ -150,11 +152,19 @@ export function admitProfileCandidate(actorId: string, candidate: MemoryContextC
 export async function prefetchProfileContext(actorId: string, query: string, sessionId = ""): Promise<ProfileRecallPacket | undefined> {
   try {
     const components = getMemoryComponents();
-    const needs = deriveMemoryNeeds(query);
-    const graphOrTemporalQuery = /朋友|同事|老板|同事|妻子|丈夫|老婆|老公|宠物|以前|之前|去年|上个月|\d{4}年|\d{1,2}月|friend|works at|colleague|when did|where did/i.test(query);
-    if (!query.trim() || (!needs.personalized && !graphOrTemporalQuery)) return undefined;
+    const primary = components.primary;
+    if (!query.trim()) return undefined;
+    // 主库是唯一召回权威：任何非空 query 都直接走动态 BM25+向量内核，不再用关键词闸门先判“值不值得召回”。
+    // 仅当主库未装配（降级/旧测试）才保留旧画像兜底及其领域预判。
+    let legacyNeeds: ReturnType<typeof deriveMemoryNeeds> | undefined;
+    if (!primary) {
+      legacyNeeds = deriveMemoryNeeds(query);
+      const legacyDomain = /朋友|同事|老板|妻子|丈夫|老婆|老公|宠物|以前|之前|去年|上个月|\d{4}年|\d{1,2}月|friend|works at|colleague|when did|where did/i.test(query);
+      if (!legacyNeeds.personalized && !legacyDomain) return undefined;
+    }
     const revision = combinedProfileRecallRevision(actorId);
-    const meta = await readProfileMeta(actorId);
+    // 主库启用后不再读旧侧车文件/旧 factStore/understandingStore；meta 只用于旧链路缓存 key。
+    const meta = primary ? [] : await readProfileMeta(actorId);
     const model = profileEmbeddingRevision();
     const key = contentRevision([actorId, sessionId, query.trim(), revision, model, meta]);
     const cached = packets.get(key);
@@ -162,53 +172,44 @@ export async function prefetchProfileContext(actorId: string, query: string, ses
     if (inFlight.has(key)) return await inFlight.get(key);
     if (inFlight.size >= 32) return undefined;
     const work = (async () => {
-      const store = components.factStore;
-      const lexical = new Set(store?.matchFactsInText(actorId, query).map((fact) => fact.field) ?? []);
-      const pool: MemoryContextCandidate[] = [];
-      for (const fact of profileFactsForQuery(store, actorId, query)) {
-        if (!sensitiveMemoryAllowed(fact.category, fact.field, query)) continue;
-        const candidate = factCandidate(fact, 0, "candidate", lexical.has(fact.field));
-        if (fact.field === "称呼" && fact.temporal === "current") { candidate.required = true; candidate.relevance = 1; }
-        pool.push(candidate);
-      }
-      for (const note of components.understandingStore?.getActiveUnderstandings(actorId) ?? []) {
-        if (!sensitiveMemoryAllowed("", `${note.topic} ${note.note}`, query)) continue;
-        pool.push(understandingCandidate(note, 0, "candidate", query.includes(note.topic)));
-      }
-      for (const line of meta) {
-        if (line.section === "基本信息" || !line.metadata || line.metadata.verification !== "grounded") continue;
-        if (!sensitiveMemoryAllowed("", line.line, query)) continue;
-        pool.push({ id: `profile:${contentRevision([line.section, line.line])}`, source: "profile", section: "state", text: line.line,
-          relevance: 0, reason: "candidate", metadata: line.metadata, updatedAt: line.lastConfirmedAt });
-      }
-      // A stale sidecar after a failed paired write must never resurrect a deleted line.
-      const actualLines = new Set(parseProfileLines(await new UserProfileStore().read(actorId)).map((line) => contentRevision([line.section, line.line])));
-      // 主库权威读取：search 结果 + 同步显式候选；主库覆盖的 current 字段剔除 legacy factStore 旧值
-      const primarySync = buildPrimarySyncCandidates(components.primary, actorId, query);
-      const primarySearch = await searchPrimaryRecallCandidates(components.primary, actorId, query, { limit: 10 });
-      const primaryById = new Map<string, MemoryContextCandidate>();
-      for (const c of [...primarySync.candidates, ...primarySearch]) {
-        const prev = primaryById.get(c.id);
-        if (!prev || (c.explicit && !prev.explicit)) primaryById.set(c.id, c);
-      }
-      const legacyPool = pool.filter((item) => !(item.source === "fact" && item.kind !== "memory_primary" && item.field &&
-        item.temporal === "current" && primarySync.activeCurrentFields.has(item.field)));
-      const admittedLegacy = legacyPool.filter((item) => admitProfileCandidate(actorId, item) && (item.source !== "profile" || actualLines.has(item.id.slice("profile:".length))));
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const rankedLegacy = await Promise.race([
-        rankProfileCandidates(admittedLegacy, query, { model }),
-        new Promise<MemoryContextCandidate[]>((resolve) => { timer = setTimeout(() => resolve(admittedLegacy.filter((item) => item.required || item.explicit)), 1200); }),
-      ]).finally(() => { if (timer) clearTimeout(timer); });
-      const primaryList = [...primaryById.values()]
-        .filter((item) => admitProfileCandidate(actorId, item))
-        .sort((a, b) => Number(!!b.required) - Number(!!a.required) || Number(!!b.explicit) - Number(!!a.explicit) || b.relevance - a.relevance)
-        .slice(0, 10);
-      const mergedIds = new Set<string>();
-      const candidates: MemoryContextCandidate[] = [];
-      for (const item of [...primaryList, ...rankedLegacy]) {
-        if (mergedIds.has(item.id)) continue;
-        mergedIds.add(item.id);
-        candidates.push(item);
+      let candidates: MemoryContextCandidate[] = [];
+      if (primary) {
+        // 单一召回通路：主库有数据时，画像/长期记忆全部来自统一召回内核，不再构建/合并旧 legacy 池。
+        const result = await getMemoryRecallKernel(primary).recall({ actorId, query, scene: "prompt", limit: 10 });
+        candidates = recallResultToPromptCandidates(primary, actorId, result)
+          .filter((item) => admitProfileCandidate(actorId, item))
+          .slice()
+          .sort((a, b) => Number(!!b.required) - Number(!!a.required) || Number(!!b.explicit) - Number(!!a.explicit) || b.relevance - a.relevance)
+          .slice(0, 10);
+      } else {
+        // 迁移期/测试无主库时的旧链路兜底。
+        const store = components.factStore;
+        const lexical = new Set(store?.matchFactsInText(actorId, query).map((fact) => fact.field) ?? []);
+        const pool: MemoryContextCandidate[] = [];
+        for (const fact of profileFactsForQuery(store, actorId, query)) {
+          if (!sensitiveMemoryAllowed(fact.category, fact.field, query)) continue;
+          const candidate = factCandidate(fact, 0, "candidate", lexical.has(fact.field));
+          if (fact.field === "称呼" && fact.temporal === "current") { candidate.required = true; candidate.relevance = 1; }
+          pool.push(candidate);
+        }
+        for (const note of components.understandingStore?.getActiveUnderstandings(actorId) ?? []) {
+          if (!sensitiveMemoryAllowed("", `${note.topic} ${note.note}`, query)) continue;
+          pool.push(understandingCandidate(note, 0, "candidate", query.includes(note.topic)));
+        }
+        for (const line of meta) {
+          if (line.section === "基本信息" || !line.metadata || line.metadata.verification !== "grounded") continue;
+          if (!sensitiveMemoryAllowed("", line.line, query)) continue;
+          pool.push({ id: `profile:${contentRevision([line.section, line.line])}`, source: "profile", section: "state", text: line.line,
+            relevance: 0, reason: "candidate", metadata: line.metadata, updatedAt: line.lastConfirmedAt });
+        }
+        // A stale sidecar after a failed paired write must never resurrect a deleted line.
+        const actualLines = new Set(parseProfileLines(await new UserProfileStore().read(actorId)).map((line) => contentRevision([line.section, line.line])));
+        const admittedLegacy = pool.filter((item) => admitProfileCandidate(actorId, item) && (item.source !== "profile" || actualLines.has(item.id.slice("profile:".length))));
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        candidates = await Promise.race([
+          rankProfileCandidates(admittedLegacy, query, { model }),
+          new Promise<MemoryContextCandidate[]>((resolve) => { timer = setTimeout(() => resolve(admittedLegacy.filter((item) => item.required || item.explicit)), 1200); }),
+        ]).finally(() => { if (timer) clearTimeout(timer); });
       }
       // Do not publish a packet computed across a concurrent canonical write/forget.
       if (revision !== combinedProfileRecallRevision(actorId) || model !== profileEmbeddingRevision()) return undefined;

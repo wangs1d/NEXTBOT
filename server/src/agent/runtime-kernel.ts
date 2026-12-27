@@ -79,15 +79,14 @@ export type PostValidationResult = {
  * 其他字段（身份/价值观/能力/工具说明/风格/时间戳说明等）全部下沉到 RuntimeKernel state，
  * 由 buildSessionSystem 在会话首条 system 一次性注入，由 postValidate 在程序层强制约束。
  *
- * 注意：以下三类"动态用户适配"字段必须保留进 prompt，否则 LLM 会丢失对用户的感知：
- * - userProfile/userProfileSummary：用户画像（年龄/职业/偏好）
+ * 注意：以下动态用户适配字段必须保留进 prompt，否则 LLM 会丢失对用户的感知：
+ * - residentProfile：唯一的长期画像入口（称呼/姓名/沟通偏好等）
  * - toneGuidance：本轮语气适配（疲倦/严肃/俏皮）
  * - relationshipGuidance：关系边界（熟人/陌生模式）
  * - userLocation：用户位置（影响本地化查询）
  */
 const MINIMAL_PROMPT_FIELDS: Array<keyof AgentPromptMemoryContext> = [
   "taskContext",
-  "memorySummary",
   // 编译三块（读侧唯一出口）：剥离即失去当前状态/在办/按需回忆
   "memoryCurrentState",
   "memoryPending",
@@ -103,15 +102,11 @@ const MINIMAL_PROMPT_FIELDS: Array<keyof AgentPromptMemoryContext> = [
   "webEvidence",
   "interruptedContext",
   "followUpAnchor",
-  // 会话连续性核心字段：剥离会导致 Agent 失忆用户偏好/承诺/未完成事项
-  "memoryPreferences",
+  // 会话连续性核心字段：剥离会导致 Agent 失忆承诺/未完成事项
   "memoryCommitments",
   "memoryOpenLoops",
-  // 跨日衔接：dailyDigest 提供当日上下文（账号级 session_recap 已下线）
-  "dailyDigest",
   // 动态用户适配：剥离会导致 LLM 失去对用户画像/语气/关系/位置的感知
-  "userProfile",
-  "userProfileSummary",
+  "residentProfile",
   "toneGuidance",
   "relationshipGuidance",
   "userLocation",
@@ -137,18 +132,14 @@ const DYNAMIC_PROMPT_FIELDS: Array<keyof AgentPromptMemoryContext> = [
   "travelState",
   "webEvidence",
   "taskContext",
-  "userProfile",
+  "residentProfile",
   "userLocation",
   "currentUserState",
   "turnAside",
-  "dailyDigest",
   // 人格：正文（唯一出口）与每轮 mood 都不剥离
   "personaMood",
   "narrativeRecall",
   "eventRecall",
-  "memorySummary",
-  "memoryPreferences",
-  "memoryFacts",
   "memoryCommitments",
   "memoryOpenLoops",
   "memoryCurrentState",

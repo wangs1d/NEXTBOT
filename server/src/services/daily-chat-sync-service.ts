@@ -1,6 +1,9 @@
-import type { DailyDigestService } from "./daily-digest-service.js";
-import type { AgentMemorySyncService } from "./agent-memory-sync-service.js";
+import { createHash } from "node:crypto";
 
+import { getDailyJournalService } from "./daily-journal-service.js";
+import { getTurnWalService } from "./turn-wal-service.js";
+
+/** 跨端同步记录（按天全量或增量上送）。 */
 export type ChatSyncRecord = {
   actorId: string;
   day: string;
@@ -28,23 +31,61 @@ const DEFAULT_CONFIG: ChatSyncConfig = {
   autoSyncIntervalMs: 5 * 60_000,
 };
 
-class DailyChatSyncService {
+type CanonicalSyncedTurn = {
+  actorId: string;
+  messageId: string;
+  timestamp: number;
+  userText: string;
+  assistantText: string;
+};
+
+function messageIdentity(
+  actorId: string,
+  message: ChatSyncRecord["messages"][number],
+  index: number,
+): string {
+  if (message.messageId?.trim()) return message.messageId.trim();
+  const digest = createHash("sha1")
+    .update(`${actorId}|${message.role}|${message.text}|${message.timestamp}|${index}`)
+    .digest("hex")
+    .slice(0, 20);
+  return `client-sync-${digest}`;
+}
+
+/** 将客户端消息流归并成真实对话轮次，禁止把 user/assistant 拆成两条独立记忆。 */
+export function chatSyncRecordsToTurns(
+  actorId: string,
+  messages: ChatSyncRecord["messages"],
+  fallbackTimestamp?: string,
+): CanonicalSyncedTurn[] {
+  const turns: CanonicalSyncedTurn[] = [];
+  const fallbackMs = Date.parse(fallbackTimestamp ?? "") || Date.now();
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (message.role !== "user" && message.role !== "assistant") continue;
+    const isUser = message.role === "user";
+    const next = messages[index + 1];
+    const paired = isUser && next?.role === "assistant" ? next : undefined;
+    const timestamp = Date.parse(message.timestamp) || fallbackMs;
+    turns.push({
+      actorId,
+      messageId: messageIdentity(actorId, message, index),
+      timestamp,
+      userText: isUser ? message.text.trim() : "",
+      assistantText: paired ? paired.text.trim() : isUser ? "" : message.text.trim(),
+    });
+    if (paired) index += 1;
+  }
+  return turns;
+}
+
+/** 跨端同步只写 canonical turn WAL + journal，不再生成第三份 daily digest。 */
+export class DailyChatSyncService {
   private readonly config: ChatSyncConfig;
   private readonly pendingSyncs = new Map<string, ChatSyncRecord>();
-  private dailyDigest: DailyDigestService | null = null;
-  /** 兼容保留：KV recap 写入已下线（2026-10-23 recap 污染收口），依赖注入不再消费 */
-  private memorySync: AgentMemorySyncService | null = null;
 
   constructor(config?: Partial<ChatSyncConfig>) {
     this.config = { ...DEFAULT_CONFIG, ...config };
-  }
-
-  setDependencies(
-    dailyDigest: DailyDigestService | null,
-    memorySync: AgentMemorySyncService | null,
-  ): void {
-    this.dailyDigest = dailyDigest;
-    this.memorySync = memorySync;
   }
 
   receiveClientChatSync(record: ChatSyncRecord): {
@@ -52,116 +93,58 @@ class DailyChatSyncService {
     messageCount: number;
     processed: boolean;
   } {
-    if (!this.config.enabled) {
-      return { success: false, messageCount: 0, processed: false };
-    }
-
+    if (!this.config.enabled) return { success: false, messageCount: 0, processed: false };
     const key = `${record.actorId}::${record.day}`;
-    
     const existing = this.pendingSyncs.get(key);
     if (existing && existing.messages.length >= record.messages.length) {
-      return { 
-        success: true, 
-        messageCount: existing.messages.length, 
-        processed: false 
-      };
+      return { success: true, messageCount: existing.messages.length, processed: false };
     }
 
     record.serverReceivedAt = new Date().toISOString();
     this.pendingSyncs.set(key, record);
-
-    console.log(
-      `[DailyChatSync] Received sync for ${record.actorId}, day=${record.day}, messages=${record.messages.length}`,
-    );
-
     this.processSyncToMemorySystems(record).catch((err) => {
       console.error(`[DailyChatSync] Process failed for ${key}:`, err);
     });
-
-    return {
-      success: true,
-      messageCount: record.messages.length,
-      processed: true,
-    };
+    return { success: true, messageCount: record.messages.length, processed: true };
   }
 
   async processSyncToMemorySystems(record: ChatSyncRecord): Promise<void> {
-    try {
-      await this.updateDailyDigest(record);
-      // KV session_recap 逐字对话写入已移除（2026-10-23 recap 污染收口）：
-      // 这里曾把客户端历史转成 `[HH:MM] [客户端同步] Agent: …` 整批塞进 KV
-      // session_recap —— 只有钟点没有日期的逐字对话，正是「锚点只在今天 /
-      // 新对话复述旧对话」的污染源之一。逐字对话属 turn-wal/journal；
-      // 跨设备记忆走 dailyDigest.observeTurn 与统一抽取，不走 KV 流水。
-
-      console.log(
-        `[DailyChatSync] ✅ Successfully synced ${record.messages.length} messages for ${record.actorId}`,
+    for (const turn of chatSyncRecordsToTurns(record.actorId, record.messages, record.clientTimestamp)) {
+      if (!turn.userText && !turn.assistantText) continue;
+      await getTurnWalService().appendOrUpdateAssistant({
+        actorId: turn.actorId,
+        ts: new Date(turn.timestamp).toISOString(),
+        userText: turn.userText,
+        assistantText: turn.assistantText,
+        messageId: turn.messageId,
+        threadId: turn.actorId,
+      });
+      // journal 是夜间巩固的既有原始日志投影；整轮内容去重，避免全量回放重复计数。
+      getDailyJournalService()?.appendTurn(
+        turn.actorId,
+        turn.actorId,
+        turn.userText,
+        turn.assistantText,
       );
-    } catch (err) {
-      console.error(`[DailyChatSync] Sync processing error for ${record.actorId}:`, err);
-      throw err;
     }
   }
-
-  private async updateDailyDigest(record: ChatSyncRecord): Promise<void> {
-    if (!this.dailyDigest) return;
-
-    const method = this.dailyDigest as unknown as Record<string, (...args: unknown[]) => void>;
-    
-    for (const msg of record.messages) {
-      if (msg.role === "user" || msg.role === "assistant") {
-        const userText = msg.role === "user" ? msg.text : "";
-        const assistantText = msg.role === "assistant" ? msg.text : "";
-        
-        if (typeof method.observeTurn === "function") {
-          method.observeTurn(record.actorId, userText, assistantText);
-        }
-      }
-    }
-  }
-
 
   getSyncStatus(actorId?: string): {
     totalPendingSyncs: number;
     totalMessages: number;
-    actorStats?: Array<{
-      actorId: string;
-      day: string;
-      messageCount: number;
-      receivedAt: string;
-    }>;
+    actorStats?: Array<{ actorId: string; day: string; messageCount: number; receivedAt: string }>;
   } {
-    let totalMessages = 0;
-    const actorStats: Array<{
-      actorId: string;
-      day: string;
-      messageCount: number;
-      receivedAt: string;
-    }> = [];
-
-    for (const [key, record] of this.pendingSyncs.entries()) {
-      totalMessages += record.messages.length;
-      actorStats.push({
-        actorId: record.actorId,
-        day: record.day,
-        messageCount: record.messages.length,
-        receivedAt: record.serverReceivedAt,
-      });
-    }
-
-    if (actorId) {
-      const filtered = actorStats.filter((s) => s.actorId === actorId);
-      return {
-        totalPendingSyncs: filtered.length,
-        totalMessages: filtered.reduce((sum, s) => sum + s.messageCount, 0),
-        actorStats: filtered,
-      };
-    }
-
+    const actorStats = [...this.pendingSyncs.values()].map((record) => ({
+      actorId: record.actorId,
+      day: record.day,
+      messageCount: record.messages.length,
+      receivedAt: record.serverReceivedAt,
+    }));
+    const filtered = actorId ? actorStats.filter((stat) => stat.actorId === actorId) : actorStats;
     return {
-      totalPendingSyncs: this.pendingSyncs.size,
-      totalMessages,
-      actorStats,
+      totalPendingSyncs: filtered.length,
+      totalMessages: filtered.reduce((sum, stat) => sum + stat.messageCount, 0),
+      actorStats: filtered,
     };
   }
 
@@ -169,19 +152,12 @@ class DailyChatSyncService {
     const cutoffDate = new Date();
     cutoffDate.setDate(cutoffDate.getDate() - this.config.retentionDays);
     let removed = 0;
-
     for (const [key, record] of this.pendingSyncs.entries()) {
-      const recordDate = new Date(record.serverReceivedAt);
-      if (recordDate < cutoffDate) {
+      if (new Date(record.serverReceivedAt) < cutoffDate) {
         this.pendingSyncs.delete(key);
-        removed++;
+        removed += 1;
       }
     }
-
-    if (removed > 0) {
-      console.log(`[DailyChatSync] Cleaned up ${removed} old sync records`);
-    }
-
     return removed;
   }
 }

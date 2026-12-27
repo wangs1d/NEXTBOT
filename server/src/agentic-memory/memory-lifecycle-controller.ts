@@ -2,20 +2,24 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { backgroundScheduler } from "../services/background-scheduler.js";
 
-import { actorIdVariants } from "./actor-key.js";
-import { canonicalFactField } from "./structured-fact-store.js";
-import { getMemoryComponents, getAgenticMemoryRuntime } from "./index.js";
-import { retireMemoriesForFactChange } from "./fact-supersede.js";
+import { canonicalFactField, isProfileField, type StructuredFactStore } from "./structured-fact-store.js";
+import { getMemoryComponents } from "./index.js";
 import { getMemorySuppressionStore } from "./memory-suppression.js";
-import { getMemoryReinforcementStore } from "./memory-reinforcement.js";
 import {
   getMemoryLifecycleOpStore,
   type MemoryLifecycleOpStore,
 } from "./memory-lifecycle-ops.js";
 import type { MemoryRecord } from "./memory-record.js";
-import { getHumanLikeMemoryService } from "../services/human-like-memory-service.js";
-import { getGlobalMemoryInventory } from "../brain/memory-inventory.js";
-import { listActorIndex, resolveForgetClosure, type ForgetClosure } from "./memory-forget-closure.js";
+
+/**
+ * 记忆生命周期编排（2026-12-27 收敛版）。
+ *
+ * 历史：曾同时驱动 6 个存储（narrative / Mem0 向量索引 / FTS / 账本 / 溯源 / 记忆图 /
+ * 关系桥），并用 forget-closure 快照把删除闭合传播到各副本。
+ * 现在长期记忆只有 memory-primary 一个权威 + 结构化事实库 / 理解库 / 生活模型 /
+ * 抑制闸门四个显式存储，闭环动作只剩：抑制闸门 → 事实库 → 理解库 → 生活模型 →
+ * 档案投影 → memory-primary 主库 → 记忆目录失效。
+ */
 
 export type MemoryLifecycleIntent = "upsert" | "supersede" | "suppress" | "forget";
 
@@ -37,9 +41,19 @@ export interface MemoryLifecycleRequest {
   sourceRef?: string;
 }
 
+export type MemoryLifecycleStore =
+  | "narrative"
+  | "facts"
+  | "understandings"
+  | "life_model"
+  | "suppression"
+  | "primary"
+  | "profile"
+  | "primary_closure";
+
 export interface MemoryLifecycleAction {
   id: string;
-  store: "narrative" | "vector" | "facts" | "understandings" | "graph" | "suppression" | "provenance" | "bridge" | "inventory" | "closure" | "life_model" | "profile";
+  store: MemoryLifecycleStore;
   operation: "upsert" | "supersede" | "suppress" | "forget" | "invalidate" | "resolve";
   payload: Record<string, unknown>;
 }
@@ -66,6 +80,17 @@ export interface MemoryLifecycleResult {
   actions: Record<string, unknown>;
 }
 
+/** 删除闭合快照（主库 + 结构化事实库 + 生活模型）：按来源引用精确归属，不做模糊文本匹配。 */
+export interface PrimaryForgetClosure {
+  actorId: string;
+  sourceRefs: string[];
+  factIds: string[];
+  factFields: string[];
+  episodeIds: string[];
+  memoryIds: string[];
+  limitations: string[];
+}
+
 function actionId(store: string, operation: string): string {
   return `${operation}:${store}`;
 }
@@ -89,11 +114,12 @@ export function planMemoryLifecycle(input: MemoryLifecycleRequest): MemoryLifecy
   }
 
   if (input.intent === "supersede" && target.kind === "fact_field") {
+    // 新值落库即由结构化事实库/主库自己完成旧值作废；这里保留动作位供幂等回执与审计。
     return {
       ...base,
       actions: [{
-        id: actionId("vector", "supersede"),
-        store: "vector",
+        id: actionId("primary", "supersede"),
+        store: "primary",
         operation: "supersede",
         payload: {
           field: target.field,
@@ -117,23 +143,23 @@ export function planMemoryLifecycle(input: MemoryLifecycleRequest): MemoryLifecy
   }
 
   if (input.intent === "forget") {
+    if (target.kind === "source_ref" && !target.sourceRef?.trim()) {
+      throw new Error("Memory sourceRef must not be empty");
+    }
     if (target.kind === "memory_ids" || target.kind === "source_ref") {
-      if (target.kind === "source_ref" && !target.sourceRef?.trim()) throw new Error("Memory sourceRef must not be empty");
-      const payload = { closure: true };
+      if (target.kind === "memory_ids" && !target.ids.length) {
+        throw new Error("Memory ids must not be empty");
+      }
       return {
         ...base,
         actions: [
-          { id: "resolve:closure", store: "closure", operation: "resolve", payload: { target } },
-          { id: "forget:suppression", store: "suppression", operation: "forget", payload },
-          { id: "forget:facts", store: "facts", operation: "forget", payload },
-          { id: "forget:understandings", store: "understandings", operation: "forget", payload },
-          { id: "forget:life_model", store: "life_model", operation: "forget", payload },
-          { id: "forget:profile", store: "profile", operation: "forget", payload },
-          { id: "forget:graph", store: "graph", operation: "forget", payload },
-          { id: "forget:vector", store: "vector", operation: "forget", payload },
-          { id: "invalidate:provenance", store: "provenance", operation: "invalidate", payload: { ...payload, reason: input.reason } },
-          { id: "forget:bridge", store: "bridge", operation: "forget", payload },
-          { id: "invalidate:inventory", store: "inventory", operation: "invalidate", payload: {} },
+          { id: "resolve:closure", store: "primary_closure", operation: "resolve", payload: { target } },
+          { id: "forget:suppression", store: "suppression", operation: "forget", payload: {} },
+          { id: "forget:facts", store: "facts", operation: "forget", payload: {} },
+          { id: "forget:understandings", store: "understandings", operation: "forget", payload: {} },
+          { id: "forget:life_model", store: "life_model", operation: "forget", payload: {} },
+          { id: "forget:profile", store: "profile", operation: "forget", payload: {} },
+          { id: "forget:primary", store: "primary", operation: "forget", payload: {} },
         ],
       };
     }
@@ -143,12 +169,9 @@ export function planMemoryLifecycle(input: MemoryLifecycleRequest): MemoryLifecy
         ...base,
         actions: [
           { id: actionId("suppression", "forget"), store: "suppression", operation: "forget", payload },
-          { id: actionId("graph", "forget"), store: "graph", operation: "forget", payload },
-          { id: actionId("vector", "forget"), store: "vector", operation: "forget", payload },
-          { id: actionId("bridge", "forget"), store: "bridge", operation: "forget", payload },
           { id: actionId("facts", "forget"), store: "facts", operation: "forget", payload },
           { id: actionId("understandings", "forget"), store: "understandings", operation: "forget", payload },
-          { id: actionId("inventory", "invalidate"), store: "inventory", operation: "invalidate", payload: {} },
+          { id: actionId("primary", "forget"), store: "primary", operation: "forget", payload },
         ],
       };
     }
@@ -160,10 +183,8 @@ export function planMemoryLifecycle(input: MemoryLifecycleRequest): MemoryLifecy
           { id: actionId("suppression", "forget"), store: "suppression", operation: "forget", payload: { ...payload, keyword: target.key.trim() } },
           { id: actionId("facts", "forget"), store: "facts", operation: "forget", payload },
           { id: actionId("understandings", "forget"), store: "understandings", operation: "forget", payload },
-          { id: actionId("graph", "forget"), store: "graph", operation: "forget", payload },
-          { id: actionId("vector", "forget"), store: "vector", operation: "forget", payload },
-          { id: actionId("bridge", "forget"), store: "bridge", operation: "forget", payload },
-          { id: actionId("inventory", "invalidate"), store: "inventory", operation: "invalidate", payload: {} },
+          { id: actionId("life_model", "forget"), store: "life_model", operation: "forget", payload },
+          { id: actionId("primary", "forget"), store: "primary", operation: "forget", payload },
         ],
       };
     }
@@ -174,34 +195,85 @@ export function planMemoryLifecycle(input: MemoryLifecycleRequest): MemoryLifecy
 
 export interface MemoryLifecycleExecutionContext {
   components: ReturnType<typeof getMemoryComponents>;
-  runtime: Pick<NonNullable<ReturnType<typeof getAgenticMemoryRuntime>>, "memory" | "lifecycle"> | null;
-  graph: Pick<NonNullable<ReturnType<typeof getHumanLikeMemoryService>>, "getAllNodes" | "forgetNodeClosure" | "flushPersistence" | "forgetField" | "forgetMatching"> | null;
   suppression: ReturnType<typeof getMemorySuppressionStore>;
 }
 
-async function deleteVectorMemories(ids: string[], actorId: string, runtime: MemoryLifecycleExecutionContext["runtime"], components: MemoryLifecycleExecutionContext["components"]): Promise<{ memories: number; alreadyAbsent?: number }> {
-  const unique = [...new Set(ids.filter(Boolean))];
-  if (unique.length === 0) return { memories: 0 };
-  if (!runtime?.memory) throw new Error("Memory index unavailable; deletion remains pending");
-  const owned = new Set<string>();
-  for (const variant of actorIdVariants(actorId)) for (const item of await listActorIndex(runtime.memory, variant)) owned.add(item.id);
-  // Replaying after a partial delete/crash must not retry an already absent ID
-  // against providers whose delete returns 404, or touch another actor's ID.
-  const present = unique.filter((id) => owned.has(id));
-  const deleted = runtime.lifecycle
-    ? await runtime.lifecycle.deleteByIds(present)
-    : await (async () => {
-        const confirmed: string[] = [];
-        for (const id of present) {
-          await runtime.memory.delete(id);
-          confirmed.push(id);
-        }
-        return confirmed;
-      })();
-  components.fts?.removeForActor(actorId, unique);
-  if (deleted.length !== present.length) throw new Error("Memory index deletion incomplete; retry required");
-  return { memories: deleted.length, alreadyAbsent: unique.length - present.length };
+async function resolvePrimaryClosure(
+  plan: MemoryLifecyclePlan,
+  target: MemoryLifecycleTarget,
+  components: MemoryLifecycleExecutionContext["components"],
+): Promise<PrimaryForgetClosure> {
+  const actorId = plan.actorId;
+  const closure: PrimaryForgetClosure = {
+    actorId,
+    sourceRefs: [],
+    factIds: [],
+    factFields: [],
+    episodeIds: [],
+    memoryIds: [],
+    limitations: [],
+  };
+  const factStore = components.factStore;
+  const factFields = (facts: Array<{ entity?: string; field: string }>) =>
+    facts.filter((f) => (f.entity ?? "user") === "user").map((f) => canonicalFactField(f.field));
+
+  if (target.kind === "source_ref") {
+    const ref = target.sourceRef.trim();
+    closure.sourceRefs = [ref];
+    const primary = components.primary;
+    if (primary) {
+      const primaryFacts = primary.findFactsBySourceRef(actorId, ref);
+      closure.factIds.push(...primaryFacts.map((f) => f.id));
+      for (const episode of primary.listEpisodes(actorId, { includeExpired: true })) {
+        if (episode.status === "forgotten") continue;
+        const metaRef = episode.metadata && typeof episode.metadata === "object"
+          ? String((episode.metadata as Record<string, unknown>).sourceRef ?? "")
+          : "";
+        if (metaRef === ref || episode.sourceEventIds.includes(ref)) closure.episodeIds.push(episode.id);
+      }
+    } else {
+      closure.limitations.push("primary_unavailable");
+    }
+    if (factStore) {
+      const facts = factStore.factsForSources(actorId, [ref]);
+      closure.factIds.push(...facts.map((f) => f.id));
+      closure.factFields.push(...factFields(facts));
+    }
+    return closure;
+  }
+
+  if (target.kind === "memory_ids") {
+    closure.memoryIds = [...new Set(target.ids.map((id) => id.trim()).filter(Boolean))];
+    // 记忆中心/旧调用方使用 "mem:fact:<id>" / "mem:ep:<id>" 形式的统一 ID。
+    for (const id of closure.memoryIds) {
+      if (id.startsWith("mem:fact:")) closure.factIds.push(id.slice("mem:fact:".length));
+      else if (id.startsWith("mem:ep:")) closure.episodeIds.push(id.slice("mem:ep:".length));
+      else closure.limitations.push(`unresolved_memory_id:${id}`);
+    }
+    if (factStore) {
+      const extra: string[] = [];
+      for (const factId of closure.factIds) {
+        const fact = factStore.getActiveFactById(actorId, factId);
+        if (fact?.field) extra.push(...factFields([{ field: fact.field, entity: fact.entity }]));
+      }
+      closure.factFields.push(...extra);
+    }
+    return closure;
+  }
+
+  throw new Error(`unsupported closure target: ${target.kind}`);
 }
+
+const closureFields = (facts: StructuredFactStore | null, actorId: string, field: string): string[] => {
+  if (!facts) return [];
+  const rows = [
+    facts.getFact(actorId, field),
+    ...(facts.getPastFacts(actorId, field) ?? []),
+    ...(facts.getPlannedFacts(actorId) ?? []).filter((f) => f.field === field),
+    ...(facts.getTailFacts(actorId) ?? []).filter((f) => f.field === field),
+  ];
+  return [...new Set(rows.filter((f) => f?.sourceRef).map((f) => f!.sourceRef as string))];
+};
 
 export async function executeMemoryLifecycleAction(
   action: MemoryLifecycleAction,
@@ -209,68 +281,16 @@ export async function executeMemoryLifecycleAction(
   context?: MemoryLifecycleExecutionContext,
 ): Promise<unknown> {
   const components = context ? context.components : getMemoryComponents();
-  const runtime = context ? context.runtime : getAgenticMemoryRuntime();
-  const graph = context ? context.graph : getHumanLikeMemoryService();
-  const suppression = () => context ? context.suppression : getMemorySuppressionStore();
+  const suppression = () => (context ? context.suppression : getMemorySuppressionStore());
   const payload = action.payload;
+  const closure = () => {
+    const snapshot = plan.results?.["resolve:closure"] as PrimaryForgetClosure | undefined;
+    if (!snapshot || snapshot.actorId !== plan.actorId) throw new Error("Missing actor-scoped deletion snapshot");
+    return snapshot;
+  };
 
-  if (action.store === "closure" && action.operation === "resolve") {
-    const memory = runtime?.memory;
-    if (!memory) throw new Error("Cannot snapshot deletion closure: memory index unavailable");
-    const nodes = graph?.getAllNodes(plan.actorId) ?? [];
-    const input = { actorId: plan.actorId,
-      target: payload.target as { ids: string[] } | { sourceRef: string },
-      items: await listActorIndex(memory, plan.actorId),
-      nodes,
-      sourcesOf: (id: string) => components.provenance?.findSourcesOf("mem0", id) ?? [],
-      derivations: (ref: string) => components.provenance?.getDerivations(ref, { includeInvalidated: true }) ?? [],
-    };
-    const initial = resolveForgetClosure(input);
-    const facts = components.factStore?.factsForSources(plan.actorId, initial.sourceRefs) ?? [];
-    const closure = resolveForgetClosure({ ...input, nodes: nodes.map((node) => {
-      const fact = facts.find((fact) => fact.id === node.metadata?.tailFactId);
-      return fact ? { ...node, metadata: { ...node.metadata, sourceRef: fact.sourceRef } } : node;
-    }) });
-    return { ...closure, factIds: facts.map((fact) => fact.id),
-      factFields: [...new Set(facts.filter((fact) => fact.entity === "user").map((fact) => fact.field))] };
-  }
-
-  if (payload.closure === true) {
-    const closure = plan.results?.["resolve:closure"] as ForgetClosure | undefined;
-    if (!closure || closure.actorId !== plan.actorId) throw new Error("Missing actor-scoped deletion snapshot");
-    if (action.store === "suppression") {
-      const store = suppression();
-      if (!store) throw new Error("Cannot persist identity forget barriers");
-      for (const ref of closure.sourceRefs) store.rememberIdentity(plan.actorId, "source", ref);
-      for (const id of closure.memoryIds) store.rememberIdentity(plan.actorId, "memory", id);
-      return { remembered: true };
-    }
-    if (action.store === "graph") {
-      const graphNodes = graph?.forgetNodeClosure(plan.actorId, closure.graphNodeIds) ?? 0;
-      if (!graph && closure.graphNodeIds.length) throw new Error("Graph unavailable; closure deletion pending");
-      await graph?.flushPersistence();
-      const requeued = components.factStore?.requeueFactProjections(plan.actorId, closure.factIds ?? []) ?? 0;
-      return { graphNodes, requeued };
-    }
-    if (action.store === "vector") return deleteVectorMemories(closure.memoryIds, plan.actorId, runtime, components);
-    if (action.store === "facts") {
-      const facts = components.factStore;
-      await facts?.projections.pauseActor(plan.actorId);
-      try { return { facts: facts?.forgetSources(plan.actorId, closure.sourceRefs) ?? 0 }; }
-      finally { facts?.projections.resumeActor(plan.actorId); }
-    }
-    if (action.store === "understandings") return { understandings: components.understandingStore?.forgetSources(plan.actorId, closure.sourceRefs) ?? 0 };
-    if (action.store === "life_model") return components.lifeModel?.forgetSources(plan.actorId, closure.sourceRefs, [...closure.memoryIds, ...closure.graphNodeIds]) ?? { removed: 0 };
-    if (action.store === "provenance") {
-      const reports = [];
-      for (const ref of closure.sourceRefs) {
-        const report = await components.provenance?.invalidateSource(ref, String(payload.reason ?? "source_forgotten"), plan.actorId, { indexAlreadyDeleted: true });
-        if (report?.mem0DeleteErrors.length) throw new Error(`Provenance cleanup incomplete: ${report.mem0DeleteErrors.join("; ")}`);
-        reports.push(report);
-      }
-      return { reports, limitations: closure.limitations };
-    }
-    // bridge/inventory use their existing actor-scoped reconciliation below.
+  if (action.store === "primary_closure" && action.operation === "resolve") {
+    return resolvePrimaryClosure(plan, payload.target as MemoryLifecycleTarget, components);
   }
 
   if (action.store === "suppression" && action.operation === "suppress") {
@@ -282,94 +302,126 @@ export async function executeMemoryLifecycleAction(
     ) ?? null;
   }
 
-  if (action.store === "vector" && action.operation === "supersede") {
-    const current = components.factStore?.getFact(plan.actorId, String(payload.field));
-    if (components.factStore && (!current || current.value !== String(payload.newValue))) {
-      return { skipped: "stale_authority", archived: [] };
-    }
-    return retireMemoriesForFactChange({
-      memory: runtime?.memory ?? null,
-      reinforcement: getMemoryReinforcementStore() ?? null,
-      actorId: plan.actorId,
-      field: String(payload.field),
-      newValue: String(payload.newValue),
-      previousValues: Array.isArray(payload.previousValues) ? payload.previousValues.map(String) : [],
-    });
-  }
-
-  if (action.store === "facts" && action.operation === "forget") {
-    if (typeof payload.field === "string") {
-      return { facts: components.factStore?.clearFact(plan.actorId, payload.field) ?? 0 };
-    }
-    return { facts: components.factStore?.clearMatching(plan.actorId, String(payload.keyword)) ?? 0 };
-  }
-
-  if (action.store === "understandings" && action.operation === "forget") {
-    return {
-      understandings: components.understandingStore?.clearMatching(plan.actorId, String(payload.field ?? payload.keyword)) ?? 0,
-    };
-  }
-
-  if (action.store === "graph" && action.operation === "forget") {
-    const graphNodes = typeof payload.field === "string"
-      ? graph?.forgetField(plan.actorId, payload.field, fieldSourceRefs(plan.actorId, payload.field)) ?? 0
-      : graph?.forgetMatching(plan.actorId, String(payload.keyword)) ?? 0;
-    await graph?.flushPersistence();
-    return { graphNodes };
-  }
-
-  if (action.store === "vector" && action.operation === "forget") {
-    if (Array.isArray(payload.ids)) return deleteVectorMemories(payload.ids.map(String), plan.actorId, runtime, components);
-    const keyword = String(payload.keyword ?? payload.field).toLowerCase();
-    const field = typeof payload.field === "string" ? payload.field : undefined;
-    const sourceRefs = field ? fieldSourceRefs(plan.actorId, field) : [];
-    const ids = new Set<string>();
-    for (const node of graph?.getAllNodes(plan.actorId) ?? []) {
-      if (!node.summary.toLowerCase().includes(keyword)) continue;
-      for (const id of Array.isArray(node.metadata?.mem0Ids) ? node.metadata.mem0Ids : []) {
-        if (typeof id === "string") ids.add(id);
-      }
-    }
-    if (runtime?.memory) {
-      for (const variant of actorIdVariants(plan.actorId)) {
-        const all = await listActorIndex(runtime.memory, variant);
-        for (const item of all) {
-          if ((item.metadata?.actorId ?? plan.actorId) !== plan.actorId) continue;
-          if (field ? matchesField(item.metadata, field, sourceRefs)
-            : String(item.memory ?? "").toLowerCase().includes(keyword)) ids.add(item.id);
-        }
-      }
-    }
-    return deleteVectorMemories([...ids], plan.actorId, runtime, components);
-  }
-
-  if (action.store === "bridge" && action.operation === "forget") {
-    const report = await components.bridge?.syncForgetting(plan.actorId);
-    if (report?.failedDeletes) throw new Error("Linked memory deletion incomplete; retry required");
-    return { synced: true };
-  }
-
   if (action.store === "suppression" && action.operation === "forget") {
     const store = suppression();
     if (!store) throw new Error("Cannot persist forget barrier");
-    if (typeof payload.field === "string") store.rememberForgottenField(plan.actorId, payload.field);
-    else store.rememberForgotten(plan.actorId, String(payload.keyword));
+    if (payload.field !== undefined) {
+      const field = String(payload.field).trim();
+      if (field && isProfileField(field)) {
+        store.rememberForgottenField(plan.actorId, canonicalFactField(field));
+      } else if (field) {
+        store.rememberForgotten(plan.actorId, field.toLowerCase());
+      }
+      return { remembered: true };
+    }
+    if (payload.keyword !== undefined) {
+      store.rememberForgotten(plan.actorId, String(payload.keyword).trim());
+      return { remembered: true };
+    }
+    // 来源级 / memory_ids：把来源引用与记忆 ID 登记为身份级遗忘闸门
+    const snap = closure();
+    for (const ref of snap.sourceRefs) store.rememberIdentity(plan.actorId, "source", ref);
+    for (const id of snap.memoryIds) store.rememberIdentity(plan.actorId, "memory", id);
     return { remembered: true };
   }
 
-  if (action.store === "inventory" && action.operation === "invalidate") {
-    getGlobalMemoryInventory()?.invalidate(plan.actorId);
-    return { invalidated: true };
+  if (action.store === "primary" && action.operation === "supersede") {
+    return { skipped: "primary_handles_supersede", archived: [] };
   }
 
-  if (action.store === "provenance" && action.operation === "invalidate") {
-    const report = await components.provenance?.invalidateSource(
-      String(payload.sourceRef),
-      String(payload.reason ?? "source_invalidated"),
-      plan.actorId,
-    );
-    if (report?.mem0DeleteErrors.length) throw new Error("Provenance cleanup incomplete; retry required");
-    return report ?? null;
+  if (action.store === "facts" && action.operation === "forget") {
+    const store = components.factStore;
+    if (!store) return { facts: 0, fields: [] };
+    if (payload.field !== undefined) {
+      const field = String(payload.field);
+      const count = store.clearFact(plan.actorId, field) ?? 0;
+      return { facts: count, fields: count > 0 && isProfileField(field) ? [canonicalFactField(field)] : [] };
+    }
+    if (payload.keyword !== undefined) {
+      const kw = String(payload.keyword).toLowerCase();
+      const fields = new Set<string>();
+      for (const item of [...store.getActiveFacts(plan.actorId), ...(store.getTailFacts(plan.actorId) ?? [])]) {
+        if (item.entity !== "user" || !isProfileField(item.field)) continue;
+        if (`${item.field} ${item.value}`.toLowerCase().includes(kw)) fields.add(canonicalFactField(item.field));
+      }
+      const count = store.clearMatching(plan.actorId, kw);
+      return { facts: count, fields: [...fields] };
+    }
+    const snap = closure();
+    if (!snap.sourceRefs.length) return { facts: 0, fields: [] };
+    const before = store.factsForSources(plan.actorId, snap.sourceRefs);
+    const count = store.forgetSources(plan.actorId, snap.sourceRefs);
+    return {
+      facts: count,
+      fields: [...new Set(before.filter((f) => f.entity === "user").map((f) => canonicalFactField(f.field)))],
+    };
+  }
+
+  if (action.store === "understandings" && action.operation === "forget") {
+    const store = components.understandingStore;
+    if (!store) return { understandings: 0 };
+    if (payload.field !== undefined || payload.keyword !== undefined) {
+      return { understandings: store.clearMatching(plan.actorId, String(payload.field ?? payload.keyword)) };
+    }
+    const snap = closure();
+    if (!snap.sourceRefs.length) return { understandings: 0 };
+    return { understandings: store.forgetSources(plan.actorId, snap.sourceRefs) };
+  }
+
+  if (action.store === "life_model" && action.operation === "forget") {
+    const store = components.lifeModel;
+    if (!store) return { removed: 0 };
+    if (payload.keyword !== undefined) {
+      // 生活模型只有来源引用维度；关键词遗忘由主库/事实库承担，生活模型靠来源级清除。
+      return { removed: 0 };
+    }
+    const snap = closure();
+    return store.forgetSources(plan.actorId, snap.sourceRefs, snap.memoryIds);
+  }
+
+  if (action.store === "primary" && action.operation === "forget") {
+    const primary = components.primary;
+    if (!primary) return { facts: 0, episodes: 0 };
+    if (payload.field !== undefined) {
+      const predicate = canonicalFactField(String(payload.field));
+      const out = primary.forget(plan.actorId, { predicate, reason: "user_forget_field" });
+      return { facts: out.forgottenFacts, episodes: out.forgottenEpisodes };
+    }
+    if (payload.keyword !== undefined) {
+      const out = primary.forget(plan.actorId, { keyword: String(payload.keyword), reason: "user_forget_keyword" });
+      return { facts: out.forgottenFacts, episodes: out.forgottenEpisodes };
+    }
+    const snap = closure();
+    let facts = 0;
+    let episodes = 0;
+    if (snap.sourceRefs.length) {
+      for (const ref of snap.sourceRefs) {
+        const out = primary.forgetBySourceRef(plan.actorId, ref, {
+          reason: "source_forgotten",
+          factIds: snap.factIds,
+          episodeIds: snap.episodeIds,
+        });
+        facts += out.forgottenFacts;
+        episodes += out.forgottenEpisodes;
+      }
+      // 被闭合包含的事实即使不属于任何 sourceRef 也一并撤回
+      const allFacts = primary.listFacts(plan.actorId, { status: "all", limit: 5000 });
+      for (const factId of snap.factIds) {
+        const existing = allFacts.find((f) => f.id === factId);
+        if (existing && existing.status !== "forgotten" && !snap.sourceRefs.includes(existing.sourceRef ?? "")) {
+          const out = primary.forget(plan.actorId, { factId, reason: "source_forgotten" });
+          facts += out.forgottenFacts;
+        }
+      }
+    } else {
+      for (const factId of snap.factIds) {
+        facts += primary.forget(plan.actorId, { factId, reason: "memory_deleted" }).forgottenFacts;
+      }
+      for (const episodeId of snap.episodeIds) {
+        episodes += primary.forget(plan.actorId, { episodeId, reason: "memory_deleted" }).forgottenEpisodes;
+      }
+    }
+    return { facts, episodes };
   }
 
   throw new Error(`no executor for ${action.operation}/${action.store}`);
@@ -551,17 +603,7 @@ export async function retryPendingMemoryLifecycleOperations(recoverInterrupted =
   return retried;
 }
 
-function fieldSourceRefs(actorId: string, field: string): string[] {
-  const store = getMemoryComponents().factStore;
-  const facts = [store?.getFact(actorId, field), ...(store?.getPastFacts(actorId, field) ?? []),
-    ...(store?.getPlannedFacts(actorId) ?? []).filter((f) => f.field === field),
-    ...(store?.getTailFacts(actorId) ?? []).filter((f) => f.field === field)];
-  return [...new Set(facts.flatMap((f) => f?.sourceRef ? [f.sourceRef] : []))];
-}
-
-function matchesField(metadata: unknown, field: string, sourceRefs: string[]): boolean {
-  if (!metadata || typeof metadata !== "object") return false;
-  const m = metadata as Record<string, unknown>;
-  const fields = Array.isArray(m.factFields) ? m.factFields : String(m.factFields ?? "").split(",");
-  return fields.includes(field) || sourceRefs.includes(String(m.sourceRef ?? ""));
+/** 字段级来源引用集合（供清除服务/调试用）。 */
+export function fieldSourceRefs(actorId: string, field: string): string[] {
+  return closureFields(getMemoryComponents().factStore, actorId, field);
 }

@@ -158,6 +158,12 @@ class _MobileChatPageState extends State<MobileChatPage> {
   /// 上滑取消是否已触发（负向位移过阈值，松手时据此丢弃本次收音）。
   bool _voiceCancelArmed = false;
 
+  /// 手指落在底部右弧「滑到这里 转文字」上：松手不直接发，只把识别文字灌进输入框供编辑。
+  bool _voiceToTextArmed = false;
+
+  /// 本次松手收尾的意图（松手那一刻定死，收尾期间手指再动也不改）。
+  bool _voiceCommitAsText = false;
+
   /// 本次按住的纵向累计位移（负 = 上滑）。
   double _voiceDragDy = 0;
 
@@ -165,14 +171,18 @@ class _MobileChatPageState extends State<MobileChatPage> {
   /// 值为 null 表示开麦成功，否则是开不了的具原因。
   Future<String?>? _voiceStart;
 
-  /// 「按住说话」半影反馈浮层（顶部单层呼吸白光 + 居中取消，2026-12-24 定稿）。
+  /// 「按住说话」半影反馈浮层（全屏半影 + 底部左右弧「取消 / 转文字」+ 顶部单层呼吸白光，2026-12-27 定稿）。
   /// 通过根 Overlay 展示并 IgnorePointer，不遮挡原按住条手势、不改识别链路。
   OverlayEntry? _voiceHoldOverlayEntry;
   final ValueNotifier<bool> _voiceOverlayActive = ValueNotifier<bool>(false);
   final ValueNotifier<double> _voiceLevelRaw = ValueNotifier<double>(0);
   final ValueNotifier<bool> _voiceOverlayCancel = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> _voiceOverlayToText = ValueNotifier<bool>(false);
   final ValueNotifier<bool> _voiceOverlayFinalize = ValueNotifier<bool>(false);
   Offset _voiceLastPointerGlobal = Offset.zero;
+
+  /// 本次按下时的落点：滑入左右弧选项前要求先上移离开按住条，避免一按就误触。
+  Offset _voiceDownGlobal = Offset.zero;
 
   /// 按住说话的识别器：端侧离线 SenseVoice（sherpa-onnx 分段伪流式），
   /// 独立实例，不与语音唤醒/旁白抢麦克风。
@@ -188,10 +198,12 @@ class _MobileChatPageState extends State<MobileChatPage> {
     onError: (String message) {
       if (!mounted) return;
       _voicePartial.value = "";
+      _voiceCommitAsText = false;
       setState(() {
         _voiceListening = false;
         _voiceFinalizing = false;
         _voiceCancelArmed = false;
+        _voiceToTextArmed = false;
       });
       _syncVoiceOverlayNotifiers();
       // 用户定稿：语音识别不展示任何错误文案，静默重置状态即可。
@@ -255,6 +267,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
         activeListenable: _voiceOverlayActive,
         levelListenable: _voiceLevelRaw,
         cancelListenable: _voiceOverlayCancel,
+        toTextListenable: _voiceOverlayToText,
         finalizeListenable: _voiceOverlayFinalize,
       ),
     );
@@ -265,6 +278,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
   void _syncVoiceOverlayNotifiers() {
     _voiceOverlayActive.value = _voiceListening || _voiceFinalizing;
     _voiceOverlayCancel.value = _voiceCancelArmed;
+    _voiceOverlayToText.value = _voiceToTextArmed;
     _voiceOverlayFinalize.value = _voiceFinalizing;
   }
 
@@ -332,6 +346,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
     _voiceOverlayActive.dispose();
     _voiceLevelRaw.dispose();
     _voiceOverlayCancel.dispose();
+    _voiceOverlayToText.dispose();
     _voiceOverlayFinalize.dispose();
     _voiceInput.dispose();
     _voicePartial.dispose();
@@ -635,6 +650,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
     if (_voiceListening) return;
     _voiceHolding = true;
     _voiceDragDy = 0;
+    _voiceCommitAsText = false;
     // 视觉反馈先行：按下这一帧就切到「松开 发送」态（含高亮+震动），
     // 不等麦克风权限/开麦握手——否则权限弹窗或 platform channel 往返会
     // 让按钮慢半拍才响应，用户觉得"按了没反应"。失败路径在下面静默回退。
@@ -644,6 +660,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
         _voiceListening = true;
         _voiceFinalizing = false;
         _voiceCancelArmed = false;
+        _voiceToTextArmed = false;
       });
       _syncVoiceOverlayNotifiers();
       unawaited(HapticFeedback.selectionClick());
@@ -673,26 +690,42 @@ class _MobileChatPageState extends State<MobileChatPage> {
     if (!_voiceHolding) unawaited(_voiceInput.stopAndFinalize());
   }
 
-  /// 收音中手指上滑过阈值或移到居中「取消」胶囊上即进入取消态。
+  /// 收音中：上滑过阈值 / 手指落到底部左弧「取消」→ 取消态；
+  /// 手指落到底部右弧「滑到这里 转文字」→ 转文字态（松手只转文字不进发送）。
   void _updateVoiceDrag(double dy) {
     if (!_voiceListening) return;
     _voiceDragDy += dy;
     final Size screen = MediaQuery.sizeOf(context);
-    final Rect cancelRect = Rect.fromCenter(
-      center: Offset(screen.width / 2, screen.height - 182),
-      width: 152,
-      height: 60,
+    final Rect cancelRect = _VoiceWingGeometry.hitRect(
+      screen.width,
+      screen.height,
+      left: true,
+    );
+    final Rect toTextRect = _VoiceWingGeometry.hitRect(
+      screen.width,
+      screen.height,
+      left: false,
     );
     final bool overCancel = cancelRect.contains(_voiceLastPointerGlobal);
-    final bool armed = _voiceDragDy < -64 || overCancel;
-    if (armed != _voiceCancelArmed) {
-      setState(() => _voiceCancelArmed = armed);
+    final bool overToText = toTextRect.contains(_voiceLastPointerGlobal);
+    // 必须先离开按住条（相对按下点明显上移）再滑入弧选项，防止按下那一下手指
+    // 恰好落在左右区域就立刻误触取消/转文字。
+    final bool leftBar =
+        (_voiceDownGlobal.dy - _voiceLastPointerGlobal.dy) > 28;
+    final bool armed = _voiceDragDy < -64 || (leftBar && overCancel);
+    final bool toText = !armed && leftBar && overToText;
+    if (armed != _voiceCancelArmed || toText != _voiceToTextArmed) {
+      setState(() {
+        _voiceCancelArmed = armed;
+        _voiceToTextArmed = toText;
+      });
       _syncVoiceOverlayNotifiers();
-      if (armed) unawaited(HapticFeedback.lightImpact());
+      if (armed || toText) unawaited(HapticFeedback.lightImpact());
     }
   }
 
-  /// 松手：上滑取消则丢弃；否则出最终文本，直接作为一条消息发进对话。
+  /// 松手：上滑/滑到「取消」丢弃；滑到「转文字」只把识别文字放进输入框供编辑；
+  /// 其余直接出最终文本，作为一条消息发进对话。
   Future<void> _endVoiceHold() async {
     _voiceHolding = false;
     if (!_voiceListening) return;
@@ -702,17 +735,24 @@ class _MobileChatPageState extends State<MobileChatPage> {
     if (!mounted) return;
     if (_voiceCancelArmed) {
       _voicePartial.value = "";
+      _voiceCommitAsText = false;
       setState(() {
         _voiceListening = false;
         _voiceFinalizing = false;
         _voiceCancelArmed = false;
+        _voiceToTextArmed = false;
       });
       _syncVoiceOverlayNotifiers();
       await _voiceInput.cancel();
       return;
     }
+    // 松手那一刻定死意图：转文字 or 直接发。
+    _voiceCommitAsText = _voiceToTextArmed;
     // 松手先亮「正在识别…」：尾音收尾/积压排空那几百毫秒不再是无声干等。
-    setState(() => _voiceFinalizing = true);
+    setState(() {
+      _voiceFinalizing = true;
+      _voiceToTextArmed = false;
+    });
     _syncVoiceOverlayNotifiers();
     await _voiceInput.stopAndFinalize();
     if (mounted && _voiceFinalizing) {
@@ -724,18 +764,35 @@ class _MobileChatPageState extends State<MobileChatPage> {
     }
   }
 
-  /// 识别完成 → 直接发进对话（用户要求：说完就发，不再多点一次）。
+  /// 识别完成：
+  ///  - 滑到「转文字」松手：把文字灌进输入框、切回打字态聚焦，用户可改后再发；
+  ///  - 默认（用户要求：说完就发，不再多点一次）：直接发进对话。
   Future<void> _commitVoiceText(String text) async {
     final String spoken = text.trim();
+    final bool asText = _voiceCommitAsText;
+    _voiceCommitAsText = false;
     if (!mounted) return;
     _voicePartial.value = "";
     setState(() {
       _voiceListening = false;
       _voiceFinalizing = false;
       _voiceCancelArmed = false;
+      _voiceToTextArmed = false;
     });
     _syncVoiceOverlayNotifiers();
     if (spoken.isEmpty) return;
+    if (asText) {
+      _input.value = TextEditingValue(
+        text: spoken,
+        selection: TextSelection.collapsed(offset: spoken.length),
+      );
+      setState(() {
+        _voiceMode = false;
+        _canSend = _canSendNow();
+      });
+      FocusScope.of(context).requestFocus(_composerFocus);
+      return;
+    }
     _input.text = spoken;
     _canSend = _canSendNow();
     final bool sent = await _send();
@@ -1365,7 +1422,6 @@ class _MobileChatPageState extends State<MobileChatPage> {
     );
   }
 
-  
   /// 接驳确认卡（agent.transfer_reminder，2026-10-18）：行程段临近到达时
   /// 服务端推送。卡面 = 提醒文案 + 出发地→目的地 + 到达时刻 + 车次/航班号，
   /// pending 给「帮我叫车/不用了」两个一键回复；点击经控制器走现有发消息
@@ -1820,8 +1876,8 @@ class _MobileChatPageState extends State<MobileChatPage> {
     // 的那份正文」判结构，页面侧自读 m.text 会在「信封 text 块带全文、
     // finalText 只剩一句/为空」的轮次上判反（2026-11-21 根修）。
     // 外移卡（excludeCardTypes）不在泡里，不能撑宽气泡（2026-11-24 根修）。
-    final bool isOnboardingIntro = !isUser &&
-        isMobileOnboardingIntroMessage(m.messageId);
+    final bool isOnboardingIntro =
+        !isUser && isMobileOnboardingIntroMessage(m.messageId);
     final bool wideAssistant = isOnboardingIntro ||
         (!isUser &&
             assistantBodyNeedsWideWidth(m, excludeCardTypes: excludeCardTypes));
@@ -2276,6 +2332,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
         behavior: HitTestBehavior.opaque,
         onPointerDown: (event) {
           _voiceLastPointerGlobal = event.position;
+          _voiceDownGlobal = event.position;
           _updateVoiceDrag(0);
           unawaited(_beginVoiceHold());
         },
@@ -2930,21 +2987,25 @@ class _ComposerPlusPainter extends CustomPainter {
 /// 按住说话半影浮层（2026-12-24 用户定稿，设计稿 docs/design/voice-hold-arc-white）：
 ///  - 半影背景：全屏 rgba(10,10,12,0.34) + 2.5px 模糊 + 组件区局部径向暗遮挡，
 ///    背景对话历史仍可见；无任何顶部文案；
-///  - 底部拱形深灰底盘 + 正居中上侧「取消」（无转文字）；
-///  - 呼吸白光只做一小层薄带固定在底盘顶部最外沿（两条同心柔光贴合同一路径，
-///    绝不用错位多描边造成重影），正向跟随音量明暗/粗细/柔光；两侧与底部不发光；
-///  - 取消态白光全灭、取消键变红。整层 IgnorePointer，不影响原按住手势。
+///  - 全屏均匀半影（对话历史整体隐约可见，单层无暗斑）；
+///  - 底部拱形深灰底盘 + 底盘上方左右两片弧翼：左「取消」、右「滑到这里 转文字」；
+///  - 顶部只有一条无模糊的细白线沿拱线走，跟随音量明暗/粗细；底盘纯色平涂、
+///    盘内不再叠渐变高光，底部组件不发虚、不脏；两侧与底部不发光；
+///  - 左「取消」与右「转文字」选中态一致：同为亮白、文字转深色；选中/取消选中
+///    瞬时切换不留余晖；白线只跟音量走，不被选中态熄灭或重燃。整层 IgnorePointer，不影响原按住手势。
 class _VoiceHoldBreathOverlay extends StatefulWidget {
   const _VoiceHoldBreathOverlay({
     required this.activeListenable,
     required this.levelListenable,
     required this.cancelListenable,
+    required this.toTextListenable,
     required this.finalizeListenable,
   });
 
   final ValueNotifier<bool> activeListenable;
   final ValueNotifier<double> levelListenable;
   final ValueNotifier<bool> cancelListenable;
+  final ValueNotifier<bool> toTextListenable;
   final ValueNotifier<bool> finalizeListenable;
 
   @override
@@ -2965,6 +3026,7 @@ class _VoiceHoldBreathOverlayState extends State<_VoiceHoldBreathOverlay>
   double _appearT = 10;
   double _level = 0;
   double _cancelMix = 0;
+  double _toTextMix = 0;
   double _alpha = 0;
 
   @override
@@ -3010,14 +3072,19 @@ class _VoiceHoldBreathOverlayState extends State<_VoiceHoldBreathOverlay>
     final bool cancel = widget.cancelListenable.value;
     final bool fin = widget.finalizeListenable.value;
 
-    final double targetLevel = (active && !cancel)
+    // 顶部呼吸白光只跟音量走，不随「取消 / 转文字」选中熄灭：取消态与转文字态
+    // 同为大白，白光保持呼吸、不灭也不重燃（否则移回来会看到白光闪一下）。
+    final double targetLevel = active
         ? (fin ? 0.3 : widget.levelListenable.value.clamp(0.0, 1.0))
         : 0.0;
     final double tau = targetLevel > _level ? 0.05 : 0.18;
     _level += (targetLevel - _level) * (1 - math.exp(-dt / tau));
 
-    final double targetCm = (active && cancel) ? 1.0 : 0.0;
-    _cancelMix += (targetCm - _cancelMix) * (1 - math.exp(-dt / 0.07));
+    // 左右翼选中态直接切（不做 0.07s 混合衰减）：移入变白、移回立刻恢复，
+    // 离开时不留「白影/余晖」那种光影拖尾。
+    _cancelMix = (active && cancel) ? 1.0 : 0.0;
+    _toTextMix =
+        (active && widget.toTextListenable.value && !cancel) ? 1.0 : 0.0;
 
     final double targetAlpha = active ? 1.0 : 0.0;
     final double step = dt / 0.18;
@@ -3043,31 +3110,138 @@ class _VoiceHoldBreathOverlayState extends State<_VoiceHoldBreathOverlay>
       return const SizedBox.expand();
     }
     final bool reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
     return IgnorePointer(
-      child: Stack(
-        fit: StackFit.expand,
-        children: <Widget>[
-          BackdropFilter(
-            filter: ui.ImageFilter.blur(
-              sigmaX: 2.5 * _alpha,
-              sigmaY: 2.5 * _alpha,
-            ),
-            child: const SizedBox.expand(),
-          ),
-          CustomPaint(
-            painter: _HoldBreathPainter(
-              t: _t,
-              level: _level,
-              cancelMix: _cancelMix,
-              alpha: _alpha,
-              appearT: _appearT,
-              finalize: widget.finalizeListenable.value,
-              reduceMotion: reduceMotion,
-            ),
-          ),
-        ],
+      child: CustomPaint(
+        painter: _HoldBreathPainter(
+          t: _t,
+          level: _level,
+          cancelMix: _cancelMix,
+          toTextMix: _toTextMix,
+          alpha: _alpha,
+          appearT: _appearT,
+          finalize: widget.finalizeListenable.value,
+          reduceMotion: reduceMotion,
+          dark: dark,
+        ),
       ),
     );
+  }
+}
+
+/// 底部拱形底盘尺寸（全宽铺满到屏幕底边，盖住原输入栏/底部 tab 栏，不露边）。
+abstract final class _VoiceHoldBarGeometry {
+  /// 拱顶中心距屏幕底边高度（回到参考照片的克制高度，不顶着上面）。
+  static const double height = 150;
+
+  /// 两侧肩部距屏幕底边高度。
+  static const double shoulder = 92;
+}
+
+/// 底盘上方左右两片独立弧形选项（左「取消」/ 右「转文字」）的几何。
+/// 沿底盘顶部拱线向上平移 `lift + thickness/2` 作为描边中心线；外端沿切线
+/// 伸出屏幕左侧/右侧（圆头落在屏幕外，不会在左下角/右下角露出凸起）。
+/// 与底盘之间留 `lift` 间隙：是独立悬浮的组件，不贴合、不连体。
+/// Painter 绘制与手势命中共用这套几何，保证所见即所触。
+abstract final class _VoiceWingGeometry {
+  static const double thickness = 58;
+
+  /// 两翼圆头之间的中缝。
+  static const double gap = 14;
+
+  /// 两翼下沿离底盘拱线的垂直间距（独立悬浮的缝）。
+  static const double lift = 10;
+
+  static Offset _cubic(Offset p0, Offset p1, Offset p2, Offset p3, double t) {
+    final double u = 1 - t;
+    return Offset(
+      u * u * u * p0.dx +
+          3 * u * u * t * p1.dx +
+          3 * u * t * t * p2.dx +
+          t * t * t * p3.dx,
+      u * u * u * p0.dy +
+          3 * u * u * t * p1.dy +
+          3 * u * t * t * p2.dy +
+          t * t * t * p3.dy,
+    );
+  }
+
+  /// 左翼中心线（全局坐标，已上移）。首点沿切线延伸到屏幕外，圆头不出现在画面里。
+  static List<Offset> _leftCenterline(double w, double h) {
+    const double x0 = 0;
+    final double x1 = w;
+    final double topC = h - _VoiceHoldBarGeometry.height;
+    final double midY = h - _VoiceHoldBarGeometry.shoulder;
+    final double cx = w / 2;
+    final double span = (x1 - x0) / 2;
+    final Offset p0 = Offset(x0, midY);
+    final Offset p1 = Offset(x0, midY - (midY - topC) * 0.55);
+    final Offset p2 = Offset(cx - span * 0.56, topC);
+    final Offset p3 = Offset(cx, topC);
+    final double shift = lift + thickness / 2;
+    final double endX = cx - (gap / 2 + thickness / 2);
+    // 起点水平延到屏幕外（与肩部同高，保证翼下沿始终在底盘拱线之上固定的 lift 缝、
+    // 不会在左下角/右下角垂出一小块）；圆头落在屏幕外。
+    final List<Offset> pts = <Offset>[
+      Offset(-shield, p0.dy - shift),
+    ];
+    const int n = 64;
+    for (int i = 0; i <= n; i++) {
+      final Offset p = _cubic(p0, p1, p2, p3, i / n);
+      if (p.dx > endX) break;
+      pts.add(Offset(p.dx, p.dy - shift));
+    }
+    return pts;
+  }
+
+  /// 外端伸出屏幕的距离（要大于圆头半径 thickness/2 + 余量）。
+  static const double shield = 56;
+
+  static List<Offset> centerline(double w, double h, {required bool left}) {
+    final List<Offset> pts = _leftCenterline(w, h);
+    if (left) return pts;
+    return <Offset>[
+      for (final Offset p in pts) Offset(w - p.dx, p.dy),
+    ];
+  }
+
+  static Path strokePath(double w, double h, {required bool left}) {
+    final List<Offset> pts = centerline(w, h, left: left);
+    final Path path = Path();
+    if (pts.isEmpty) return path;
+    path.moveTo(pts.first.dx, pts.first.dy);
+    for (int i = 1; i < pts.length; i++) {
+      path.lineTo(pts[i].dx, pts[i].dy);
+    }
+    return path;
+  }
+
+  /// 文字中心：水平取该翼可见区中点，垂直落在弧带中心线上。
+  static Offset labelCenter(double w, double h, {required bool left}) {
+    final double cx = w / 2;
+    final double targetX = left ? (cx - gap / 2) / 2 : (cx + gap / 2 + w) / 2;
+    final List<Offset> pts = centerline(w, h, left: left);
+    Offset best = pts.first;
+    double bestD = double.infinity;
+    for (final Offset p in pts) {
+      if (p.dx < 0 || p.dx > w) continue;
+      final double d = (p.dx - targetX).abs();
+      if (d < bestD) {
+        bestD = d;
+        best = p;
+      }
+    }
+    return Offset(targetX, best.dy);
+  }
+
+  /// 滑入判定区：左右翼整片底部区域（手指好落）。
+  static Rect hitRect(double w, double h, {required bool left}) {
+    final double top = h - _VoiceHoldBarGeometry.height - lift - thickness - 8;
+    final double bottom = h - _VoiceHoldBarGeometry.shoulder + 4;
+    final double cx = w / 2;
+    return left
+        ? Rect.fromLTRB(0, top, cx - gap / 2, bottom)
+        : Rect.fromLTRB(cx + gap / 2, top, w, bottom);
   }
 }
 
@@ -3076,55 +3250,58 @@ class _HoldBreathPainter extends CustomPainter {
     required this.t,
     required this.level,
     required this.cancelMix,
+    required this.toTextMix,
     required this.alpha,
     required this.appearT,
     required this.finalize,
     required this.reduceMotion,
+    required this.dark,
   });
 
   final double t;
   final double level;
   final double cancelMix;
+  final double toTextMix;
   final double alpha;
   final double appearT;
   final bool finalize;
   final bool reduceMotion;
+  final bool dark;
 
   static double _easeOutCubic(double x) {
     final double v = x.clamp(0.0, 1.0);
     return 1 - math.pow(1 - v, 3).toDouble();
   }
 
-  /// 底部大拱形底盘闭合路径（四段 C1 连续曲线，e 为向外扩展像素）。
+  /// 底部大拱形底盘闭合路径：全宽铺满到屏幕底边（含 2px 出血防抗锯齿露缝），
+  /// 底部两角不留圆角。e 为向外扩展像素。
   Path _barPath(double w, double h, double e) {
-    final double x0 = 12 - e;
-    final double x1 = w - 12 + e;
-    final double bot = (h - 6) + e * 0.4;
-    final double topC = (h - 95) - e;
-    final double midY = (h - 54) - e * 0.35;
-    final double r = 26 + e * 0.3;
+    final double x0 = 0 - e;
+    final double x1 = w + e;
+    final double bot = h + 2;
+    final double topC = (h - _VoiceHoldBarGeometry.height) - e;
+    final double midY = (h - _VoiceHoldBarGeometry.shoulder) - e * 0.35;
     final double cx = w / 2;
     final double span = (x1 - x0) / 2;
     return Path()
-      ..moveTo(x0 + r, bot)
-      ..lineTo(x1 - r, bot)
-      ..quadraticBezierTo(x1, bot, x1, bot - r)
+      ..moveTo(x0, bot)
+      ..lineTo(x1, bot)
       ..lineTo(x1, midY)
       ..cubicTo(
           x1, midY - (midY - topC) * 0.55, cx + span * 0.56, topC, cx, topC)
       ..cubicTo(
           cx - span * 0.56, topC, x0, midY - (midY - topC) * 0.55, x0, midY)
-      ..lineTo(x0, bot - r)
-      ..quadraticBezierTo(x0, bot, x0 + r, bot)
       ..close();
   }
 
-  /// 仅顶部拱形轮廓的开放路径（不含左右侧壁和底边）。
-  Path _topArchPath(double w, double h, double e) {
-    final double x0 = 12 - e * 0.6;
-    final double x1 = w - 12 + e * 0.6;
-    final double topC = (h - 95) - e;
-    final double midY = (h - 54) - e * 0.3;
+  /// 仅顶部拱形轮廓的开放路径（不含左右侧壁和底边）。yOffset 为整体上移量
+  /// （给弧翼留缝用：上移 lift 后正好是弧翼下沿必须守住的边界）。
+  Path _topArchPath(double w, double h, double e, {double yOffset = 0}) {
+    final double x0 = 0 - e * 0.6;
+    final double x1 = w + e * 0.6;
+    final double topC = (h - _VoiceHoldBarGeometry.height) - e - yOffset;
+    final double midY =
+        (h - _VoiceHoldBarGeometry.shoulder) - e * 0.3 - yOffset;
     final double cx = w / 2;
     final double span = (x1 - x0) / 2;
     return Path()
@@ -3147,6 +3324,24 @@ class _HoldBreathPainter extends CustomPainter {
       );
   }
 
+  /// 弧翼可绘制区域：顶部拱线以上（arch 上移 lift 的底部边界），
+  /// 保证弧翼下沿沿拱线等距留缝，出屏端不会垂出圆角小凸块。
+  Path _wingClipPath(double w, double h) {
+    final double lift = _VoiceWingGeometry.lift;
+    final double topC = h - _VoiceHoldBarGeometry.height - lift;
+    final double midY = h - _VoiceHoldBarGeometry.shoulder - lift;
+    final double cx = w / 2;
+    final double span = w / 2;
+    return Path()
+      ..moveTo(0, 0)
+      ..lineTo(w, 0)
+      ..lineTo(w, midY)
+      ..cubicTo(
+          w, midY - (midY - topC) * 0.55, cx + span * 0.56, topC, cx, topC)
+      ..cubicTo(cx - span * 0.56, topC, 0, midY - (midY - topC) * 0.55, 0, midY)
+      ..close();
+  }
+
   /// 横向两端渐隐：让白光在拱顶两侧肩部前自然消隐，绝不延伸到侧壁与底部。
   Shader _archShader(double w, double baseAlpha) {
     final double a = (baseAlpha * alpha).clamp(0.0, 1.0);
@@ -3155,8 +3350,8 @@ class _HoldBreathPainter extends CustomPainter {
       for (final double k in weights) Colors.white.withValues(alpha: a * k),
     ];
     return ui.Gradient.linear(
-      Offset(12, 0),
-      Offset(w - 12, 0),
+      Offset(0, 0),
+      Offset(w, 0),
       colors,
       const <double>[0, 0.12, 0.26, 0.5, 0.74, 0.88, 1],
     );
@@ -3173,30 +3368,14 @@ class _HoldBreathPainter extends CustomPainter {
     final double lift = (1 - ap) * 22;
 
     canvas.save();
-    // 1) 半影背景：全屏淡暗纱 + 组件所在区域的局部径向暗遮挡（背景对话历史仍可见）
+    // 1) 全屏均匀半影（2026-12-27 对齐参考图）：整屏一层半透明深纱，
+    //    对话历史整体隐约可见；只画这一层均匀纱，不叠径向暗斑/双层渐变，
+    //    杜绝局部黑影、背景发脏。
+    final double veilAlpha = (dark ? 0.55 : 0.34) * alpha;
     canvas.drawRect(
       Rect.fromLTWH(0, 0, w, h),
-      Paint()..color = const Color(0xFF0A0A0C).withValues(alpha: 0.34 * alpha),
+      Paint()..color = const Color(0xFF000000).withValues(alpha: veilAlpha),
     );
-    canvas.save();
-    canvas.translate(cx, h - 89);
-    canvas.scale(1, 155 / 245);
-    canvas.drawCircle(
-      Offset.zero,
-      245,
-      Paint()
-        ..shader = ui.Gradient.radial(
-          Offset.zero,
-          245,
-          <Color>[
-            const Color(0xFF000000).withValues(alpha: 0.64 * alpha),
-            const Color(0xFF000000).withValues(alpha: 0.34 * alpha),
-            const Color(0xFF000000).withValues(alpha: 0),
-          ],
-          const <double>[0, 0.58, 1],
-        ),
-    );
-    canvas.restore();
 
     canvas.translate(0, lift);
 
@@ -3211,109 +3390,114 @@ class _HoldBreathPainter extends CustomPainter {
         : ((0.14 + 0.08 * breathSlow) * (1 - level) +
             level * (0.45 + 0.55 * breathVol));
 
-    // 2) 单层薄呼吸光：柔光晕 + 同一条路径上的亮芯（等价 HTML shadowBlur + 原线宽，零错位重影）
+    // 3) 底部承托底板（不透明）：先把「翼—底盘」之间的缝和底盘底边整片垫死，
+    //    任何时刻都不透出背后的原输入栏/tab 栏；缝里垫深色凹槽色。
+    final Path bar = _barPath(w, h, 0);
+    final Paint backingPaint = Paint()..color = const Color(0xFF2E2E2E);
+    canvas.drawPath(
+      _topArchPath(w, h, 0),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeCap = StrokeCap.round
+        ..strokeWidth = _VoiceWingGeometry.lift * 2 + 6
+        ..color = const Color(0xFF17171A),
+    );
+    canvas.drawPath(bar, backingPaint);
+    // 入场下滑时底盘底边会短暂离开屏幕底边，这段也垫满，不留缝。
+    canvas.drawRect(
+      Rect.fromLTWH(0, h - _VoiceHoldBarGeometry.shoulder, w, 140),
+      backingPaint,
+    );
+
+    // 2b) 顶部单条细白线：只留一条干净的无模糊亮线沿拱线走，跟音量明暗/粗细。
+    //     不再叠模糊光晕（底盘顶部会发虚发脏）；也不随左右翼选中熄灭/重燃。
     final Path topGlow = _topArchPath(w, h, 0.4);
-    final double glowFade = (1 - cancelMix) * alpha;
-    if (glowFade > 0.002) {
+    if (alpha > 0.002) {
       canvas.drawPath(
         topGlow,
         Paint()
           ..style = PaintingStyle.stroke
           ..strokeCap = StrokeCap.round
-          ..strokeWidth = 2.2 + 2.6 * light
-          ..maskFilter = ui.MaskFilter.blur(
-            ui.BlurStyle.normal,
-            3.5 + 5.5 * light,
-          )
-          ..shader = _archShader(w, (0.42 + 0.55 * light) * (1 - cancelMix)),
-      );
-      canvas.drawPath(
-        topGlow,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeCap = StrokeCap.round
-          ..strokeWidth = 2.2 + 2.4 * light
-          ..shader = _archShader(w, (0.22 + 0.70 * light) * (1 - cancelMix)),
+          ..strokeWidth = 2.0 + 2.2 * light
+          ..shader = _archShader(w, 0.22 + 0.70 * light),
       );
     }
 
-    // 3) 底部拱形深灰底盘
-    final Path bar = _barPath(w, h, 0);
-    canvas.drawPath(
-      bar,
-      Paint()..color = const Color(0xFF2E2E2E).withValues(alpha: alpha),
-    );
+    // 3b) 底部拱形深灰底盘（不透明；重画一遍把白线内半截压在盘下）。
+    //     盘内只用纯色 #2E2E2E：不再叠顶部白渐变高光，底部组件保持干净平涂。
+    canvas.drawPath(bar, backingPaint);
+
+    // 4) 底盘上方左右两片独立弧形选项：左「取消」、右「转文字」。
+    //    与底盘留缝、不贴合；外端伸出屏幕外，画面里不出现外端圆头凸起。
+    final Path leftWing = _VoiceWingGeometry.strokePath(w, h, left: true);
+    final Path rightWing = _VoiceWingGeometry.strokePath(w, h, left: false);
+    final Color wingBase =
+        dark ? const Color(0xFF353538) : const Color(0xFF2E2E31);
+    const Color wingDim = Color(0xFF1F1F22);
+    // 选中态统一亮白（左「取消」与右「转文字」一样变白，不再变红）。
+    const Color wingHi = Color(0xFFF2F2F4);
+    final Paint wingPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = _VoiceWingGeometry.thickness
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    // 用「拱线上移 lift」的裁剪区把弧翼下沿修齐：左右下角不再垂出圆角小凸块。
     canvas.save();
-    canvas.clipPath(bar);
-    canvas.drawRect(
-      Rect.fromLTWH(0, h - 96, w, 90),
-      Paint()
-        ..shader = ui.Gradient.linear(
-          Offset(0, h - 96),
-          Offset(0, h - 6),
-          <Color>[
-            Colors.white.withValues(
-              alpha: (0.045 + 0.04 * e) * (1 - cancelMix) * alpha,
-            ),
-            Colors.white.withValues(alpha: 0),
-          ],
-        ),
-    );
+    canvas.clipPath(_wingClipPath(w, h));
+    // 左翼：取消（选中变亮白；右翼选中时压暗让位）。始终不透明，不露背后的底。
+    wingPaint.color = Color.lerp(
+      Color.lerp(wingBase, wingDim, toTextMix)!,
+      wingHi,
+      cancelMix,
+    )!;
+    canvas.drawPath(leftWing, wingPaint);
+    // 右翼：转文字（选中变亮白；左翼选中时压暗让位）。
+    wingPaint.color = Color.lerp(
+      Color.lerp(wingBase, wingDim, cancelMix)!,
+      wingHi,
+      toTextMix,
+    )!;
+    canvas.drawPath(rightWing, wingPaint);
     canvas.restore();
 
-    // 4) 正居中上侧「取消」胶囊（不倾斜，无转文字）
-    const double cancelW = 136, cancelH = 48;
-    final double cancelY = h - 182;
-    final RRect cancelRRect = RRect.fromRectAndRadius(
-      Rect.fromCenter(
-        center: Offset(cx, cancelY),
-        width: cancelW,
-        height: cancelH,
-      ),
-      const Radius.circular(24),
-    );
-    canvas.drawRRect(
-      cancelRRect,
-      Paint()
-        ..color = Color.lerp(
-          const Color(0xFF202022),
-          const Color(0xFFD6383E),
-          cancelMix,
-        )!
-            .withValues(alpha: alpha),
-    );
-    if (cancelMix > 0.01) {
-      canvas.drawRRect(
-        cancelRRect,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.6
-          ..color = const Color(0xFFFF6B6B)
-              .withValues(alpha: 0.55 * cancelMix * alpha),
-      );
-    }
-    final TextPainter cancelTp = TextPainter(
-      text: TextSpan(
-        text: "取消",
-        style: TextStyle(
-          fontSize: 16,
-          fontWeight: FontWeight.w500,
-          color: Colors.white.withValues(
-            alpha: (0.88 + 0.12 * cancelMix) * alpha,
+    void paintWingLabel(
+      String label,
+      Offset center,
+      Color color,
+    ) {
+      final TextPainter tp = TextPainter(
+        text: TextSpan(
+          text: label,
+          style: TextStyle(
+            fontSize: 16,
+            fontWeight: FontWeight.w500,
+            letterSpacing: 0.4,
+            color: color,
           ),
         ),
-      ),
-      textDirection: TextDirection.ltr,
-    )..layout();
-    cancelTp.paint(
-      canvas,
-      Offset(cx - cancelTp.width / 2, cancelY - cancelTp.height / 2),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      tp.paint(
+          canvas, Offset(center.dx - tp.width / 2, center.dy - tp.height / 2));
+    }
+
+    paintWingLabel(
+      "取消",
+      _VoiceWingGeometry.labelCenter(w, h, left: true),
+      Color.lerp(Colors.white, const Color(0xFF111112), cancelMix)!
+          .withValues(alpha: alpha * (1 - 0.45 * toTextMix)),
+    );
+    paintWingLabel(
+      "转文字",
+      _VoiceWingGeometry.labelCenter(w, h, left: false),
+      Color.lerp(Colors.white, const Color(0xFF111112), toTextMix)!
+          .withValues(alpha: alpha * (1 - 0.45 * cancelMix)),
     );
 
     // 5) 底盘内部 5 根小声波柱（识别收尾时显示克制的「发送中」）
     if (!finalize) {
       const List<double> weights = <double>[0.48, 0.78, 1, 0.78, 0.48];
-      final double barCenterY = h - 60;
+      final double barCenterY = h - 92;
       final Paint barPaint = Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = 3.2
@@ -3325,9 +3509,10 @@ class _HoldBreathPainter extends CustomPainter {
                 0.65 * math.sin(t * 13.5 + i * 1.7 + math.sin(t * 3.1)).abs());
         final double bh =
             (5 + 22 * e * weights[i] * osc) * (1 - cancelMix) + cancelMix * 4;
-        barPaint.color = cancelMix > 0.5
-            ? const Color(0xFFFF7878).withValues(alpha: 0.55 * alpha)
-            : Colors.white.withValues(alpha: (0.28 + 0.52 * e) * alpha);
+        barPaint.color = Colors.white.withValues(
+          alpha:
+              ((0.28 + 0.52 * e) * (1 - cancelMix) + 0.55 * cancelMix) * alpha,
+        );
         final double bx = cx + (i - 2) * 7.2;
         canvas.drawLine(
           Offset(bx, barCenterY - bh / 2),
@@ -3347,7 +3532,7 @@ class _HoldBreathPainter extends CustomPainter {
         ),
         textDirection: TextDirection.ltr,
       )..layout();
-      tp.paint(canvas, Offset(cx - tp.width / 2, h - 58 - tp.height / 2));
+      tp.paint(canvas, Offset(cx - tp.width / 2, h - 92 - tp.height / 2));
     }
 
     canvas.restore();
@@ -3363,16 +3548,20 @@ CustomPainter debugVoiceBreathPainterForTest({
   required double t,
   required double level,
   required double cancelMix,
+  double toTextMix = 0,
   double alpha = 1,
   bool finalize = false,
+  bool dark = true,
 }) {
   return _HoldBreathPainter(
     t: t,
     level: level,
     cancelMix: cancelMix,
+    toTextMix: toTextMix,
     alpha: alpha,
     appearT: 10,
     finalize: finalize,
     reduceMotion: false,
+    dark: dark,
   );
 }

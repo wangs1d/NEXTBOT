@@ -28,7 +28,7 @@ import { isUserUnderstandingEnabled } from "./env.js";
 import { openAgenticSqlite } from "./sqlite-store.js";
 import { contentRevision, detachClaimSources, mergeClaimMetadata, readClaimMetadata, type ClaimMetadata } from "./claim-metadata.js";
 import { peekMemorySuppressionStore } from "./memory-suppression.js";
-import { inferFreshnessDomain, relativeAgeLabel, staleRecordHint } from "./time-anchor.js";
+import { isEphemeralActorId } from "../agent/actor-id.js";
 
 /** 理解的性质标注（决定回答时的转述方式） */
 export type UnderstandingKind =
@@ -203,6 +203,7 @@ export class UserUnderstandingStore {
     const topic = normalizeTopic(input.topic ?? "");
     const note = normalizeNote(input.note ?? "");
     if (!actorId || !topic || topic.length > 24 || !note || note.length > 200) return null;
+    if (isEphemeralActorId(actorId)) return null;
     const suppression = peekMemorySuppressionStore();
     if ([input.sourceRef, ...(input.metadata?.evidence.map((item) => item.sourceRef) ?? [])]
       .some((ref) => ref && suppression?.isIdentityForgotten(actorId, "source", ref))) return null;
@@ -346,61 +347,6 @@ export class UserUnderstandingStore {
       if (!map.has(successor)) map.set(successor, toNote(row));
     }
     return map;
-  }
-
-  /**
-   * 理解档案块渲染（注入侧直接使用；空返回 null 零注入）。
-   * 按性质标注回应的指令写在块头；本轮提问命中的主题带寻址标记；
-   * 有修订史的理解附「理解演变」（仅供追溯）。
-   *
-   * onlyMatched（2026-11-18 按需召回）：只渲染 groundedTopics 命中的条目。
-   * 默认 false 保持旧的全量渲染（面板/测试）；主对话注入传 true——
-   * 理解档案和结构化事实同口径：用户问什么才给什么，不全量摊在上下文里。
-   */
-  renderForPrompt(
-    actorId: string,
-    groundedTopics?: Set<string>,
-    opts?: { onlyMatched?: boolean },
-  ): string | null {
-    let notes = this.getActiveUnderstandings(actorId);
-    if (opts?.onlyMatched) {
-      const wanted = new Set([...(groundedTopics ?? [])].map(normalizeTopic));
-      notes = notes.filter((n) => wanted.has(normalizeTopic(n.topic)));
-    }
-    if (notes.length === 0) return null;
-    // 一次拉齐本 actor 的「被取代」行，替代逐条 getHistoryFor 的 N+1 查询
-    // （渲染最多 12 条，原实现就是 12 次独立 SQL）。
-    const previousBySuccessor = this.latestSupersededBy(actorId);
-    const lines = notes.slice(0, 12).map((n) => {
-      const confirmedAt = n.lastConfirmedAt.slice(5, 10).replace("-", "/");
-      const grounded = groundedTopics?.has(normalizeTopic(n.topic))
-        ? " ← 本轮提问相关，基于此理解回答"
-        : "";
-      const history = previousBySuccessor.get(n.id);
-      const historyLine =
-        history
-          ? `\n  理解演变：此前理解「${history.note}」（${history.lastConfirmedAt.slice(5, 10).replace("-", "/")}）`
-          : "";
-      const staleText = staleRecordHint(n.lastConfirmedAt, Date.now(), {
-        domain: inferFreshnessDomain(`${n.topic}：${n.note}`),
-        seenCount: Math.max(1, n.metadata?.evidence?.length ?? 1),
-        firstSeenAt: n.createdAt,
-      });
-      return `- 关于「${n.topic}」：${n.note}（${confirmedAt} 确认，${relativeAgeLabel(n.lastConfirmedAt)}）${staleText ? `〔${staleText}〕` : ""}${grounded}${historyLine}`;
-    });
-    return [
-      // 块头禁用「我」开头（人称视角根因修复 2026-10-11）：同 prompt 里
-      // 用户档案块可能含第一人称用户原话，块头「我」=agent 会造成两套
-      // 代词坐标系并存，模型转述时主语翻转（「你光知道我在兴义」实盘案例）
-      "【Agent 对用户的理解】",
-      "（以下是你在过往对话中对用户形成的理解记录，含语境与语气判断。被问及用户的",
-      "偏好、关系等话题时，以本块为当前理解的依据，并按性质回应：玩笑/",
-      "粉丝式称呼/比喻不要当作真实事实转述。「理解演变」仅供追溯，不代表现状。",
-      "本块是背景理解，不是要朗读的清单：本轮只回答用户问到的那一项，",
-      "其余理解记录哪怕相关也不要连带罗列。",
-      "仅当用户最新消息明确表达新理解时以最新消息为准——此时系统会自动登记修订）",
-      ...lines,
-    ].join("\n");
   }
 
   /**

@@ -13,14 +13,15 @@ import {
 } from "../src/memory-primary/manual-sync.js";
 import { extractDeterministicUserFacts } from "../src/agentic-memory/deterministic-facts.js";
 import { classifySourceChannelRole } from "../src/services/memory-source-role.js";
-import { buildPrimarySyncCandidates } from "../src/agent/primary-memory-candidates.js";
+import { recallResultToPromptCandidates } from "../src/agent/primary-memory-candidates.js";
+import { getMemoryRecallKernel } from "../src/memory-primary/recall-kernel.js";
 import { NarrativeMemoryFacade } from "../src/services/narrative-memory-port.js";
 
 test("LLM 判 reject 的用户问题：l0Only 只落带 TTL 的原始 L0，不进 L1/L2 长期事实", async () => {
   const { primary, cleanup } = freshService("l0only");
   try {
     const actor = "u-l0only-real";
-    const facade = new NarrativeMemoryFacade(null, null, null, null, null, undefined, primary);
+    const facade = new NarrativeMemoryFacade(primary);
     const question = "你觉得我适合去北京工作吗？";
     const out = await facade.writeDecided(actor, question, "chat:turn_archive", {
       context: "main",
@@ -145,16 +146,16 @@ test("否定极性：「不喜欢香菜」存为负向而非正向，显式删�
   }
 });
 
-test("Prompt typed 候选来自主库 sync：仅主库事实可被显式查询命中", () => {
+test("Prompt typed 候选来自主库统一召回内核：仅主库事实可被显式查询命中", async () => {
   const { primary, cleanup } = freshService("prompt-cand");
   try {
     const actor = "u-cand";
     primary.recordEvent(actor, { speakerRole: "user", text: "我的备用机叫雪球", messageKind: "manual", channel: "manual" });
     writeManualFactsToPrimary(primary, actor, "备用机：雪球");
-    const res = buildPrimarySyncCandidates(primary, actor, "我的备用机叫什么", { max: 10 });
-    assert.equal(res.candidates.some((c) => c.text.includes("雪球") && c.kind === "memory_primary"), true);
-    const other = buildPrimarySyncCandidates(primary, actor + "-other", "我的备用机叫什么", { max: 10 });
-    assert.equal(other.candidates.length, 0);
+    const res = recallResultToPromptCandidates(primary, actor, await getMemoryRecallKernel(primary).recall({ actorId: actor, query: "我的备用机叫什么", scene: "prompt", limit: 10 }));
+    assert.equal(res.some((c) => c.text.includes("雪球") && c.kind === "memory_primary"), true);
+    const other = recallResultToPromptCandidates(primary, actor + "-other", await getMemoryRecallKernel(primary).recall({ actorId: actor + "-other", query: "我的备用机叫什么", scene: "prompt", limit: 10 }));
+    assert.equal(other.length, 0);
   } finally {
     cleanup();
   }

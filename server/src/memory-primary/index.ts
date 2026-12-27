@@ -14,8 +14,11 @@ import { MemoryPrimaryStore } from "./store.js";
 export * from "./types.js";
 export * from "./service.js";
 export { MemoryPrimaryStore, encodeVector, decodeVector } from "./store.js";
-export * from "./legacy-migration.js";
 export * from "./manual-sync.js";
+export * from "./profile-slots.js";
+export * from "./profile-view.js";
+export * from "./recall-kernel.js";
+export * from "./write-gateway.js";
 
 export function resolvePrimaryMemoryDbPath(): string {
   return process.env.AGENT_MEMORY_PRIMARY_DB?.trim() || join(getAgenticMemoryDir(), "memory-primary.db");

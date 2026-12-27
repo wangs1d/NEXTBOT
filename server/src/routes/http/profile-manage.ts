@@ -96,12 +96,27 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
       understandings = (components.understandingStore?.getActiveUnderstandings?.(actorId) ?? []).map(
         (n) => ({ id: n.id, topic: n.topic, note: n.note, kind: n.kind, confidence: n.confidence, metadata: n.metadata, lastConfirmedAt: n.lastConfirmedAt, createdAt: n.createdAt, sourceRef: n.sourceRef }),
       );
-      facts = (components.factStore?.getActiveFacts?.(actorId) ?? []).map((f) => ({
-        field: f.field,
-        value: f.value,
-        id: f.id, metadata: f.metadata, confidence: f.confidence, temporal: f.temporal, confirmCount: f.confirmCount,
-        factId: f.id,
-      }));
+      if (components.primary) {
+        // 单一事实源：画像 facts 是主库的只读投影，不再读旧 structured_facts。
+        const { buildProfileView } = await import("../../memory-primary/profile-view.js");
+        facts = buildProfileView(components.primary, actorId).facts.map((f) => ({
+          field: f.predicate,
+          value: f.value,
+          id: f.id,
+          metadata: { slot: f.slot, tag: f.tag, tagLabel: f.tagLabel, pinned: f.pinned, sensitive: f.sensitive, usagePolicy: f.usagePolicy },
+          confidence: f.confidence,
+          temporal: f.temporal,
+          confirmCount: 1,
+          factId: f.id,
+        }));
+      } else {
+        facts = (components.factStore?.getActiveFacts?.(actorId) ?? []).map((f) => ({
+          field: f.field,
+          value: f.value,
+          id: f.id, metadata: f.metadata, confidence: f.confidence, temporal: f.temporal, confirmCount: f.confirmCount,
+          factId: f.id,
+        }));
+      }
       understandingChanges = (components.understandingStore?.getChangeLog?.(actorId, { limit: 20 }) ?? []) as unknown as Array<Record<string, unknown>>;
       understandingStats = components.understandingStore?.stats?.() ?? null;
     } catch {
@@ -256,7 +271,43 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
     if ((!field && !factId) || !value) return reply.code(400).send({ ok: false, error: "factId or field, plus value required" });
 
     const { getMemoryComponents } = await import("../../agentic-memory/index.js");
-    const factStore = getMemoryComponents().factStore;
+    const components = getMemoryComponents();
+    // 单一事实源：画像事实写入只走 MemoryWriteGateway → memory-primary（单值槽位唯一化在网关内完成）。
+    if (components.primary) {
+      const primary = components.primary;
+      const { getMemoryWriteGateway } = await import("../../memory-primary/write-gateway.js");
+      if (factId) {
+        const target = primary.listFacts(actorId, { status: "active", limit: 500 }).find((fact) => fact.id === factId);
+        if (!target) return reply.code(404).send({ ok: false, error: "fact not found" });
+        if (field && field !== target.predicate) return reply.code(409).send({ ok: false, error: "factId/field mismatch" });
+        field = target.predicate;
+      }
+      const outcome = getMemoryWriteGateway(primary).writeFact(actorId, {
+        entity: "user",
+        predicate: field,
+        value,
+        temporal: "current",
+        confidence: 1.0,
+        manual: true,
+        sourceRef: "profile-manage:user-edit",
+        metadata: manualClaim(`${field}：${value}`, body.changeKind === "correction" ? "correction" : "update") as unknown as Record<string, unknown>,
+      });
+      if (!outcome.ok) {
+        return reply.code(400).send({ ok: false, error: "字段或值不合法（值过长/字段未识别）" });
+      }
+      return {
+        ok: true,
+        changed: true,
+        field,
+        value,
+        id: outcome.fact.id,
+        factId: outcome.fact.id,
+        previousFactIds: outcome.superseded.map((fact) => fact.id),
+        revision: primary.revision(actorId),
+        metadata: outcome.fact.metadata,
+      };
+    }
+    const factStore = components.factStore;
     if (!factStore) {
       return reply.code(503).send({ ok: false, error: "事实库未装配（记忆系统未启用）" });
     }
@@ -298,7 +349,16 @@ export function registerProfileManageRoutes(app: FastifyInstance): void {
     const factId = typeof body.factId === "string" ? body.factId.trim() : "";
     if (!factId) return reply.code(400).send({ ok: false, error: "factId required" });
     const { getMemoryComponents } = await import("../../agentic-memory/index.js");
-    const factStore = getMemoryComponents().factStore;
+    const components = getMemoryComponents();
+    if (components.primary) {
+      const primary = components.primary;
+      const target = primary.listFacts(actorId, { status: "active", limit: 500 }).find((fact) => fact.id === factId);
+      if (!target) return reply.code(404).send({ ok: false, error: "fact not found" });
+      const { getMemoryWriteGateway } = await import("../../memory-primary/write-gateway.js");
+      const res = getMemoryWriteGateway(primary).forgetField(actorId, target.predicate);
+      return { ok: true, factId, field: target.predicate, cleared: res.forgottenFacts > 0, revision: primary.revision(actorId) };
+    }
+    const factStore = components.factStore;
     if (!factStore) return reply.code(503).send({ ok: false, error: "事实库未配置" });
     const target = factStore.getActiveFacts(actorId).find((fact) => fact.id === factId);
     if (!target) return reply.code(404).send({ ok: false, error: "fact not found" });

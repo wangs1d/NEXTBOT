@@ -65,7 +65,7 @@ export function ftsTokens(text: string): string[] {
 export function ftsMatchExpression(tokens: string[], op: "AND" | "OR" = "OR"): string {
   return tokens
     .map((t) => `"${t.replace(/"/g, "")}"`)
-    .filter((t) => t.length > 2)
+    .filter((t) => t.length >= 2)
     .join(` ${op} `);
 }
 
@@ -87,6 +87,21 @@ export class MemoryPrimaryStore {
       .prepare(`INSERT INTO memory_meta(key, value) VALUES('schema_version', ?)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
       .run(String(MEMORY_PRIMARY_SCHEMA_VERSION));
+  }
+
+  getMeta(key: string): string | null {
+    try {
+      const row = this.db.prepare(`SELECT value FROM memory_meta WHERE key = ?`).get(key) as { value?: unknown } | undefined;
+      return row?.value != null ? String(row.value) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  setMeta(key: string, value: string): void {
+    this.db
+      .prepare(`INSERT INTO memory_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+      .run(key, value);
   }
 
   close(): void {
@@ -296,6 +311,14 @@ export class MemoryPrimaryStore {
       this.updateFact(actorId, f.id, { status: "forgotten", superseded_at: nowIso(), valid_to: nowIso(), updated_at: nowIso() });
     }
     return rows;
+  }
+
+  /** 按来源引用定位事实（来源失效/遗忘闭合用）：跨状态返回，避免残留旧值。 */
+  listFactsBySourceRef(actorId: string, sourceRef: string): MemoryFact[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM memory_facts WHERE actor_id = ? AND source_ref = ? ORDER BY updated_at DESC`)
+      .all(actorId, sourceRef) as Record<string, unknown>[];
+    return rows.map((r) => this.mapFact(r));
   }
 
   forgetAllFacts(actorId: string): number {
@@ -702,29 +725,46 @@ export class MemoryPrimaryStore {
     this.db.prepare(`DELETE FROM memory_fts WHERE owner_kind = ? AND owner_id = ? AND actor_id = ?`).run(ownerKind, ownerId, actorId);
   }
 
-  searchFts(actorId: string, query: string, ownerKind: "fact" | "episode", limit = 30): Array<{ ownerId: string; rank: number }> {
+  /** FTS5 BM25 原始分：SQLite bm25() 越小越相关（通常为负数），这里统一返回「越大越相关」的 -bm25。 */
+  searchFts(actorId: string, query: string, ownerKind: "fact" | "episode", limit = 30): Array<{ ownerId: string; rank: number; score: number }> {
+    const rows = this.searchFtsGlobal(actorId, query, limit, ownerKind);
+    return rows.map((r, i) => ({ ownerId: r.ownerId, rank: r.score, score: r.score }));
+  }
+
+  /**
+   * 全局 BM25 检索（fact + episode 同一排序池）：用查询的全部 token（中文 bigram/英文词）做 OR 匹配，
+   * 由 SQLite FTS5 的 bm25() 负责 IDF/词频/长度归一，天然不依赖任何谓词词表。
+   */
+  searchFtsGlobal(
+    actorId: string,
+    query: string,
+    limit = 60,
+    ownerKind?: "fact" | "episode",
+  ): Array<{ ownerId: string; ownerKind: "fact" | "episode"; score: number }> {
     const tokens = ftsTokens(query);
-    if (tokens.length === 0) return [];
-    const run = (expr: string) => {
-      if (!expr) return [] as Array<{ owner_id: string; rank: number }>;
-      return this.db
-        .prepare(
-          `SELECT owner_id, bm25(memory_fts) AS rank FROM memory_fts
-           WHERE memory_fts MATCH ? AND actor_id = ? AND owner_kind = ?
-           ORDER BY rank LIMIT ?`,
-        )
-        .all(expr, actorId, ownerKind, limit) as Array<{ owner_id: string; rank: number }>;
-    };
-    let rows = run(ftsMatchExpression(tokens, "AND"));
-    if (rows.length === 0) rows = run(ftsMatchExpression(tokens, "OR"));
-    return rows.map((r) => ({ ownerId: String(r.owner_id), rank: Number(r.rank) }));
+    const expr = ftsMatchExpression(tokens, "OR");
+    if (!expr) return [];
+    const sql = ownerKind
+      ? `SELECT owner_id, owner_kind, bm25(memory_fts) AS bm FROM memory_fts
+         WHERE memory_fts MATCH ? AND actor_id = ? AND owner_kind = ?
+         ORDER BY bm ASC LIMIT ?`
+      : `SELECT owner_id, owner_kind, bm25(memory_fts) AS bm FROM memory_fts
+         WHERE memory_fts MATCH ? AND actor_id = ?
+         ORDER BY bm ASC LIMIT ?`;
+    const params = ownerKind ? [expr, actorId, ownerKind, limit] : [expr, actorId, limit];
+    const rows = this.db.prepare(sql).all(...(params as any[])) as Array<{ owner_id: string; owner_kind: string; bm: number }>;
+    return rows.map((r) => ({
+      ownerId: String(r.owner_id),
+      ownerKind: r.owner_kind === "episode" ? "episode" : "fact",
+      score: -Number(r.bm),
+    }));
   }
 
   // ───────────────────────── 向量投影 ─────────────────────────
 
   upsertVector(
     actorId: string,
-    ownerKind: "fact" | "episode",
+    ownerKind: "fact" | "fact_predicate" | "fact_evidence" | "episode",
     ownerId: string,
     model: string,
     vector: number[] | Float32Array,
@@ -744,7 +784,11 @@ export class MemoryPrimaryStore {
       .run(actorId, ownerKind, ownerId, model, dims, blob, textRevision, now, now);
   }
 
-  deleteVector(ownerKind: "fact" | "episode", ownerId: string, model?: string): void {
+  deleteVector(
+    ownerKind: "fact" | "fact_predicate" | "fact_evidence" | "episode",
+    ownerId: string,
+    model?: string,
+  ): void {
     if (model) {
       this.db.prepare(`DELETE FROM memory_vectors WHERE owner_kind = ? AND owner_id = ? AND model = ?`).run(ownerKind, ownerId, model);
     } else {
@@ -752,7 +796,11 @@ export class MemoryPrimaryStore {
     }
   }
 
-  listVectors(actorId: string, model: string, ownerKind?: "fact" | "episode"): Array<{ ownerId: string; ownerKind: string; vector: Float32Array }> {
+  listVectors(
+    actorId: string,
+    model: string,
+    ownerKind?: "fact" | "fact_predicate" | "fact_evidence" | "episode",
+  ): Array<{ ownerId: string; ownerKind: string; vector: Float32Array }> {
     const rows = ownerKind
       ? (this.db
           .prepare(`SELECT owner_id, owner_kind, vector FROM memory_vectors WHERE actor_id = ? AND model = ? AND owner_kind = ?`)
@@ -769,7 +817,13 @@ export class MemoryPrimaryStore {
 
   // ───────────────────────── 向量补算队列 ─────────────────────────
 
-  enqueueVector(actorId: string, ownerKind: "fact" | "episode", ownerId: string, text: string, textRevision: string): void {
+  enqueueVector(
+    actorId: string,
+    ownerKind: "fact" | "fact_predicate" | "fact_evidence" | "episode",
+    ownerId: string,
+    text: string,
+    textRevision: string,
+  ): void {
     const now = nowIso();
     this.db
       .prepare(
@@ -782,13 +836,13 @@ export class MemoryPrimaryStore {
       .run(actorId, ownerKind, ownerId, text, textRevision, now, now);
   }
 
-  listPendingOutbox(limit = 100): Array<{ actorId: string; ownerKind: "fact" | "episode"; ownerId: string; text: string; textRevision: string }> {
+  listPendingOutbox(limit = 100): Array<{ actorId: string; ownerKind: "fact" | "fact_predicate" | "fact_evidence" | "episode"; ownerId: string; text: string; textRevision: string }> {
     const rows = this.db
       .prepare(`SELECT * FROM memory_vector_outbox WHERE status = 'pending' ORDER BY updated_at ASC LIMIT ?`)
       .all(limit) as Array<Record<string, unknown>>;
     return rows.map((r) => ({
       actorId: String(r.actor_id),
-      ownerKind: String(r.owner_kind) as "fact" | "episode",
+      ownerKind: String(r.owner_kind) as "fact" | "fact_predicate" | "fact_evidence" | "episode",
       ownerId: String(r.owner_id),
       text: String(r.text),
       textRevision: String(r.text_revision),
@@ -864,10 +918,10 @@ export class MemoryPrimaryStore {
       .all(cutoff) as Array<{ actor_id: string; id: string }>;
     for (const f of forgotten) {
       this.deleteFts("fact", f.id, f.actor_id);
-      this.db.prepare(`DELETE FROM memory_vectors WHERE owner_kind = 'fact' AND owner_id = ? AND actor_id = ?`).run(f.id, f.actor_id);
+      this.db.prepare(`DELETE FROM memory_vectors WHERE owner_kind IN ('fact','fact_predicate','fact_evidence') AND owner_id = ? AND actor_id = ?`).run(f.id, f.actor_id);
       this.deleteEvidence(f.actor_id, f.id);
       this.db.prepare(`DELETE FROM memory_facts WHERE actor_id = ? AND id = ?`).run(f.actor_id, f.id);
-      this.db.prepare(`DELETE FROM memory_vector_outbox WHERE owner_kind = 'fact' AND owner_id = ? AND actor_id = ?`).run(f.id, f.actor_id);
+      this.db.prepare(`DELETE FROM memory_vector_outbox WHERE owner_kind IN ('fact','fact_predicate','fact_evidence') AND owner_id = ? AND actor_id = ?`).run(f.id, f.actor_id);
     }
     const episodes = this.db
       .prepare(`SELECT actor_id, id FROM memory_episodes WHERE status = 'forgotten' AND updated_at <= ?`)

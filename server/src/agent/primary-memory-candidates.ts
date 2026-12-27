@@ -5,11 +5,10 @@
  * 走 compileMemoryContext 统一编译（保留极性/时态/实体/使用策略/证据 id），
  * 不再把主库文本塞 formatNarrativeRecallPrompt 字符串管道（会被截断成 6 条、丢失 conflictKey 与证据）。
  */
-import { SNAPSHOT_CONSTANT_FIELDS } from "../brain/profile-router.js";
 import type { ClaimEvidence, ClaimMetadata } from "../agentic-memory/claim-metadata.js";
-import { profileFieldMatchesNeed, sensitiveMemoryAllowed, requestedProfileTimes } from "./memory-needs.js";
+import { sensitiveMemoryAllowed } from "./memory-needs.js";
 import type { MemoryContextCandidate } from "./memory-context-candidate.js";
-import { factText, isPastQuery, parseAsOf, type MemoryPrimaryService } from "../memory-primary/service.js";
+import { factText, type MemoryPrimaryService } from "../memory-primary/service.js";
 import type { FactEvidence, MemoryEpisode, MemoryFact } from "../memory-primary/types.js";
 
 function evidenceRowsOf(primary: MemoryPrimaryService, actorId: string, fact: MemoryFact): FactEvidence[] {
@@ -51,6 +50,11 @@ export function primaryFactClaimMetadata(primary: MemoryPrimaryService, actorId:
   };
 }
 
+function isUnderstandingFact(fact: MemoryFact): boolean {
+  const meta = (fact.metadata ?? {}) as Record<string, unknown>;
+  return fact.category === "understanding" || meta.kind === "understanding" || fact.predicate.startsWith("理解·");
+}
+
 export function primaryFactCandidate(
   primary: MemoryPrimaryService,
   actorId: string,
@@ -60,17 +64,25 @@ export function primaryFactCandidate(
   const explicit = opts.explicit ?? false;
   const isHistorical = !!opts.historicalLabel || fact.status === "superseded" || fact.temporal !== "current";
   const isAddress = fact.predicate === "称呼" && !isHistorical;
+  const isUnderstanding = isUnderstandingFact(fact);
   const singleSlot = fact.valueArity !== "multi";
-  const baseText = `${factText(fact)}${isAddress ? "（这是用户希望被称呼的名字，不是助手名字）" : ""}`;
+  const meta = (fact.metadata ?? {}) as Record<string, unknown>;
+  const topic = typeof meta.topic === "string" && meta.topic.trim()
+    ? meta.topic.trim()
+    : fact.predicate.replace(/^理解[·:：]?/, "") || "印象";
+  const factLine = isUnderstanding
+    ? `关于他的「${topic}」（我的理解，未必准）：${fact.value}`
+    : factText(fact);
+  const baseText = `${factLine}${isAddress ? "（这是用户希望被称呼的名字，不是助手名字）" : ""}`;
   const text = opts.historicalLabel ? `${opts.historicalLabel} ${baseText}` : (fact.status === "superseded" && fact.temporal === "current" ? `${baseText}（已失效，非当前状态）` : baseText);
   return {
     id: fact.id,
-    source: "fact",
-    kind: "memory_primary",
+    source: isUnderstanding ? "understanding" : "fact",
+    kind: isUnderstanding ? (typeof meta.understandingKind === "string" ? meta.understandingKind : "understanding") : "memory_primary",
     section: isHistorical ? "recall" : "state",
     text,
     ...(isHistorical ? {} : { field: fact.predicate }),
-    ...(!isHistorical && fact.temporal === "current" && singleSlot ? { conflictKey: `${fact.entity}:${fact.predicate}:current` } : {}),
+    ...(!isHistorical && fact.temporal === "current" && singleSlot && !isUnderstanding ? { conflictKey: `${fact.entity}:${fact.predicate}:current` } : {}),
     temporal: isHistorical ? "past" : fact.temporal,
     confidence: fact.confidence,
     metadata: primaryFactClaimMetadata(primary, actorId, fact),
@@ -122,195 +134,70 @@ export function primaryEpisodeCandidate(
   };
 }
 
-function primaryFactExplicit(fact: MemoryFact, query: string, availableFields: Set<string>): boolean {
-  if (!query) return false;
-  if (query.includes(fact.predicate)) return true;
-  if (fact.value.length >= 2 && query.includes(fact.value)) return true;
-  if (profileFieldMatchesNeed(fact.predicate, query, availableFields)) return true;
-  // 常见自然指代 → 主库谓词的桥接（LLM 自由谓词常与用户口语不完全同名）
-  if (/宠物/.test(fact.predicate) && /宠物|猫|狗|柯基|布偶|喵|汪|毛孩子/.test(query)) return true;
-  if (/喜欢|爱好/.test(fact.predicate) && /爱好|兴趣|喜欢/.test(query)) return true;
-  if (/公司地点|办公地点/.test(fact.predicate) && /工作地点|办公|上班|公司.*(哪|在哪)|搬到哪|调去哪/.test(query)) return true;
-  if (/称呼|姓名/.test(fact.predicate) && /我叫|怎么称呼|名字/.test(query)) return true;
-  return false;
-}
+const EN_STOPWORDS = new Set(["when", "what", "where", "who", "whom", "whose", "why", "how", "did", "does", "do", "was", "were", "is", "are", "the", "a", "an", "to", "for", "in", "on", "at", "of", "and", "or", "my", "your", "his", "her", "their", "i", "me", "you", "we", "she", "he", "it", "that", "this", "have", "has", "had", "with", "from", "by", "about"]);
 
-/** 同步候选（每轮 assembleMemory 必跑）：常驻称呼 + pinned + 与 query 显式相关的主库事实。 */
-export function buildPrimarySyncCandidates(
-  primary: MemoryPrimaryService | null | undefined,
+/**
+ * 统一召回内核结果 → Prompt typed 候选（prefetchProfileContext / buildTypedProfileCandidates 共用）。
+ * 内核已完成槽位约束与绝对相关度门控，这里只做类型转换，不再做二次放大。
+ */
+export function recallResultToPromptCandidates(
+  primary: MemoryPrimaryService,
   actorId: string,
-  query: string,
-  opts: { max?: number } = {},
-): { candidates: MemoryContextCandidate[]; activeCurrentFields: Set<string>; primaryFactIds: Set<string> } {
-  if (!primary) return { candidates: [], activeCurrentFields: new Set(), primaryFactIds: new Set() };
-  const active = primary.listFacts(actorId, { status: "active", limit: 500 });
-  const primaryFactIds = new Set(active.map((f) => f.id));
-  const activeCurrentFields = new Set(active.filter((f) => f.temporal === "current").map((f) => f.predicate));
-  const availableFields = new Set(active.map((f) => f.predicate));
-  const times = requestedProfileTimes(query);
-  const asOf = parseAsOf(query);
-  const out: MemoryContextCandidate[] = [];
-  const outIds = new Set<string>();
-  for (const f of active) {
-    if (asOf) continue; // 历史时点查询只注入该时点有效的事实，不混当前值
-    if (!sensitiveMemoryAllowed(f.category ?? "", f.predicate, query)) continue;
-    const resident = (SNAPSHOT_CONSTANT_FIELDS.includes(f.predicate) || f.pinned) && f.temporal === "current" && f.predicate === "称呼";
-    const pinnedBg = f.pinned && f.temporal === "current";
-    const explicit = f.usagePolicy === "only_when_asked"
-      ? primaryFactExplicit(f, query, availableFields)
-      : primaryFactExplicit(f, query, availableFields) && times.has(f.temporal);
-    if (!resident && !pinnedBg && !explicit) continue;
-    out.push(primaryFactCandidate(primary, actorId, f, {
-      relevance: resident ? 1 : explicit ? 0.99 : 0.92,
-      reason: resident ? "resident_address_primary" : "primary_sync_explicit",
-      explicit: explicit || resident,
-      ...(resident ? { required: true } : {}),
-    }));
-    outIds.add(f.id);
-  }
-
-  // 双时态历史时间点召回（同步直读 queryAt）：「2023年2月我住哪 / 去年我住哪」
-  if (asOf) {
-    const label = `〔在 ${asOf.slice(0, 10)} 时点有效，非当前现状〕`;
-    const hist = primary.queryAt(actorId, asOf, { limit: 40 });
-    for (const f of hist) {
-      if (!queryMatchesFactNeed(f, query, availableFields)) continue;
-      if (!sensitiveMemoryAllowed(f.category ?? "", f.predicate, query)) continue;
-      if (outIds.has(f.id)) continue;
-      out.push(primaryFactCandidate(primary, actorId, f, {
-        relevance: 0.97,
-        reason: "primary_bitemporal_asof",
-        explicit: true,
-        historicalLabel: label,
-      }));
-      outIds.add(f.id);
-    }
-  }
-
-  // 图谱多跳路径候选（只读 BFS 结果，候选合并路径各边真实证据；不写库）
-  try {
-    const paths = primary.queryGraph(actorId, query, { maxHops: 4, asOf: asOf ?? undefined, limit: 3 });
-    for (const p of paths) {
-      const first = p.facts[0]!;
-      if (!p.facts.some((f) => evidenceRowsOf(primary, actorId, f).some((r) => r.quote))) continue;
-      // 用首条边的 grounded metadata 并合并全路径证据，保证过 verification=grounded 门槛
-      const meta = primaryFactClaimMetadata(primary, actorId, first);
-      for (const f of p.facts.slice(1)) {
-        const m = primaryFactClaimMetadata(primary, actorId, f);
-        for (const ev of m.evidence) if (!meta.evidence.some((x) => x.id === ev.id)) meta.evidence.push(ev);
-      }
-      const id = `graph:${p.facts.map((f) => f.id).join(":")}`;
-      if (outIds.has(id)) continue;
-      out.push({
-        id,
-        source: "fact",
-        kind: "memory_primary",
-        section: "recall",
-        text: `关系链（${p.hops}跳${asOf ? `，在 ${asOf.slice(0, 10)} 时点有效` : ""}）：${p.text}`,
-        temporal: asOf ? "past" : "current",
-        confidence: 0.9,
-        metadata: meta,
-        relevance: 0.995,
-        reason: "primary_graph_multihop",
-        explicit: true,
-        updatedAt: first.updatedAt,
-      });
-      outIds.add(id);
-    }
-  } catch {
-    // 图检索异常不阻断常规召回
-  }
-
-  out.sort((a, b) => Number(!!b.required) - Number(!!a.required) || Number(!!b.explicit) - Number(!!a.explicit) || b.relevance - a.relevance);
-  return { candidates: out.slice(0, opts.max ?? 16), activeCurrentFields: asOf ? new Set<string>() : activeCurrentFields, primaryFactIds };
-}
-
-function queryMatchesFactNeed(f: MemoryFact, query: string, availableFields: Set<string>): boolean {
-  if (primaryFactExplicit(f, query, availableFields)) return true;
-  const q = query.toLowerCase();
-  if (q.includes(f.predicate.toLowerCase())) return true;
-  if (/where|住|城市|live/i.test(q) && /居住地|城市|location|lives_in|live/i.test(f.predicate)) return true;
-  if (/work|job|工作|职业|company/i.test(q) && /工作|职业|公司|work|job|employer/i.test(f.predicate)) return true;
-  if (/like|hobby|喜欢|爱好/i.test(q) && /喜欢|爱好|like|hobby/i.test(f.predicate)) return true;
-  return false;
-}
-
-/** 异步混合检索候选（prefetchProfileContext）：主库向量+FTS+精确寻址召回的事实与情景 + 按需 L0 原文溯源。 */
-export async function searchPrimaryRecallCandidates(
-  primary: MemoryPrimaryService | null | undefined,
-  actorId: string,
-  query: string,
-  opts: { limit?: number; includeSourceEvents?: boolean } = {},
-): Promise<MemoryContextCandidate[]> {
-  if (!primary || !query.trim()) return [];
-  const includeHistory = isPastQuery(query) || /以前|之前|曾经|过去/.test(query) || /\b(when|previously|before|used to|originally|last year)\b/i.test(query);
-  const asOf = parseAsOf(query) ?? undefined;
-  const found = await primary.search(actorId, query, { limit: opts.limit ?? 12, includeHistory, includeAsked: true, asOf }).catch(() => []);
-  const active = primary.listFacts(actorId, { status: "active", limit: 500 });
-  const availableFields = new Set(active.map((f) => f.predicate));
+  result: import("../memory-primary/recall-kernel.js").MemoryRecallResult,
+): MemoryContextCandidate[] {
   const out: MemoryContextCandidate[] = [];
   const seen = new Set<string>();
-  for (const item of found) {
-    if (item.kind === "fact" && item.fact) {
-      const f = item.fact;
-      if (!sensitiveMemoryAllowed(f.category ?? "", f.predicate, query)) continue;
-      if (f.usagePolicy === "only_when_asked" && !primaryFactExplicit(f, query, availableFields)) continue;
-      if (seen.has(f.id)) continue;
-      seen.add(f.id);
-      const explicit = primaryFactExplicit(f, query, availableFields) || (asOf ? queryMatchesFactNeed(f, query, availableFields) : false);
-      const histLabel = asOf ? `〔在 ${asOf.slice(0, 10)} 时点有效，非当前现状〕` : undefined;
-      out.push(primaryFactCandidate(primary, actorId, f, {
-        relevance: explicit ? 0.99 : 0.86,
-        reason: explicit ? "primary_search_explicit" : "primary_search_semantic",
-        explicit: explicit || !!asOf,
-        ...(histLabel ? { historicalLabel: histLabel } : {}),
+  const asOf = result.plan.asOf;
+  for (const hit of result.hits) {
+    if (seen.has(hit.id)) continue;
+    seen.add(hit.id);
+    if (hit.kind === "episode" && hit.episode) {
+      out.push(primaryEpisodeCandidate(primary, actorId, hit.episode, { relevance: hit.relevance, explicit: hit.explicit }));
+      continue;
+    }
+    if (hit.fact) {
+      const isAddress = hit.reason === "resident_address";
+      const historicalLabel = asOf ? `〔在 ${asOf.slice(0, 10)} 时点有效，非当前现状〕` : undefined;
+      out.push(primaryFactCandidate(primary, actorId, hit.fact, {
+        relevance: hit.relevance,
+        reason: isAddress ? "resident_address_primary" : hit.reason,
+        explicit: hit.explicit,
+        ...(historicalLabel ? { historicalLabel } : {}),
+        ...(hit.required || isAddress ? { required: true } : {}),
       }));
-    } else if (item.kind === "episode" && item.episode && item.episode.status === "active") {
-      if (!sensitiveMemoryAllowed("", item.episode.summary, query)) continue;
-      if (seen.has(item.episode.id)) continue;
-      seen.add(item.episode.id);
-      out.push(primaryEpisodeCandidate(primary, actorId, item.episode, { relevance: 0.85 }));
+      continue;
     }
+    // 图谱关系链等无单条 fact 的合成候选：带上逐字证据，过 compiler 的 grounded 门槛
+    const quotes = hit.evidenceQuotes ?? [];
+    const evidence: ClaimEvidence[] = quotes.map((quote, i) => ({
+      id: `graph-evd:${hit.id}:${i}`,
+      sourceRef: "memory_primary",
+      sourceEventId: hit.id,
+      quote,
+      start: 0,
+      end: quote.length,
+    }));
+    out.push({
+      id: hit.id,
+      source: "fact",
+      kind: "memory_primary",
+      section: "recall",
+      text: hit.text,
+      temporal: "current",
+      confidence: 0.9,
+      metadata: {
+        epistemicStatus: "self_reported",
+        verification: evidence.length ? "grounded" : "needs_review",
+        evidence,
+      },
+      relevance: hit.relevance,
+      reason: hit.reason,
+      explicit: hit.explicit,
+      updatedAt: hit.updatedAt,
+    } as MemoryContextCandidate);
   }
-  const limit = opts.limit ?? 12;
-  if (opts.includeSourceEvents !== false) {
-    const l0Cands = searchSourceEventVerbatimCandidates(primary, actorId, query, { limit: Math.min(6, limit), ...(asOf ? { asOf } : {}) });
-    if (l0Cands.length > 0) {
-      // 预留 L0 原文溯源槽位（最多约 1/3 预算、4 条），防止 L1 显式谓词命中把带日期原话全部挤出
-      const reservedL0 = l0Cands.slice(0, Math.max(1, Math.min(4, Math.floor(limit / 3))));
-      const l0Ids = new Set(reservedL0.map((c) => c.id));
-      const merged = [...out.filter((c) => !l0Ids.has(c.id)), ...reservedL0];
-      merged.sort((a, b) => Number(!!b.explicit) - Number(!!a.explicit) || (b.relevance ?? 0) - (a.relevance ?? 0));
-      const dedup: MemoryContextCandidate[] = [];
-      const ids = new Set<string>();
-      for (const c of merged) {
-        if (ids.has(c.id)) continue;
-        ids.add(c.id);
-        dedup.push(c);
-        if (dedup.length >= limit) break;
-      }
-      // 若排序后 L0 仍被挤出（如 explicit 事实过多），强制把至少前 2 条高覆盖 L0 放进尾部槽位
-      const keptL0 = dedup.filter((c) => c.reason === "primary_source_event_verbatim").length;
-      if (keptL0 < Math.min(2, reservedL0.length)) {
-        for (const lc of reservedL0) {
-          if (dedup.length >= limit && dedup.filter((d) => d.reason === "primary_source_event_verbatim").length >= Math.min(2, reservedL0.length)) break;
-          if (dedup.some((d) => d.id === lc.id)) continue;
-          let replaceIdx = -1;
-          for (let i = dedup.length - 1; i >= 0; i--) {
-            const d = dedup[i]!;
-            if (d.reason !== "primary_source_event_verbatim" && !d.required && d.relevance !== undefined && d.relevance < 0.98) { replaceIdx = i; break; }
-          }
-          if (replaceIdx >= 0) dedup[replaceIdx] = lc;
-          else if (dedup.length < limit) dedup.push(lc);
-        }
-      }
-      return dedup;
-    }
-  }
-  return out.slice(0, limit);
+  return out;
 }
-
-const EN_STOPWORDS = new Set(["when", "what", "where", "who", "whom", "whose", "why", "how", "did", "does", "do", "was", "were", "is", "are", "the", "a", "an", "to", "for", "in", "on", "at", "of", "and", "or", "my", "your", "his", "her", "their", "i", "me", "you", "we", "she", "he", "it", "that", "this", "have", "has", "had", "with", "from", "by", "about"]);
 
 function contentTokensForVerbatim(q: string): string[] {
   const lower = q.toLowerCase();

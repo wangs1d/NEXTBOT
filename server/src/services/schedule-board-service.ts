@@ -3,7 +3,7 @@
  * 客户端只渲染，不再在端上做语义判断（关键词正则筛「重要日子 / 待定时间」等已移除）。
  *
  * 卡片：
- *  - next7      近日要事：明天起 7 个自然日内的日程（按行动线索优先、时间升序）
+ *  - next7      近日要事：明天起 7 个自然日内，去重后的不同事件且相邻至少间隔 24 小时（按行动线索优先、时间升序）
  *  - prep       出门准备：今日下一件有地点/备注的日程 + 出发时刻与预留分钟数
  *  - importantDays 重要的日子：读 ImportantDateService（30 天窗口，按剩余天数升序）
  *  - pending    待定时间：timeState=tentative 的草稿事项（最多展示 2 条）
@@ -327,21 +327,42 @@ export function buildScheduleBoard(input: BuildScheduleBoardInput): ScheduleBoar
     };
   }
 
-  // 近日要事：明天起 7 个自然日内，未过期，同一任务只取最近一次
+  // 近日要事：明天起 7 个自然日内，只选「不同事件」且彼此至少间隔 24 小时。
+  //  - 同一任务（含周期任务）只取最近一次未过期实例；
+  //  - 不同任务若标题归一后相同，视为同一事件，只取最近一次；
+  //  - 已入选事件前后 24 小时内不再塞第二件，避免同天扎堆/连续重复；
+  //  - 事件之间按行动线索优先、再按时间升序排序。
+  const MIN_NEXT7_GAP_MS = 24 * 60 * 60 * 1000;
+  const normalizeEventKey = (title: string): string =>
+    title.toLowerCase().replace(/[\s\p{P}\p{S}]/gu, "");
+  const uniqueByEvent: DerivedEntry[] = [];
   const seenTask = new Set<string>();
-  const next7All: DerivedEntry[] = [];
+  const seenEvent = new Set<string>();
   for (const e of entries) {
     if (e.atMs < tomorrowStartMs || e.atMs >= next7CutoffMs) continue;
     if (isPast(e, nowMs)) continue;
-    if (e.taskId && !seenTask.add(e.taskId)) continue;
-    next7All.push(e);
+    if (e.taskId) {
+      if (seenTask.has(e.taskId)) continue;
+      seenTask.add(e.taskId);
+    }
+    const eventKey = normalizeEventKey(e.title);
+    if (eventKey) {
+      if (seenEvent.has(eventKey)) continue;
+      seenEvent.add(eventKey);
+    }
+    uniqueByEvent.push(e);
   }
-  next7All.sort((a, b) => {
+  uniqueByEvent.sort((a, b) => {
     const sa = CUE_RE.test(a.note) ? 0 : 1;
     const sb = CUE_RE.test(b.note) ? 0 : 1;
     if (sa !== sb) return sa - sb;
     return a.atMs - b.atMs;
   });
+  const next7All: DerivedEntry[] = [];
+  for (const e of uniqueByEvent) {
+    if (next7All.some((kept) => Math.abs(kept.atMs - e.atMs) < MIN_NEXT7_GAP_MS)) continue;
+    next7All.push(e);
+  }
   const next7Items: BoardNext7Item[] = next7All.map((e) => {
     const pillLabel = actionPillLabel(e.note);
     return {

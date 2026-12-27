@@ -348,11 +348,19 @@ export class ToolContextFactory {
   private checkSafety(name: string, args: Record<string, unknown>, base: ToolExecutionBase): { ok: false; result: Record<string, unknown> } | null {
     const brainSafety = this.deps.getBrainCenter()?.checkSafety(
       { tool: name, args },
-      { actorId: base.actorId, sessionId: base.sessionId, ...(base.userText ? { userText: base.userText } : {}) },
+      { actorId: base.actorId, sessionId: base.sessionId, source: base.source, ...(base.userText ? { userText: base.userText } : {}) },
     );
     if (brainSafety && !brainSafety.allowed) {
-      this.deps.toolCallGuard?.record(base.actorId, name, args, false, { error: brainSafety.reason, blockedBy: "brain_center" });
-      return { ok: false, result: { error: brainSafety.reason, severity: brainSafety.severity, blockedBy: "brain_center" } };
+      // 聊天通道单一权限权威（2026-12-25）：Brain 静态门只保留绝对拒绝（deny）。
+      // require_approval 统一交给出口策略 EgressPolicy 裁决——它知道工具是否自带
+      // 确认卡/两阶段（放行）、是否本地可逆写（放行）、是否需要生成确认卡（ask）。
+      // 此前 Brain 先把 payment.pay/refund 等静态拦死，导致用户聊天里说「同意」
+      // 也永远到不了出口确认流程。后台/子 Agent 通道（非聊天来源）保持原严格闸。
+      const chatLike = base.source === "runStandardLlmPath" || base.source === "approval_card";
+      if (!(chatLike && brainSafety.severity !== "denied")) {
+        this.deps.toolCallGuard?.record(base.actorId, name, args, false, { error: brainSafety.reason, blockedBy: "brain_center" });
+        return { ok: false, result: { error: brainSafety.reason, severity: brainSafety.severity, blockedBy: "brain_center" } };
+      }
     }
     return null;
   }

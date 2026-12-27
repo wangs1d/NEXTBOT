@@ -29,9 +29,15 @@ const IRREVERSIBLE_PATTERNS: RegExp[] = [
   /(^|\.)(reset|clear)_all/i,
 ];
 
-/** 花钱（支付通道/钱包/下单；alipay.* 整族走真实 CLI，一律按 money） */
+/**
+ * 花钱（支付通道/钱包/下单）。
+ *
+ * 2026-12-25：alipay.* 不再整族按 money——check-wallet / query-payment /
+ * merchant-list 是纯查询，之前也被 `/^alipay\./` 打成 money，在出口策略下
+ * 会被平白拦死。只把真正发起资金动作/开通授权的分支归 money。
+ */
 const MONEY_PATTERNS: RegExp[] = [
-  /^alipay\./,
+  /^alipay\.(pay-402|submit-payment|proxy-trade|merchant-order|apply-wallet|bind-wallet)/,
   /^payment\./,
   /^wallet\.(transfer|purchase|recharge|pay|withdraw)/,
   /^shopping\.(order\.place|pay\.submit)/,
@@ -43,7 +49,54 @@ const READ_ONLY_PATTERNS: RegExp[] = [
   /(^|\.)(list|get|query|search|find|overview|status|state|stats|health|track|read|view|check|recall|where|preview|snapshot|screenshot|log|logs|notifications|sms_list|call_log|battery|observe|look|verify|analyze|suggest|capabilities|probe|summary)(\.|_|$)/i,
   /^(brain\.recall|brain\.look|brain\.listen|perception\.|messages\.(overview|list|read)|phone\.(battery|call_log|notifications|sms_list|locate|screen_record)|calendar\.(list|query|find)|reminder\.(query|schedule)$)/,
   /(_list$|_query$|_status$|_overview$)/,
+  /^alipay\.(check-wallet|query-payment|merchant-list)$/,
 ];
+
+/**
+ * 自带用户确认流程（确认卡 / 两阶段 / 应用内确认）的工具族。
+ *
+ * 这些工具在执行时自己会把确认交给用户（出确认卡、返回 confirmationToken、
+ * 拉起支付宝确认页），出口策略不该先一步硬拦——否则确认卡永远出不来。
+ */
+const IN_TOOL_APPROVAL_PATTERNS: RegExp[] = [
+  /^alipay\./,
+  /^booking\.travel-pay$/,
+];
+
+/**
+ * 该调用是否自带用户确认流程，可放行到工具自己的确认/两阶段逻辑。
+ *
+ * 仅认可真正在执行边界强制确认的审批策略：`tool_enforced`（支付额度/令牌校验）
+ * 与 `two_phase`（阶段一带 token、阶段二才执行）。`required` 表示依赖外部审批，
+ * 不在此列，仍由出口策略拦截。
+ */
+export function hasInToolApproval(
+  toolName: string,
+  args?: Record<string, unknown> | null,
+): boolean {
+  const name = String(toolName ?? "").trim().toLowerCase();
+  if (!name) return false;
+  const capability = getCompositeCapability(name, args ?? {});
+  if (capability && (capability.approval === "tool_enforced" || capability.approval === "two_phase")) {
+    return true;
+  }
+  return IN_TOOL_APPROVAL_PATTERNS.some((re) => re.test(name));
+}
+
+/**
+ * 能力元数据要求外部批准（approval=required）：工具自己不出确认卡、不校验凭证，
+ * 由出口策略的确认流程（挂起确认卡 / 聊天回复「同意」）兜底。即便 risk 是 write
+ * （如 payment.revoke_authorization）也必须先确认，不能因为名字不敏感就静默执行。
+ */
+export function requiresExternalApproval(
+  toolName: string,
+  args?: Record<string, unknown> | null,
+): boolean {
+  const name = String(toolName ?? "").trim().toLowerCase();
+  if (!name) return false;
+  const capability = getCompositeCapability(name, args ?? {});
+  return capability?.approval === "required";
+}
 
 /**
  * 复合工具（单入口 + `action` 分流）的 action 级风险覆盖。
@@ -59,7 +112,10 @@ const COMPOSITE_ACTION_RISK: Record<string, Record<string, ToolRiskClass>> = {
     create: "write",
     batch_create: "write",
     update_task: "write",
-    delete_task: "irreversible",
+    // 2026-12-25：删除日程/提醒是本地应用内可逆写（删了可重建，无外部资金/系统副作用），
+    // 与 create/update_task、alarm.cancel 同档；此前登记成 irreversible 导致手机端
+    // 取消日程被出口策略 TOOL_DENIED 卡死（sensitive_without_grant:irreversible）。
+    delete_task: "write",
     // 2026-12-01：schema enum 已扩到 8 个 action，此前这两个落到按名兜底（write）。
     // 语义上都是"改单次实例"，可逆 → write；关键是**必须显式登记**，否则哪天
     // 兜底规则一变（例如把 calendar 家族整体判成 read_only）就会静默放行写操作。

@@ -6,10 +6,8 @@ import { getAgentRuntimeConfig } from "./agent-runtime-config.js";
 import { detectMemorySignals, selectHotPathMemoryLines } from "./memory-signal.js";
 import type { TurnUnderstanding } from "./task-router.js";
 import { getShortTermMemoryConfig } from "../services/short-term-memory-config.js";
-import { getDailyDigestService } from "../services/daily-digest-service.js";
 import { getTurnWalService } from "../services/turn-wal-service.js";
 import type { AgentMemorySyncService } from "../services/agent-memory-sync-service.js";
-import { getMemoryManagerService } from "../services/memory-manager-service.js";
 import { inferMemoryTopic } from "./memory-topic.js";
 import { decideMemoryWrite } from "../services/memory-decision-engine.js";
 
@@ -109,7 +107,7 @@ export class TurnLifecycle {
     // #3 写入精度：不再把整段 "Turn archive | user…| assistant…" 原文灌进长期记忆图
     // （那是噪声/串台源）。只抽取高价值原子片段（用户要求记住 / Agent 承诺/结论）；
     // 无高价值信号时只落一行极短的"用户意图主干"，再交整合链路裁决是否值得保留。
-    // 完整轮次仍由 turn-wal / daily-digest / chat-threads 独立留存，不回落到长期图谱。
+    // 完整轮次仍由 turn-wal / chat-threads 独立留存，不回落到长期图谱。
     const signal = detectMemorySignals(userText, assistantText, memoryInstruction, personalFact);
     const body = signal.isHighSignal
       ? selectHotPathMemoryLines(signal.extractLines).join("\n")
@@ -348,11 +346,6 @@ export class TurnLifecycle {
         console.log(`[TurnLifecycle] WAL 落盘失败（后续出口回写仍会补行）: ${walErr}`);
       });
 
-    getDailyDigestService().observeTurn(input.actorId, input.userText, full, {
-      priorityLines: signal.isHighSignal ? signal.extractLines : undefined,
-    });
-
-    
     if (signal.isHighSignal) {
       // 高信号原子行的两个去向（对齐 Mem0 async_mode / LangMem hot+background）：
       // ① 冷路径：全部候选进整理队列（consolidation.submitCandidate → 夜间去重合并）
@@ -401,7 +394,6 @@ export class TurnLifecycle {
       });
     }
 
-    getMemoryManagerService()?.onTurnCompleted(input.actorId, input.sessionId, input.userText, full);
 
     // 对话时间线：主对话轮次计入时间线（笔记会话不算用户对话），首次对话事实落长期记忆。
     if (!input.sessionId || !isNotesChatSessionId(input.sessionId)) {

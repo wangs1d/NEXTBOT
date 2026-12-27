@@ -16,7 +16,7 @@ import type { ClientLocationWire } from "../types/client-location.js";
 import { recordToolExecution } from "./execution-metrics.js";
 import { resolveCompositeCall } from "../external-model/composite-chat-tools.js";
 import { shapeReceiptAtOutlet } from "./receipt-shaping.js";
-import { classifyToolRisk } from "../services/tool-risk.js";
+import { classifyToolRisk, hasInToolApproval, requiresExternalApproval } from "../services/tool-risk.js";
 import type { EgressDecision, EgressRequest } from "../security/egress-policy.js";
 import type { CredentialBroker } from "../security/credential-broker.js";
 
@@ -298,7 +298,8 @@ export class ToolRegistry {
     }
 
     const actorId = resolveActorId(context);
-    // 出口策略（Sentinel 式）：花钱/不可逆必须有用户授权；读与常规写放行。
+    // 出口策略（Sentinel 式，单一权限权威）：读与本地可逆写放行；花钱/不可逆/能力元数据
+    // 要求外部批准的动作，在聊天里生成挂起确认（用户回复「同意」或点确认卡后生效一次）。
     if (this.security.egress) {
       const action = typeof input.action === "string" ? input.action.trim() : undefined;
       const decision = this.security.egress.authorize({
@@ -307,6 +308,10 @@ export class ToolRegistry {
         ...(action ? { action } : {}),
         ...(typeof input.url === "string" ? { target: input.url } : typeof input.target === "string" ? { target: input.target } : {}),
         risk: classifyToolRisk(registryName, input),
+        inToolApproval: hasInToolApproval(registryName, input),
+        requiresApproval: requiresExternalApproval(registryName, input),
+        ...(context.userText ? { userText: context.userText } : {}),
+        args: input,
         sessionId: context.sessionId,
       });
       if (decision.action !== "allow") {
@@ -316,10 +321,11 @@ export class ToolRegistry {
           result: {
             error:
               decision.action === "ask"
-                ? `这个动作需要你确认：${label}。确认后我才会执行；也可以在设置里给它一次性/长期授权。`
+                ? `这个动作需要你确认：${label}。已生成确认卡（10 分钟内有效）：用户回复「同意」或点击批准后，我才能执行；请先向用户说明要做什么并等待答复。`
                 : `安全策略拒绝了该动作：${label}（${decision.reason}）。`,
             errorCode: UnifiedErrorCode.ToolDenied,
             approvalRequired: decision.action === "ask",
+            ...(decision.approvalId ? { approvalId: decision.approvalId } : {}),
             reason: decision.reason,
           },
         };

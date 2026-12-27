@@ -1,0 +1,347 @@
+{
+  "version": 1,
+  "updatedAt": "2026-11-19T16:00:07.223Z",
+  "facts": [
+    {
+      "id": "2a13b251bbd3e638",
+      "kind": "preference",
+      "subject": "鞠婧祎和刘浩存",
+      "value": "用户喜欢鞠婧祎和刘浩存，称刘浩存为「老婆」",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "evidenceDays": [
+        "2026-11-10"
+      ],
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-10T15:09:08.160Z",
+      "updatedAt": "2026-11-10T15:09:08.160Z"
+    },
+    {
+      "id": "8ae4a6d82b131586",
+      "kind": "fact",
+      "subject": "用户有游泳的习惯当天早上",
+      "value": "用户有游泳的习惯，当天早上十点去游泳",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "evidenceDays": [
+        "2026-11-10"
+      ],
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-10T15:09:08.160Z",
+      "updatedAt": "2026-11-10T15:09:08.160Z"
+    },
+    {
+      "id": "8349ae98a3a0a8df",
+      "kind": "fact",
+      "subject": "用户二十岁",
+      "value": "用户二十岁",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "evidenceDays": [
+        "2026-11-11"
+      ],
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-10T18:04:16.872Z",
+      "updatedAt": "2026-11-10T18:04:16.872Z"
+    },
+    {
+      "id": "a0030b3ee3de113b",
+      "kind": "fact",
+      "subject": "用户所在地区为贵州省黔西",
+      "value": "用户所在地区为贵州省黔西南布依族苗族自治州兴义市",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "evidenceDays": [
+        "2026-11-11"
+      ],
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-10T18:04:16.872Z",
+      "updatedAt": "2026-11-10T18:04:16.872Z"
+    },
+    {
+      "id": "8d82375c3e89a50b",
+      "kind": "fact",
+      "subject": "用户称刘浩存是自己老婆",
+      "value": "用户称刘浩存是自己老婆",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "evidenceDays": [
+        "2026-11-12"
+      ],
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-11T18:22:26.019Z",
+      "updatedAt": "2026-11-11T18:22:26.019Z"
+    },
+    {
+      "id": "21d4b5ea42c23d15",
+      "kind": "preference",
+      "subject": "卢昱晓的照片",
+      "value": "用户喜欢卢昱晓的照片",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "evidenceDays": [
+        "2026-11-12"
+      ],
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-11T18:22:26.019Z",
+      "updatedAt": "2026-11-11T18:22:26.019Z"
+    },
+    {
+      "id": "a17736295fe6de75",
+      "kind": "fact",
+      "subject": "用户把刘浩存视为老婆偶像",
+      "value": "用户把刘浩存视为「老婆」（偶像/理想型）",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "evidenceDays": [
+        "2026-11-12"
+      ],
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-12T18:47:01.601Z",
+      "updatedAt": "2026-11-12T18:47:01.601Z"
+    },
+    {
+      "id": "f7a2f50571e337f4",
+      "kind": "fact",
+      "subject": "用户今天早上游泳后感冒症",
+      "value": "用户今天早上游泳后感冒，症状为头晕、四肢无力，体温正常",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "evidenceDays": [
+        "2026-11-12"
+      ],
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-12T18:47:01.601Z",
+      "updatedAt": "2026-11-12T18:47:01.601Z"
+    },
+    {
+      "id": "fb9b5dc3c635dce9",
+      "kind": "fact",
+      "subject": "用户感冒期间暂停游泳打算",
+      "value": "用户感冒期间暂停游泳，打算过几天再去",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "evidenceDays": [
+        "2026-11-12"
+      ],
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-12T18:47:01.601Z",
+      "updatedAt": "2026-11-12T18:47:01.601Z"
+    },
+    {
+      "id": "42872126aba38c2a",
+      "kind": "fact",
+      "subject": "用户出行有专车接送",
+      "value": "用户出行有专车接送",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "evidenceDays": [
+        "2026-11-12"
+      ],
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-12T18:47:01.601Z",
+      "updatedAt": "2026-11-12T18:47:01.601Z"
+    },
+    {
+      "id": "6aec8a2d4a0f022f",
+      "kind": "preference",
+      "subject": "被催促",
+      "value": "用户不喜欢被催促，反感啰嗦和敷衍",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "evidenceDays": [
+        "2026-11-12"
+      ],
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-12T18:47:01.604Z",
+      "updatedAt": "2026-11-12T18:47:01.604Z"
+    },
+    {
+      "id": "667d536201eea234",
+      "kind": "preference",
+      "subject": "法拉利Roma",
+      "value": "用户喜欢法拉利Roma，觉得它很帅",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "evidenceDays": [
+        "2026-11-12"
+      ],
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-12T18:47:01.606Z",
+      "updatedAt": "2026-11-12T18:47:01.606Z"
+    },
+    {
+      "id": "df477dbda3f7ee70",
+      "kind": "preference",
+      "subject": "助手认真不看脸色地给出",
+      "value": "用户偏好助手认真、不看脸色地给出真实评价",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "evidenceDays": [
+        "2026-11-12"
+      ],
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-12T18:47:01.606Z",
+      "updatedAt": "2026-11-12T18:47:01.606Z"
+    },
+    {
+      "id": "73ebd240359946cb",
+      "kind": "fact",
+      "subject": "比价iPhone18Pr",
+      "value": "[比价] iPhone 18 Pro → 未取得同规格可比最低价",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "evidenceDays": [
+        "2026-11-13"
+      ],
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-13T15:01:08.956Z",
+      "updatedAt": "2026-11-13T15:01:08.956Z"
+    },
+    {
+      "id": "80856f10a521f514",
+      "kind": "fact",
+      "subject": "用户计划去北海旅游三天下",
+      "value": "用户计划去北海旅游三天，下周二返回",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-14T16:00:12.955Z",
+      "updatedAt": "2026-11-14T16:00:12.955Z"
+    },
+    {
+      "id": "40667b677f826819",
+      "kind": "preference",
+      "subject": "被直接顶撞不喜欢助手过",
+      "value": "用户喜欢被直接顶撞、不喜欢助手过度顺从讨好",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-14T16:00:12.956Z",
+      "updatedAt": "2026-11-14T16:00:12.956Z"
+    },
+    {
+      "id": "3d0c0242913600b6",
+      "kind": "preference",
+      "subject": "助手不撒谎说实话",
+      "value": "用户偏好助手不撒谎、说实话",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-14T16:00:12.956Z",
+      "updatedAt": "2026-11-14T16:00:12.956Z"
+    },
+    {
+      "id": "14d0586789455ace",
+      "kind": "fact",
+      "subject": "用户考某件事已考了一年多",
+      "value": "用户考某件事已考了一年多",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-14T16:00:12.957Z",
+      "updatedAt": "2026-11-14T16:00:12.957Z"
+    },
+    {
+      "id": "f47be42897612233",
+      "kind": "fact",
+      "subject": "用户可能在南宁活动提及南",
+      "value": "用户可能在南宁活动（提及南宁站、北海站）",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-17T16:00:52.868Z",
+      "updatedAt": "2026-11-17T16:00:52.868Z"
+    },
+    {
+      "id": "28ce30b5abce90f6",
+      "kind": "fact",
+      "subject": "用户感冒了",
+      "value": "用户感冒了",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-19T16:00:07.221Z",
+      "updatedAt": "2026-11-19T16:00:07.221Z"
+    },
+    {
+      "id": "6f282493174395b4",
+      "kind": "fact",
+      "subject": "用户常去街心花园",
+      "value": "用户常去街心花园",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-19T16:00:07.222Z",
+      "updatedAt": "2026-11-19T16:00:07.222Z"
+    },
+    {
+      "id": "dc1202003ec29a0e",
+      "kind": "fact",
+      "subject": "用户关注黄仁勋的消息",
+      "value": "用户关注黄仁勋的消息",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-19T16:00:07.223Z",
+      "updatedAt": "2026-11-19T16:00:07.223Z"
+    },
+    {
+      "id": "b82d99ae74ff191b",
+      "kind": "fact",
+      "subject": "用户去过加州海边和拉斯维",
+      "value": "用户去过加州海边和拉斯维加斯酒店",
+      "confidence": 0.7,
+      "seenCount": 1,
+      "sources": [
+        "nightly-extract"
+      ],
+      "createdAt": "2026-11-19T16:00:07.223Z",
+      "updatedAt": "2026-11-19T16:00:07.223Z"
+    }
+  ]
+}

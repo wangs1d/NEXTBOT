@@ -18,9 +18,6 @@ import test from "node:test";
 import { LifeModelStore } from "../src/agentic-memory/life-model-store.js";
 import { StructuredFactStore } from "../src/agentic-memory/structured-fact-store.js";
 import { openAgenticSqlite } from "../src/agentic-memory/sqlite-store.js";
-import { arbitrateMemories, DEFAULT_ARBITRATOR_CONFIG } from "../src/brain/memory-arbitrator.js";
-import { MemoryExperienceLearningLoop } from "../src/brain/memory-cognitive/memory-experience-learning-loop.js";
-import { RelationshipGraphService } from "../src/services/relationship-graph-service.js";
 
 const ACTOR = "user-life-1";
 
@@ -65,7 +62,6 @@ test("P0：实体 upsert 幂等、别名合并；重开库后仍在", async () =
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
-
 test("P0：实体物化 —— structured_facts 写非 user 主体 → life_entities 长出节点", async () => {
   const dir = await mkdtemp(join(tmpdir(), "life-model-"));
   const db = openAgenticSqlite(join(dir, "life.db"));
@@ -97,81 +93,6 @@ test("P0：实体物化 —— structured_facts 写非 user 主体 → life_enti
 // ============================================================
 // P1：self_agent 边收敛 + lifeModel 召回通道进仲裁
 // ============================================================
-
-test("P1：relationship-graph 里程碑 → self_agent 边 + changeLog", async () => {
-  await withStore(async ({ store }) => {
-    const graph = new RelationshipGraphService({
-      async ingest() {
-        return null;
-      },
-      async buildRecall() {
-        return { domainId: "relationship", mode: "single_domain" as const, recalledNodeIds: [], confidence: 0.5, text: "" };
-      },
-    });
-    graph.setLifeModelStore(store);
-
-    // 基线段：先以低 warmth 建立基线（默认 0.3 不算「< 0.3」）
-    await graph.detectAndRecordMilestone(ACTOR, { warmth: 0.2, rapport: 0.2 });
-    // 跳高：warmth 0.2 → 0.62（信任建立，规则化，零 LLM）
-    const t1 = await graph.detectAndRecordMilestone(ACTOR, { warmth: 0.62, rapport: 0.4 });
-    assert.ok(t1.some((m) => m.type === "trust_established"), "触发信任建立里程碑");
-
-    const edge = store.getSelfAgentEdge(ACTOR);
-    assert.ok(edge, "self_agent 边已建立");
-    assert.equal(edge!.kind, "self_agent");
-    assert.ok(Math.abs(edge!.intimacy - 0.62) < 1e-6, "intimacy ← warmth");
-    const log = store.getEdgeChangeLog(ACTOR, edge!.id);
-    assert.ok(log.length >= 1, "changeLog 追加轨迹点");
-    assert.ok(log.some((p) => p.note === "信任建立"), "轨迹点记里程碑标题");
-
-    // 结构化摘要（旧 text blob 旁路被结构化边取代）
-    const summary = await graph.getRelationshipSummary(ACTOR);
-    assert.ok(summary.includes("生活模型边"), `摘要走结构化边: ${summary}`);
-  });
-});
-
-test("P2：关系跳变序列 → changeLog 规则化追加（零 LLM）", async () => {
-  await withStore(async ({ store }) => {
-    const graph = new RelationshipGraphService({
-      async ingest() {
-        return null;
-      },
-      async buildRecall() {
-        return { domainId: "relationship", mode: "single_domain" as const, recalledNodeIds: [], confidence: 0.5, text: "" };
-      },
-    });
-    graph.setLifeModelStore(store);
-
-    await graph.detectAndRecordMilestone(ACTOR, { warmth: 0.6, rapport: 0.6 });
-    const e1 = store.getSelfAgentEdge(ACTOR)!;
-    const baseLen = store.getEdgeChangeLog(ACTOR, e1.id).length;
-
-    // warmth 骤降 > 0.2 → 情感转折
-    const t = await graph.detectAndRecordMilestone(ACTOR, { warmth: 0.3, rapport: 0.6 });
-    assert.ok(t.some((m) => m.type === "emotional_shift"), "触发情感转折");
-    const after = store.getEdgeChangeLog(ACTOR, e1.id);
-    assert.equal(after.length, baseLen + 1, "changeLog 追加一个跳变点");
-    assert.equal(after[after.length - 1]!.note, "关系降温");
-  });
-});
-
-test("P1：lifeModel 通道并入仲裁（命中实体作为一条通道参与融合）", async () => {
-  await withStore(async ({ store }) => {
-    store.upsertEntity({ actorId: ACTOR, kind: "pet", canonicalName: "团子" });
-    const item = {
-      content: "生活模型：团子（关系：宠物）",
-      domain: "semantic" as const,
-      source: "life_model",
-      importance: "high" as const,
-      score: 0.68,
-      timestamp: new Date().toISOString(),
-    };
-    const out = arbitrateMemories([{ channel: "lifeModel", items: [item] }], DEFAULT_ARBITRATOR_CONFIG, { query: "团子最近怎么样" });
-    assert.equal(out.length, 1, "lifeModel 通道条目进入仲裁输出");
-    assert.ok(out[0]!.source?.includes("lifeModel"));
-  });
-});
-
 test("P1：【用户关系一览】块命中；敏感实体默认不进块", async () => {
   await withStore(async ({ store }) => {
     store.upsertEntity({ actorId: ACTOR, kind: "person", canonicalName: "小满" });
@@ -192,42 +113,6 @@ test("P1：【用户关系一览】块命中；敏感实体默认不进块", asy
 // P0：经历 / 信念 落盘（跨重启 hydrate）
 // （图式落盘测试随 SchemaFormation 链路 2026-10-22 删除）
 // ============================================================
-
-test("P0：ExperienceLearning episodes 落盘后，新实例 hydrate 出经历", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "life-model-"));
-  const path = join(dir, "life.db");
-  try {
-    const db1 = openAgenticSqlite(path);
-    const store1 = new LifeModelStore(db1);
-    const l1 = new MemoryExperienceLearningLoop();
-    l1.setPersistence(store1);
-    const ep = l1.observeMemoryItem(ACTOR, {
-      kind: "experience",
-      content: "用户点外卖时总选少辣",
-      source: "chat",
-      timestamp: new Date().toISOString(),
-      importance: "high",
-      metadata: { outcome: "success" },
-    } as never);
-    assert.ok(ep, "产生经历");
-    assert.equal(l1.getSnapshot(ACTOR).episodes.length, 1);
-    store1.close();
-
-    const db2 = openAgenticSqlite(path);
-    const store2 = new LifeModelStore(db2);
-    const l2 = new MemoryExperienceLearningLoop();
-    l2.setPersistence(store2);
-    assert.equal(l2.getSnapshot(ACTOR).episodes.length, 1, "重启后经历仍在");
-    store2.close();
-  } finally {
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
-  }
-});
-
-// ============================================================
-// P2：隐私三清（实体 + 边 + 事实）
-// ============================================================
-
 test("P2：忘掉这个人 —— 实体 + 边 + 名下事实三清", async () => {
   const dir = await mkdtemp(join(tmpdir(), "life-model-"));
   const db = openAgenticSqlite(join(dir, "life.db"));
@@ -252,7 +137,6 @@ test("P2：忘掉这个人 —— 实体 + 边 + 名下事实三清", async () =
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
-
 test("P2：purgeActor 级联清空生活模型全部表", async () => {
   await withStore(async ({ store }) => {
     const selfId = store.ensureSelfEntity(ACTOR)!;

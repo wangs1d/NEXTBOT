@@ -36,13 +36,11 @@ test("生命周期规划：四类意图输出标准动作，顺序稳定", async
     "forget:suppression",
     "forget:facts",
     "forget:understandings",
-    "forget:graph",
-    "forget:vector",
-    "forget:bridge",
-    "invalidate:inventory",
+    "forget:life_model",
+    "forget:primary",
   ]);
   assert.equal(forget.actions[0]!.payload.keyword, "体检报告");
-  assert.equal(forget.actions[5]!.payload.keyword, "体检报告");
+  assert.equal(forget.actions[4]!.payload.keyword, "体检报告");
 
   assert.equal(planMemoryLifecycle({
     actorId: "a",
@@ -54,7 +52,7 @@ test("生命周期规划：四类意图输出标准动作，顺序稳定", async
     actorId: "a",
     intent: "forget",
     target: { kind: "source_ref", sourceRef: "event:1" },
-  }).actions[0]!.store, "closure");
+  }).actions[0]!.store, "primary_closure");
 });
 
 test("生命周期执行：opId 幂等，已完成动作重放不重复", async () => {
@@ -73,7 +71,7 @@ test("生命周期执行：opId 幂等，已完成动作重放不重复", async 
     };
     await service.execute(input);
     await service.execute(input);
-    assert.equal(calls.length, 7);
+    assert.equal(calls.length, 5);
     assert.equal(store.get("op-1")!.status, "completed");
     assert.deepEqual(store.completedActionIds("op-1"), new Set(calls));
   });
@@ -112,7 +110,7 @@ test("生命周期执行：同 opId 并发调用串行且只执行一次", async
       service.execute(input),
       service.execute(input),
     ]);
-    assert.equal(calls, 7);
+    assert.equal(calls, 5);
     assert.deepEqual(first.actions, second.actions);
     assert.equal(store.get(input.opId)!.status, "completed");
   });
@@ -137,7 +135,7 @@ test("生命周期执行：同 opId 不得改写已入队请求", async () => {
       intent: "forget",
       target: { kind: "field", key: "job" },
     }), /不同请求/);
-    assert.equal(calls, 7);
+    assert.equal(calls, 4);
     assert.equal(store.get("op-fixed")!.status, "completed");
   });
 });
@@ -157,7 +155,7 @@ test("生命周期执行：单次覆盖执行器优先生效", async () => {
       calls.push("override");
       return { ok: true };
     });
-    assert.deepEqual(calls, Array(7).fill("override"));
+    assert.deepEqual(calls, Array(4).fill("override"));
   });
 });
 
@@ -187,7 +185,7 @@ test("生命周期执行：失败停在当前动作，重放只补未完成动�
     let fail = true;
     const executor: MemoryLifecycleExecutor = async (action) => {
       calls.push(action.id);
-      if (action.id === "forget:graph" && fail) throw new Error("graph down");
+      if (action.id === "forget:primary" && fail) throw new Error("primary down");
       return { ok: true };
     };
     const service = new MemoryLifecycleService(store, executor);
@@ -197,18 +195,15 @@ test("生命周期执行：失败停在当前动作，重放只补未完成动�
       intent: "forget" as const,
       target: { kind: "keyword" as const, key: "体检报告" },
     };
-    await assert.rejects(service.execute(input), /graph down/);
+    await assert.rejects(service.execute(input), /primary down/);
     assert.equal(store.get("op-2")!.status, "failed");
-    assert.deepEqual(calls, ["forget:suppression", "forget:facts", "forget:understandings", "forget:graph"]);
+    assert.deepEqual(calls, ["forget:suppression", "forget:facts", "forget:understandings", "forget:life_model", "forget:primary"]);
 
     fail = false;
     calls.length = 0;
     await service.replay("op-2");
     assert.deepEqual(calls, [
-      "forget:graph",
-      "forget:vector",
-      "forget:bridge",
-      "invalidate:inventory",
+      "forget:primary",
     ]);
     assert.equal(store.get("op-2")!.status, "completed");
   });

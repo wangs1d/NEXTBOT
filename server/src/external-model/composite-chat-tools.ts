@@ -447,7 +447,7 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
         tool: "profile.query",
         desc: "查用户档案字段",
         keywords: ["档案", "画像", "用户资料", "我的资料", "我的信息", "我喜欢什么", "你了解我"],
-        params: ["keys"],
+        params: ["tag", "keyword"],
       },
     },
     properties: {
@@ -457,7 +457,11 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
       signature: { type: "string", description: "新签名" },
       title: { type: "string", description: "主页标题" },
       bio: { type: "string", description: "主页介绍" },
-      keys: { type: "array", items: { type: "string" }, description: "profile 要查的字段" },
+      tag: {
+        type: "string",
+        description: "profile 要查的画像类目：identity/rhythm/preference/aversion/relations/comms/goals/health/spending/finance",
+      },
+      keyword: { type: "string", description: "profile 可选：字段/值关键词，如 持仓、咖啡、出门" },
     },
   },
   {

@@ -50,6 +50,33 @@ test("读操作直接放行；花钱动作没有授权时询问", () => {
   });
 });
 
+test("自带用户确认流程的支付/下单动作放行到工具自己的确认卡，不硬拦", () => {
+  withEnv({ EGRESS_POLICY_MODE: "enforce", EGRESS_POLICY_ENFORCE_WRITES: undefined }, () => {
+    const dir = mkdtempSync(join(tmpdir(), "nextbot-egress-"));
+    try {
+      const policy = new EgressPolicyService(
+        { grantsPath: join(dir, "caps.json"), auditPath: join(dir, "audit.ndjson") },
+        () => T0,
+      );
+      // 两阶段/工具内确认（payment.pay / shopping.order_place / ride_hailing.book / alipay.*）
+      const pay = policy.authorize({
+        actorId: "u1",
+        tool: "payment",
+        action: "pay",
+        risk: "money",
+        inToolApproval: true,
+      });
+      assert.equal(pay.action, "allow");
+      assert.equal(pay.reason, "in_tool_approval");
+      // 无自带确认的敏感动作仍按无授权询问
+      const bare = policy.authorize({ actorId: "u1", tool: "payment", action: "refund", risk: "money" });
+      assert.equal(bare.action, "ask");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 test("授权按 actor/工具/动作隔离；session 授权只对同一会话生效", () => {
   withEnv({ EGRESS_POLICY_MODE: "enforce", EGRESS_POLICY_ENFORCE_WRITES: undefined }, () => {
     const dir = mkdtempSync(join(tmpdir(), "nextbot-egress-"));
@@ -95,6 +122,178 @@ test("audit 模式只记录不拦截；deny 名单始终拒绝", () => {
     try {
       const policy = new EgressPolicyService({ grantsPath: join(dir, "caps.json") }, () => T0);
       assert.equal(policy.authorize({ actorId: "u1", tool: "run_shell", risk: "irreversible" }).action, "deny");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("本地可逆写直接放行，不进入确认（取消日程等）", () => {
+  withEnv({ EGRESS_POLICY_MODE: "enforce", EGRESS_POLICY_ENFORCE_WRITES: undefined }, () => {
+    const dir = mkdtempSync(join(tmpdir(), "nextbot-egress-"));
+    try {
+      const policy = new EgressPolicyService(
+        { grantsPath: join(dir, "caps.json"), auditPath: join(dir, "audit.ndjson") },
+        () => T0,
+      );
+      const del = policy.authorize({
+        actorId: "u1",
+        tool: "calendar",
+        action: "delete_task",
+        risk: "write",
+        sessionId: "s1",
+      });
+      assert.equal(del.action, "allow");
+      assert.equal(del.reason, "risk:write");
+      assert.equal(policy.listPending("u1").length, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("敏感动作 ask 生成挂起确认；用户回复「同意」后同一动作放行一次，其他动作仍需确认", () => {
+  withEnv({ EGRESS_POLICY_MODE: "enforce", EGRESS_POLICY_ENFORCE_WRITES: undefined }, () => {
+    const dir = mkdtempSync(join(tmpdir(), "nextbot-egress-"));
+    try {
+      const pendingPath = join(dir, "pending.json");
+      const policy = new EgressPolicyService(
+        { grantsPath: join(dir, "caps.json"), auditPath: join(dir, "audit.ndjson"), pendingPath },
+        () => T0,
+      );
+      const ask = policy.authorize({
+        actorId: "u1",
+        tool: "payment",
+        action: "refund",
+        risk: "money",
+        sessionId: "s1",
+        userText: "把昨天那笔订单退款",
+      });
+      assert.equal(ask.action, "ask");
+      assert.ok(ask.approvalId);
+      assert.equal(policy.listPending("u1").length, 1);
+
+      // 普通消息（不是肯定回复）不触发放行
+      assert.equal(
+        policy.authorize({
+          actorId: "u1",
+          tool: "payment",
+          action: "refund",
+          risk: "money",
+          sessionId: "s1",
+          userText: "可以帮我看看进度吗",
+        }).action,
+        "ask",
+      );
+
+      // 用户回复「同意」：消费挂起确认，同一动作放行一次
+      const confirmed = policy.authorize({
+        actorId: "u1",
+        tool: "payment",
+        action: "refund",
+        risk: "money",
+        sessionId: "s1",
+        userText: "同意，执行吧",
+      });
+      assert.equal(confirmed.action, "allow");
+      assert.equal(confirmed.reason, "user_confirmed");
+      assert.equal(policy.listPending("u1").length, 0);
+
+      // 用掉后再次调用回到确认
+      assert.equal(
+        policy.authorize({
+          actorId: "u1",
+          tool: "payment",
+          action: "refund",
+          risk: "money",
+          sessionId: "s1",
+          userText: "同意",
+        }).action,
+        "ask",
+      );
+      // 别的敏感动作不能借这条确认放行
+      assert.equal(
+        policy.authorize({
+          actorId: "u1",
+          tool: "payment",
+          action: "pay",
+          risk: "money",
+          sessionId: "s1",
+          userText: "同意",
+        }).action,
+        "ask",
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("确认卡批准签发一次性授权、拒绝作废；能力元数据 approval=required 的写动作也要确认", () => {
+  withEnv({ EGRESS_POLICY_MODE: "enforce", EGRESS_POLICY_ENFORCE_WRITES: undefined }, () => {
+    const dir = mkdtempSync(join(tmpdir(), "nextbot-egress-"));
+    try {
+      const pendingPath = join(dir, "pending.json");
+      const policy = new EgressPolicyService(
+        { grantsPath: join(dir, "caps.json"), auditPath: join(dir, "audit.ndjson"), pendingPath },
+        () => T0,
+      );
+      const ask = policy.authorize({
+        actorId: "u1",
+        tool: "payment",
+        action: "revoke_authorization",
+        risk: "write",
+        requiresApproval: true,
+        args: { action: "revoke_authorization", id: "a1" },
+        sessionId: "s1",
+      });
+      assert.equal(ask.action, "ask");
+      assert.ok(ask.approvalId);
+      const pending = policy.listPending("u1");
+      assert.equal(pending.length, 1);
+      assert.deepEqual(pending[0].args, { action: "revoke_authorization", id: "a1" });
+
+      // 别人不能批准
+      assert.equal(policy.approvePending(ask.approvalId!, "u2").ok, false);
+      const approved = policy.approvePending(ask.approvalId!, "u1");
+      assert.equal(approved.ok, true);
+
+      // 一次性授权：首次放行（审计指向批准），用掉后再次确认
+      const first = policy.authorize({
+        actorId: "u1",
+        tool: "payment",
+        action: "revoke_authorization",
+        risk: "write",
+        requiresApproval: true,
+        sessionId: "s1",
+      });
+      assert.equal(first.action, "allow");
+      assert.match(first.reason, /^grant:/);
+      const again = policy.authorize({
+        actorId: "u1",
+        tool: "payment",
+        action: "revoke_authorization",
+        risk: "write",
+        requiresApproval: true,
+        sessionId: "s1",
+      });
+      assert.equal(again.action, "ask");
+      assert.equal(policy.denyPending(again.approvalId!, "u1").ok, true);
+
+      // 拒绝后挂起作废，不产生 grant
+      const ask2 = policy.authorize({
+        actorId: "u1",
+        tool: "payment",
+        action: "refund",
+        risk: "money",
+        sessionId: "s1",
+      });
+      assert.equal(policy.denyPending(ask2.approvalId!, "u1").ok, true);
+      assert.equal(policy.listPending("u1").length, 0);
+      assert.equal(
+        policy.authorize({ actorId: "u1", tool: "payment", action: "refund", risk: "money", sessionId: "s1" }).action,
+        "ask",
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

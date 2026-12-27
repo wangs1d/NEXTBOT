@@ -7,16 +7,12 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 
 import {
   detectProfileFieldFromText,
   isUsableProfileValue,
   normalizeDetectedProfileFact,
 } from "../src/memory/fact-vocabulary.js";
-import { UserFactStore } from "../src/services/user-fact-store.js";
 
 test("V1 字段：值 形态直接归一（提示词里的规范写法）", () => {
   assert.deepEqual(detectProfileFieldFromText("职业：后端开发"), {
@@ -102,28 +98,4 @@ test("V5 模型给的 field/value 也要过归一与校验", () => {
   assert.equal(normalizeDetectedProfileFact("职业", "我是一名后端"), null, "值不像短值");
   assert.equal(normalizeDetectedProfileFact(undefined, "王哥"), null);
   assert.equal(normalizeDetectedProfileFact("称呼", 42), null);
-});
-
-test("V6 行式事实库拒收档案字段类事实（词表统一在存储层落地）", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nb-facts-"));
-  const store = new UserFactStore(dir);
-
-  // 档案字段 → 拒收（权威归 structured_facts）
-  const rejected = await store.upsertFact("u1", {
-    kind: "fact",
-    value: "职业：后端开发",
-    source: "nightly-extract",
-  });
-  assert.equal(rejected, null, "档案字段不应进长尾事实库");
-
-  // 长尾事实 → 照常写
-  const kept = await store.upsertFact("u1", {
-    kind: "preference",
-    value: "用户喜欢简洁的回答",
-    source: "nightly-extract",
-  });
-  assert.ok(kept, "长尾事实应正常落库");
-  const facts = await store.getFacts("u1");
-  assert.equal(facts.length, 1);
-  assert.match(facts[0]!.value, /简洁的回答/);
 });

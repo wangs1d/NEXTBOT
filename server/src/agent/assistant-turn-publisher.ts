@@ -226,7 +226,12 @@ export function buildDoneFrame(input: {
       payload: {
         sessionId: input.sessionId,
         ...expandEnvelopeToDoneFields(input.envelope),
-        renderEnvelope: compactEnvelopeForWire(wireEnvelope),
+        // 零块信封不上 wire（2026-12-25 根因修正）：本轮没有任何可渲染块
+        // （空正文无结构轮/纯文本分泡轮被收口后）时，连 `renderEnvelope` 都不带——
+        // 免得线格式里出现一个空信封（客户端只能靠判空猜「这轮什么都没产出」）。
+        ...(wireEnvelope.blocks.length > 0
+          ? { renderEnvelope: compactEnvelopeForWire(wireEnvelope) }
+          : {}),
         messageId: input.messageId,
         traceId: input.traceId,
         ...(input.threadId ? { threadId: input.threadId } : {}),

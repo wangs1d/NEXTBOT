@@ -10,6 +10,7 @@ import { describe, it } from "node:test";
 
 import {
   preparePromptCachePlan,
+  resetStablePromptSnapshotForTest,
 } from "../src/external-model/prefix-cache.js";
 import { formatTurnAddressingBlock } from "../src/agent/prompt-context-builder.js";
 import {
@@ -103,6 +104,74 @@ describe("P0-1② 稳定层会话级冻结", () => {
     const stable = (plan2.requestSystemMessages[0] as { content: string }).content;
     assert.ok(plan2.fullSystemPrompt.startsWith(stable));
     assert.ok(plan2.fullSystemPrompt.includes("事实字段：职业"));
+  });
+});
+
+describe("P0-1③ 常驻画像稳定层版本切换（2026-12-27）", () => {
+  const withResident = (resident: string, other: Partial<AgentPromptMemoryContext> = {}): AgentPromptMemoryContext => ({
+    persona: "【人格】\n稳定。",
+    residentProfile: resident,
+    currentTime: "2026-12-27 10:00 周日",
+    ...other,
+  } as AgentPromptMemoryContext);
+  const stableText = (plan: ReturnType<typeof preparePromptCachePlan>) =>
+    String((plan.requestSystemMessages[0] as { content: string | Array<{ text: string }> }).content);
+  const R1 = "【常驻画像】\n- 称呼：大哥\n- 作息：熬夜";
+  const R2 = "【常驻画像】\n- 称呼：大哥\n- 作息：早睡";
+
+  it("同会话 + 同一版常驻画像：其余稳定字段变了也沿用首轮快照（前缀逐字节不变）", () => {
+    resetStablePromptSnapshotForTest();
+    const plan1 = preparePromptCachePlan({
+      providerId: "openai",
+      model: "deepseek-flash",
+      baseSystemPrompt: "你是私人管家。",
+      memory: withResident(R1),
+      variant: "chat-tools",
+      sessionId: "sess-resident-a",
+    });
+    const plan2 = preparePromptCachePlan({
+      providerId: "openai",
+      model: "deepseek-flash",
+      baseSystemPrompt: "你是私人管家。",
+      memory: withResident(R1, { persona: "【人格】\n改过了。", userFacts: "- 所在城市：兴义" }),
+      variant: "chat-tools",
+      sessionId: "sess-resident-a",
+    });
+    assert.match(stableText(plan1), /【常驻画像】/);
+    assert.match(stableText(plan1), /- 作息：熬夜/);
+    assert.equal(JSON.stringify(plan2.requestSystemMessages), JSON.stringify(plan1.requestSystemMessages));
+  });
+
+  it("同会话 + 常驻画像换版本：整份稳定层一步换新（不跨版本拼接），之后锁定新版本", () => {
+    resetStablePromptSnapshotForTest();
+    const mk = (resident: string, time: string) =>
+      preparePromptCachePlan({
+        providerId: "deepseek",
+        model: "deepseek-chat",
+        baseSystemPrompt: "你是私人管家。",
+        memory: withResident(resident, { currentTime: time }),
+        variant: "chat-tools",
+        sessionId: "sess-resident-b",
+      });
+    const v1 = mk(R1, "t1");
+    const v1again = mk(R1, "t2");
+    assert.equal(JSON.stringify(v1again.requestSystemMessages), JSON.stringify(v1.requestSystemMessages));
+
+    const v2 = mk(R2, "t3");
+    assert.match(stableText(v2), /- 作息：早睡/);
+    assert.doesNotMatch(stableText(v2), /- 作息：熬夜/);
+    // 换版本后：块前内容（base + 规则 + 人格等）与旧版逐字节相同，分歧只在常驻块内
+    const a = stableText(v1);
+    const b = stableText(v2);
+    const divergeAt = (() => {
+      let i = 0;
+      while (i < a.length && i < b.length && a[i] === b[i]) i += 1;
+      return i;
+    })();
+    assert.ok(divergeAt >= a.indexOf("【常驻画像】"), "换版本不得牵连常驻画像之前的稳定前缀");
+    // 之后同版本再次请求保持新版快照
+    const v2again = mk(R2, "t4");
+    assert.equal(JSON.stringify(v2again.requestSystemMessages), JSON.stringify(v2.requestSystemMessages));
   });
 });
 

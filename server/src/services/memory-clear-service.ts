@@ -2,20 +2,15 @@ import type { ExternalChatProvider } from "../external-model/types.js";
 import type { AgentMemorySyncService } from "./agent-memory-sync-service.js";
 import { getAgentRuntimeConfig } from "../agent/agent-runtime-config.js";
 import { resolvePrimaryChatSessionId } from "../agent/master-chat-session.js";
-import { getHumanLikeMemoryService } from "./human-like-memory-service.js";
-import { getAgenticMemoryRuntime, getMemoryComponents } from "../agentic-memory/index.js";
+import { getMemoryComponents } from "../agentic-memory/index.js";
 import { actorIdVariants } from "../agentic-memory/actor-key.js";
 import { getMemorySuppressionStore } from "../agentic-memory/memory-suppression.js";
-import { getMemoryReinforcementStore } from "../agentic-memory/memory-reinforcement.js";
-import { getDailyDigestService } from "./daily-digest-service.js";
 import { getShortTermMemoryGatewayService } from "./short-term-memory-gateway.js";
 import { getConversationTimelineService } from "./conversation-timeline.js";
-import { getGlobalMemoryInventory } from "../brain/memory-inventory.js";
 import { clearActorTranscript } from "./wal-transcript.js";
 import { getMemoryConsolidationService } from "./memory-consolidation-service.js";
 import { getMemoryLifecycleService } from "../agentic-memory/memory-lifecycle-controller.js";
 import { getMemoryLifecycleOpStore } from "../agentic-memory/memory-lifecycle-ops.js";
-import { listActorIndex } from "../agentic-memory/memory-forget-closure.js";
 
 export type ClearAllMemoryResult = {
   chat: boolean;
@@ -23,7 +18,6 @@ export type ClearAllMemoryResult = {
   humanMemoryNodes: number;
   structuredMemory: boolean;
   agenticMemory: number;
-  dailyDigest: number;
   shortTermSessions: number;
   /** Read barriers are installed, but physical index deletion needs retry. */
   indexCleanupPending: boolean;
@@ -32,6 +26,10 @@ export type ClearAllMemoryResult = {
 /**
  * 清空某 actor 的全部聊天记录与 Agent 记忆（所有记忆来源，含内存态）。
  * HTTP 路由与 WS chat.clear_history 共用，保证两条清理路径行为一致。
+ *
+ * 2026-12-27：Mem0 时代第二套索引（native-index / FTS / 账本 / 溯源 / 桥接 / 强化侧表）
+ * 已退役，长期记忆只清唯一权威 memory-primary（L0~L3 + 投影 + outbox）与
+ * 结构化事实库 / 理解库 / 生活模型 / 抑制闸门。
  */
 export async function clearAllMemoryForActor(
   actorId: string,
@@ -74,52 +72,13 @@ export async function clearAllMemoryForActor(
     );
   }
 
-  // 2. 记忆图谱（HumanLikeMemoryService）
-  const humanMemory = getHumanLikeMemoryService();
-  const nodesCleared = humanMemory
-    ? actorIdVariants(actorId).reduce((sum, v) => sum + humanMemory.clearActorMemory(v), 0)
-    : 0;
-  await humanMemory?.flushPersistence();
+  // 2. 旧记忆图谱（海马体）已拆除，无图节点需要清理
+  const nodesCleared = 0;
 
   // 3. 结构化记忆（agent-memory-sync）——任一形式清成功即视为已清
   const syncCleared = actorIdVariants(actorId).reduce(
     (cleared, v) => deps.agentMemorySyncService.clearActor(v) || cleared,
     false,
-  );
-
-  // 4. 长期语义索引（内置 SQLite native-index.db；Mem0 已下线）：按 actorIdVariants
-  //    逐形式扫（写入键历史上两种形式并存）再按 metadata.actorId 过滤删。
-  let indexCleared = 0;
-  let indexDeleteFailed = false;
-  const indexRuntime = getAgenticMemoryRuntime();
-  if (indexRuntime?.memory) {
-    try {
-      type IndexRecord = { id: string; metadata?: { actorId?: string } };
-      for (const variant of actorIdVariants(actorId)) {
-        const allResult: IndexRecord[] = await listActorIndex(indexRuntime.memory, variant);
-        const toDelete = allResult.filter(
-          (m) => !m.metadata?.actorId || variants.includes(m.metadata.actorId),
-        );
-        for (const m of toDelete) {
-          try {
-            await indexRuntime.memory.delete(m.id, variant);
-            indexCleared++;
-          } catch (err) {
-            indexDeleteFailed = true;
-            console.warn(`[memory-clear] index delete remains pending id=${m.id}:`, err);
-          }
-        }
-      }
-    } catch (e) {
-      indexDeleteFailed = true;
-      console.warn("[memory-clear] clear memory index failed:", e instanceof Error ? e.message : e);
-    }
-  }
-
-  // 5. 当日摘要（daily-digest，每轮会被 getRelevantPromptDigest 注入）
-  const digestCleared = actorIdVariants(actorId).reduce(
-    (sum, v) => sum + getDailyDigestService().clearActorDigests(v),
-    0,
   );
 
   // 6. 短期任务栈 + 情景记忆（STM）
@@ -133,55 +92,32 @@ export async function clearAllMemoryForActor(
     getConversationTimelineService()?.clearActor(variant);
   }
 
-  // 8. 失效记忆目录缓存（MemoryInventory 60s TTL，避免旧缓存残留）
-  const inventory = getGlobalMemoryInventory();
-  if (inventory?.invalidate) {
-    for (const variant of actorIdVariants(actorId)) {
-      inventory.invalidate(variant);
-    }
-  }
-
-  // 9. agentic-memory 级联清理（P0-2 隐私闭环）：语义账本 / 承诺草稿板 /
-  //    溯源依赖图 / bridge_links / 用户理解档案 / 结构化事实库 / FTS 词面索引
-  //    ——此前清空 actor 后这些表的数据会残留。
-  //    按 actorIdVariants 逐形式 purge：ledger/provenance/bridge 等历史行两种
-  //    形式并存（journal 目录名下划线形写穿），单形式 purge 会漏（2026-10-04）。
+  // 9. 显式记忆存储级联清理：结构化事实库 / 用户理解库 / 生活模型 /
+  //    独立事实主库（memory-primary：L0 事件 / L1 事实 / L2 情景 / L3 关系 /
+  //    投影 / outbox 全清）/ 遗忘抑制闸门 / 生命周期回执。
   const components = getMemoryComponents();
-  let ledgerCleared = 0;
-  let provenanceCleared = 0;
-  let bridgeLinksCleared = 0;
   let understandingCleared = 0;
   let factsCleared = 0;
-  let ftsCleared = 0;
-  let reinforcementCleared = 0;
   let lifeModelCleared = 0;
   let primaryCleared = 0;
   for (const variant of actorIdVariants(actorId)) {
-    ledgerCleared += components.ledger?.purgeActor(variant) ?? 0;
-    provenanceCleared += components.provenance?.purgeActor(variant) ?? 0;
-    // Preserve cleanup linkage if the external index is unavailable.
-    if (!indexDeleteFailed) bridgeLinksCleared += components.bridge?.purgeActor(variant) ?? 0;
     understandingCleared += components.understandingStore?.purgeActor(variant) ?? 0;
     factsCleared += components.factStore?.purgeActor(variant) ?? 0;
-    ftsCleared += components.fts?.purgeActor(variant) ?? 0;
     // 生活模型（实体/关系/轨迹/图式/信念/经历）：级联清空，隐私闭环覆盖新表
     lifeModelCleared += components.lifeModel?.purgeActor(variant) ?? 0;
-    // 召回强化/归档侧表行（含两阶段遗忘的 archived 行）：索引记录上面第 4 步已删，
-    // 侧表行不回收会变成孤儿且归档量统计失真。
-    reinforcementCleared += getMemoryReinforcementStore()?.purgeActor(variant) ?? 0;
-    // 独立事实主库（memory-primary，唯一权威源）：L0 事件/L1 事实/L2 情景/L3 关系/投影/outbox 全清。
-    // 2026-12-23 修复：此前清空记忆漏了主库，Prompt 主库上下文与 FTS/向量会残留该用户记忆。
+    // 独立事实主库（memory-primary，唯一权威源）：L0~L3 + 投影 + outbox 全清
     if (components.primary) {
+      const stats = components.primary.getStats(variant) as { factsActive?: number; episodesActive?: number } | null;
+      primaryCleared += Number(stats?.factsActive ?? 0) + Number(stats?.episodesActive ?? 0);
       components.primary.purgeActor(variant);
-      primaryCleared += 1;
     }
     getMemorySuppressionStore()?.purgeActor(variant);
     getMemoryLifecycleOpStore().purgeActor(variant);
   }
-  if (ledgerCleared + provenanceCleared + bridgeLinksCleared + understandingCleared + factsCleared + ftsCleared + reinforcementCleared + lifeModelCleared + primaryCleared > 0) {
+  if (understandingCleared + factsCleared + lifeModelCleared + primaryCleared > 0) {
     console.info(
-      `[memory-clear] agentic-memory 级联清理：ledger=${ledgerCleared} ` +
-        `provenance=${provenanceCleared} bridgeLinks=${bridgeLinksCleared} understanding=${understandingCleared} facts=${factsCleared} fts=${ftsCleared} reinforcement=${reinforcementCleared} lifeModel=${lifeModelCleared} primary=${primaryCleared}`,
+      `[memory-clear] 记忆存储级联清理：primary=${primaryCleared} facts=${factsCleared} ` +
+        `understanding=${understandingCleared} lifeModel=${lifeModelCleared}`,
     );
   }
 
@@ -203,10 +139,9 @@ export async function clearAllMemoryForActor(
     primarySessionId,
     humanMemoryNodes: nodesCleared,
     structuredMemory: syncCleared,
-    agenticMemory: indexCleared,
-    dailyDigest: digestCleared,
+    agenticMemory: primaryCleared,
     shortTermSessions: stmCleared,
-    indexCleanupPending: indexDeleteFailed,
+    indexCleanupPending: false,
   };
   } finally {
     for (const variant of variants) {

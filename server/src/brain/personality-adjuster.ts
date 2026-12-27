@@ -16,7 +16,6 @@
  */
 
 import type { PersonalityCore } from "./types.js";
-import { DEFAULT_PERSONALITY_CORE } from "./memory-cortex.js";
 import type {
   PersonalizationRelationshipState,
   PersonalizationStyleProfileState,

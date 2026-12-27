@@ -140,9 +140,9 @@ test("B4 集成：KV memory_summary 不再有注入读路径（槽位读路径 2
   assert.ok(DIRTY_SUMMARY.length > 0);
 });
 
-/* ── C. 启动治愈：存量脏行在加载时清掉并落盘 ─────────────────── */
+/* ── C. 启动清理：旧摘要/回顾槽位整体退役并从磁盘删除 ─────────────── */
 
-test("C1 AgentMemorySyncService 启动时清理存量污染行并写回", async () => {
+test("C1 AgentMemorySyncService 启动时删除旧摘要槽位及其污染行并写回", async () => {
   const { mkdtempSync, writeFileSync, readFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
@@ -159,7 +159,9 @@ test("C1 AgentMemorySyncService 启动时清理存量污染行并写回", async 
           entries: {
             memory_summary: DIRTY_SUMMARY,
             session_recap: "[11:15] Agent: 提醒已经设好了，一分钟后就会提醒你：该睡觉啦",
+            memory_summary_forgotten: "- 旧污染摘要",
             memory_facts: "[2026-10-20T17:03:29.869Z] [topic:profile] 用户已婚",
+            agent_name: "小北",
           },
         },
       },
@@ -169,21 +171,17 @@ test("C1 AgentMemorySyncService 启动时清理存量污染行并写回", async 
 
   const svc = new AgentMemorySyncService(file);
   await svc.load();
-  const snap = svc.getSnapshot("u-1", ["memory_summary", "session_recap", "memory_facts"]);
-  const summary = String(snap.entries.memory_summary ?? "");
-  assert.ok(!summary.includes("该睡觉啦"), `启动治愈后仍残留逐字对话：\n${summary}`);
-  assert.ok(!summary.includes("RENDER_HINT"), "协议残留应清除");
-  assert.ok(summary.includes("用户已婚，妻子是刘浩存"), "事实行必须保留");
-  assert.equal(String(snap.entries.session_recap ?? ""), "", "全是污染行时应清空");
-  // 2026-12-01 槽位退役：memory_facts 已被 forbidWrites + 启动期物理删除，
-  // 事实只存在 structured_facts。旧断言「memory_facts 仍含用户已婚」与退役
-  // 策略直接冲突，改为断言它确实被清掉。
-  assert.equal(snap.entries.memory_facts, undefined, "退役槽位 memory_facts 应被物理清理");
+  const snap = svc.getSnapshot("u-1", ["memory_summary", "session_recap", "memory_summary_forgotten", "memory_facts", "agent_name"]);
+  for (const key of ["memory_summary", "session_recap", "memory_summary_forgotten", "memory_facts"]) {
+    assert.equal(snap.entries[key], undefined, `${key} 应随退役槽位整体删除`);
+  }
+  assert.equal(snap.entries.agent_name, "小北", "仍在用的键保留");
+  assert.ok(snap.revision > 3, "发生过清理的会话应推进 revision");
 
   await svc.flush();
   const onDisk = readFileSync(file, "utf8");
-  assert.ok(!onDisk.includes("该睡觉啦"), "治愈结果必须落盘（否则重启又回来）");
-  assert.ok(snap.revision > 3, "发生过修复的会话应推进 revision");
+  assert.ok(!onDisk.includes("该睡觉啦"), "污染行必须从磁盘删除（否则重启又回来）");
+  assert.ok(!onDisk.includes("RENDER_HINT"), "协议残留必须删除");
 });
 
 /* ── D. 客户端同步通道（daily-chat-sync → KV session_recap）────────── */

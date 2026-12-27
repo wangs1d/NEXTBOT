@@ -541,14 +541,13 @@ export function getDefaultProfileConsolidator(): (
   if (!defaultConsolidator) {
     defaultConsolidator = async (actorId) => {
       const { createUserProfileAggregator } = await import("../brain/user-profile-aggregator.js");
-      const { getAgenticMemoryRuntime } = await import("../agentic-memory/index.js");
+      const { publishUnifiedSideChannels } = await import("../agentic-memory/unified-side-channels.js");
       const agg = createUserProfileAggregator();
-      const ingest = getAgenticMemoryRuntime()?.ingest ?? null;
       return consolidateProfileFromWal(actorId, {
         readProfile: () => agg.readProfile(actorId),
         applyOps: (ops) => agg.applyProfileOpsFromUnified(actorId, ops),
         applySideChannels: async (extraction) => {
-          await ingest?.publishUnifiedSideChannels({
+          await publishUnifiedSideChannels({
             actorId,
             sourceId: "profile:nightly_batch",
             highSignal: false,

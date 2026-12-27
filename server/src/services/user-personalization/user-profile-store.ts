@@ -10,6 +10,11 @@ function sanitizeActorId(actorId: string): string {
   return s.replace(/[^a-zA-Z0-9._-]/g, "_") || "default";
 }
 
+/** 画像目录名（actorId 的落盘名）；供存量迁移把目录反查回真实 actorId。 */
+export function profileDirNameForActor(actorId: string): string {
+  return sanitizeActorId(actorId);
+}
+
 /** 默认模板自带的样板行（这些行不算「真实事实」） */
 const TEMPLATE_BOILERPLATE_LINES = new Set([
   "（待了解：称呼、所在地、职业等）",
@@ -347,7 +352,42 @@ export class UserProfileStore {
     return join(this.baseDir, sanitizeActorId(actorId), PROFILE_FILENAME);
   }
 
+  private async readPrimaryProjection(
+    actorId: string,
+    opts: { forWrite?: boolean } = {},
+  ): Promise<{ markdown: string; primary: import("../../memory-primary/service.js").MemoryPrimaryService } | null> {
+    try {
+      const { getMemoryComponents } = await import("../../agentic-memory/index.js");
+      const { renderUserProfileMarkdown } = await import("../../memory-primary/profile-view.js");
+      // 只认已装配进 MemoryComponents 的权威主库，避免测试/未启用主库时
+      // 懒创建一份指向默认路径的第二实例。
+      const primary = getMemoryComponents().primary;
+      if (!primary) return null;
+      const hasFacts = primary.listFacts(actorId, { status: "all", limit: 1 }).length > 0;
+      const hasEpisodes = primary.listEpisodes(actorId, { includeExpired: true }).length > 0;
+      if (hasFacts || hasEpisodes) {
+        return { markdown: renderUserProfileMarkdown(primary, actorId), primary };
+      }
+      if (!opts.forWrite) return null;
+      // 该 actor 尚无任何主库内容：若旧 markdown 有存量画像，写操作时以旧文本为基线
+      // 做一次 diff 迁入主库，随后删除旧文件，之后只读主库投影。
+      const path = this.profilePath(actorId);
+      try {
+        const raw = (await readFile(path, "utf8")).trim();
+        if (raw) return { markdown: raw, primary };
+      } catch {
+        /* 无存量文件 */
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   async read(actorId: string): Promise<string> {
+    // 单一事实源：主库有该 actor 的事实后，画像只读主库投影（不再读旧 markdown 文件）
+    const projected = await this.readPrimaryProjection(actorId);
+    if (projected) return projected.markdown;
     const path = this.profilePath(actorId);
     try {
       const raw = await readFile(path, "utf8");
@@ -360,11 +400,24 @@ export class UserProfileStore {
   }
 
   async write(actorId: string, content: string): Promise<void> {
-    const path = this.profilePath(actorId);
-    // 所有写入方共用同一不变式：落盘前过确定性净噪器（噪声行清掉、
-    // 已有真实行时清占位行）+ 压缩器（同字段 latest-wins / 同句去重 / 分段限行），
-    // 避免"同一句话被追加几十遍"把画像撑成流水账。
+    const projected = await this.readPrimaryProjection(actorId, { forWrite: true });
+    if (projected) {
+      // 主库为唯一事实源：画像编辑不写 markdown 文件，按行级 diff 直接写主库；
+      // 旧的 USER_PROFILE.md 若作为迁移基线存在，迁移后即删除，不再保留第二份。
+      // 关键：主库投影内容不再过 legacy sanitize/compact（它会按同 label latest-wins
+      // 压缩多值事实、把原句当噪声删掉，再被 diff 误判成用户删除而从主库遗忘）。
+      const { applyProfileMarkdownDiff } = await import("../../memory-primary/profile-view.js");
+      applyProfileMarkdownDiff(projected.primary, actorId, projected.markdown, `${content.trim()}\n`);
+      try {
+        await rm(this.profilePath(actorId), { force: true });
+      } catch {
+        /* 清缓存失败不影响主库写入 */
+      }
+      return;
+    }
+    // 所有写入方共用同一不变式：落盘/落库前过确定性净噪器 + 压缩器
     const clean = compactProfileMarkdown(sanitizeProfileMarkdown(content.trim())).trim();
+    const path = this.profilePath(actorId);
     await writeTextAtomic(path, `${clean}\n`);
   }
 

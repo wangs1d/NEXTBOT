@@ -54,33 +54,25 @@ import type { PlaceCoord, ProfileEntityRef } from "../services/user-personalizat
 import { createHash } from "node:crypto";
 
 import { createNarrativeMemoryPort, type NarrativeMemoryPort } from "../services/narrative-memory-port.js";
-import { initMemoryManagerService, getMemoryManagerService } from "../services/memory-manager-service.js";
-import { initHumanLikeMemoryService } from "../services/human-like-memory-service.js";
-import { getAgenticMemoryRuntime, registerMemoryComponents } from "../agentic-memory/index.js";
+import { registerMemoryComponents } from "../agentic-memory/index.js";
+import { addUnifiedSideChannelHandler } from "../agentic-memory/unified-side-channels.js";
 import { embedTexts, resolveEmbeddingEndpoint } from "../services/openai-embedding-client.js";
 import {
   ensureLocalRerankerEndpoint,
   warmLocalReranker,
 } from "../tools/tool-search/local-reranker/local-reranker-endpoint.js";
-import { createMemoryBridgeIfEnabled } from "../agentic-memory/memory-bridge-service.js";
-import { createAgenticLedgerIfEnabled } from "../agentic-memory/ledger.js";
-import { createProvenanceIfEnabled } from "../agentic-memory/provenance.js";
-import {
-  createUserUnderstandingStoreIfEnabled,
-} from "../agentic-memory/user-understanding-store.js";
 import {
   canonicalFactField,
-  createStructuredFactStoreIfEnabled,
   isProfileField,
-  isTailCategory,
-  tailKindOf,
 } from "../agentic-memory/structured-fact-store.js";
-import { LifeModelStore } from "../agentic-memory/life-model-store.js";
+import {
+  createPrimaryFactFacade,
+  createPrimaryUnderstandingFacade,
+} from "../memory-primary/legacy-store-facades.js";
 import {
   reconcileProfileFactsForActors,
   reconcileProfileFactsRuntime,
 } from "../services/user-personalization/profile-fact-authority-runtime.js";
-import { createMemoryFtsStoreIfEnabled } from "../agentic-memory/fts-store.js";
 import { getMemoryLifecycleService, retryPendingMemoryLifecycleOperations, registerMemoryLifecycleExecutor, startMemoryLifecycleRetryWorker } from "../agentic-memory/memory-lifecycle-controller.js";
 import { attachProactiveMemoryLifecycle } from "../proactivity/memory-lifecycle-bridge.js";
 import { readProactiveMemories, readIdeaMemories, proactiveMemoryRevision, isProactiveEvidenceAllowed } from "../proactivity/memory-context.js";
@@ -91,7 +83,6 @@ import {
   migrateAppendSlotsFromKv,
   type LegacySlotKv,
 } from "../agentic-memory/append-slot-kv.js";
-import { startEvalActorTtlSweeper } from "../agentic-memory/eval-actor-purge.js";
 import { openAgenticSqlite } from "../agentic-memory/sqlite-store.js";
 import { initMemorySuppressionStore } from "../agentic-memory/memory-suppression.js";
 import { getMemoryHealthSnapshot } from "../agentic-memory/health.js";
@@ -117,7 +108,6 @@ import {
 } from "../config/location-env.js";
 import { LocationSensor } from "../rhythm/sensors/location-sensor.js";
 import { createProactiveOutreachExecutor } from "../proactivity/proactive-outreach-executor.js";
-import { getDailyDigestService } from "../services/daily-digest-service.js";
 import { getShortTermMemoryConfig } from "../services/short-term-memory-config.js";
 import { initShortTermMemoryGatewayService } from "../services/short-term-memory-gateway.js";
 import { initDailyJournalService, getDailyJournalService } from "../services/daily-journal-service.js";
@@ -417,56 +407,14 @@ import {
 } from "../services/schedule-ws-notify.js";
 import {
   BrainCenter,
-  CapabilityCortex,
   AwarenessCortex,
   ProactionCortex,
-  SensoryCortex,
-  MemoryCortex,
-  SynapseBus,
   LimbicCortex,
-  PlannerCortex,
-  BrainStem,
   Cerebellum,
-  RuleRouter,
-  ActionExecutor,
-  DecisionHub,
-  WorkingMemoryCortex,
-  TaskSwitchingCortex,
-  ContextCortex,
-  ToolPlanningCortex,
-  OnlineLearningCortex,
-  EmotionModulator,
   type BrainSignalInput,
   type BrainDecision,
-  type BrainDecisionAction,
-  type CognitiveEngine,
-  type CognitiveInput,
-  type CognitiveContext,
-  type EndToEndDecisionMaker,
   type MemoryCortexLike,
   type RecentConversationProvider,
-  type DelegateJudge,
-  createCognitiveEngineFromEnv,
-  createDefaultEndToEndDecisionMaker,
-  createDefaultDelegateJudge,
-  createWorldModelFromEnv,
-  getTransitionStore,
-  // 记忆认知架构升级（Phase 4）：7 个子模块
-  MemoryAssociativeGraph,
-  MemoryMetacognitionBridge,
-  MemoryForgettingController,
-  MemorySchemaFormation,
-  MemorySalienceFilter,
-  MemoryExperienceLearningLoop,
-  // 推理引擎（多线索交叉推理）
-  MemoryInferenceEngine,
-  // 4 项仿人推理能力扩展：规则自学习 + 类比迁移 + 情感调制 + 无意识触发
-  RuleLearner,
-  AnalogyMigrator,
-  InferenceEmotionModulator,
-  BrainStemAutoInferer,
-  // LLM 规则归纳器：让 LLM 从历史记忆中归纳因果规则（仅参与"学规则"）
-  LLMRuleInducer,
 } from "../brain/index.js";
 import {
   BodyCenter,
@@ -483,9 +431,6 @@ import { Eye } from "../body/eye.js";
 import { SemanticAwarenessInferrerImpl } from "../brain/semantic-awareness-inferrer.js";
 // 记忆模块整体优化：画像聚合 / 查询扩展 / 隐式反馈 / 记忆目录
 import { createUserProfileAggregator } from "../brain/user-profile-aggregator.js";
-import { RecallQueryExpander } from "../brain/memory-query-expander.js";
-import { MemoryImplicitFeedbackDetector } from "../brain/memory-implicit-feedback.js";
-import { MemoryInventory, setGlobalMemoryInventory } from "../brain/memory-inventory.js";
 import {
   ConversationTimelineService,
   setConversationTimelineService,
@@ -844,10 +789,21 @@ export async function createAppServices(
   // 出口策略：花钱/不可逆动作必须有用户侧能力授权，其余放行并审计。
   // 凭证保险箱：真实密钥只在宿主侧注入，模型上下文只出现 `$cred:connector:name`。
   const securityDataDir = join(getDataDir(), "security");
-  const egressPolicy = new EgressPolicyService({
-    grantsPath: join(securityDataDir, "capabilities.json"),
-    auditPath: join(securityDataDir, "egress-audit.ndjson"),
-  });
+  // 出口确认 → 注意力面板/确认卡的晚绑定钩子（attentionStore/reachRouter 在本函数后段才创建）
+  let onEgressPendingCreated: ((pending: import("../security/egress-policy.js").PendingEgressApproval) => void) | null = null;
+  let onEgressPendingClosed: ((approvalId: string, note: string) => void) | null = null;
+  const egressPolicy = new EgressPolicyService(
+    {
+      grantsPath: join(securityDataDir, "capabilities.json"),
+      auditPath: join(securityDataDir, "egress-audit.ndjson"),
+      pendingPath: join(securityDataDir, "pending-approvals.json"),
+    },
+    undefined,
+    {
+      onPendingCreated: (pending) => onEgressPendingCreated?.(pending),
+      onPendingClosed: (approvalId, note) => onEgressPendingClosed?.(approvalId, note),
+    },
+  );
   let credentialBroker: CredentialBroker | null = null;
   try {
     credentialBroker = new CredentialBroker({ dataDir: securityDataDir });
@@ -1273,7 +1229,6 @@ export async function createAppServices(
       } catch (err) {
         app.log.warn({ err, actorId }, "[ShoppingCompare] 比价结果卡留底失败（忽略）");
       }
-      const bus = synapseBus;
       const payload = {
         type: "agent.shopping_auto_ready",
         payload: {
@@ -1284,12 +1239,7 @@ export async function createAppServices(
           ...(typeof shoppingOrder === "number" ? { order: shoppingOrder } : {}),
         },
       };
-      if (bus) {
-        void bus.sendToUser(actorId, payload);
-      } else {
-        // 总线尚未装配（启动早期）：直推 WS 兜底，不丢结果
-        wsConnectionRegistry.trySend(actorId, JSON.stringify(payload));
-      }
+      wsConnectionRegistry.trySend(actorId, JSON.stringify(payload));
       console.log(`[ShoppingCompare] 登录自动闭环：已向 ${actorId} 推送比价结果卡`);
     },
   });
@@ -2016,42 +1966,86 @@ export async function createAppServices(
   }
   void ensureLocalRerankerEndpoint().then((endpoint) => endpoint ? warmLocalReranker() : false);
 
-  const agenticMemoryRuntime = getAgenticMemoryRuntime();
-  // 两个内存服务初始化相互独立（narrative 装配只依赖 humanLikeMemory），并行加载。
   // DailyJournal：当日对话日志（白天写入 + 当天词法检索 + 夜晚固化数据源）。
-  const [humanLikeMemory, shortTermMemoryGateway] = await Promise.all([
-    initHumanLikeMemoryService(),
-    initShortTermMemoryGatewayService(),
-  ]);
+  const shortTermMemoryGateway = await initShortTermMemoryGatewayService();
   initDailyJournalService();
 
-  // 启动时统一向量空间：缺向量 / 维度与当前 embedding 端点不一致的节点全部重算。
-  // 召回侧不再用关键词集合冒充向量，因此这一步是语义召回可用的前提。
-  void humanLikeMemory
-    .backfillNodeVectors()
-    .then((r) => {
-      if (r.embedded > 0 || r.failed > 0) {
-        console.log(
-          `[memory-backfill] 向量回填完成: 扫描 ${r.scanned}，回填 ${r.embedded}，失败 ${r.failed}`,
-        );
+
+  // 2026-12-27：完全统一写入/召回——生产环境不再实例化旧 structured_facts /
+// user_understanding / life_model 存储；下方 primary 初始化后注册只读兼容门面，
+// 所有旧接口调用都落到 memory-primary 唯一权威源。
+  let structuredFactStore: import("../agentic-memory/structured-fact-store.js").StructuredFactStore | null = null;
+  let userUnderstandingStore: import("../agentic-memory/user-understanding-store.js").UserUnderstandingStore | null = null;
+
+  // 首要初始化 memory-primary，随后把旧 API 门面绑定到主库。
+  // ─── 独立事实主库（memory-primary，2026-12-23）───
+  // L0 证据事件 / L1 事实（唯一权威源）/ L2 情景 / L3 关系投影，全部按 actor 隔离。
+  // 首次启动且主库为空时，自动从旧 structured_facts / life_episodes / hm_nodes 幂等迁移。
+  let primaryMemoryService: import("../memory-primary/index.js").MemoryPrimaryService | null = null;
+  try {
+    const { getMemoryPrimaryService, isMemoryPrimaryEnabled, resolvePrimaryMemoryDbPath } =
+      await import("../memory-primary/index.js");
+    if (isMemoryPrimaryEnabled()) {
+      primaryMemoryService = getMemoryPrimaryService();
+      // 2026-12-27 完全统一：旧库数据已迁入主库并清理旧文件，启动期不再做旧库自动迁移。
+      const stats = primaryMemoryService.getStats();
+      console.info(
+        `[memory-primary] 已启用 db=${resolvePrimaryMemoryDbPath()} ` +
+          `facts(active=${stats.factsActive},superseded=${stats.factsSuperseded}) episodes=${stats.episodesActive} vectors=${stats.vectors}`,
+      );
+      // 启动幂等补证据：为历史迁移/早期写入但缺证据行的 active 事实补建带来源说明的 L0 与证据行
+      try {
+        const repairedEvidence = primaryMemoryService.repairAllMissingEvidence();
+        if (repairedEvidence > 0) {
+          console.info(`[memory-primary] 启动补证据完成：补建 ${repairedEvidence} 条事实证据链`);
+        }
+      } catch (err) {
+        console.warn("[memory-primary] 启动补证据失败（忽略，不影响启动）:", err instanceof Error ? err.message : err);
       }
-    })
-    .catch((err) => console.error("[memory-backfill] 向量回填异常:", err));
-
-
-  // ─── 方案 A/B/D：agentic-memory 三件套（桥接 / 账本 / 溯源）───
-  // 共用同一 SQLite 文件（AGENT_AGENTIC_MEMORY_DB，缺省 data/agentic_memory/
-  // agentic-memory.db），各建各表；各自 env 开关独立回退，互不阻断。
-  const agenticLedger = createAgenticLedgerIfEnabled();
-  const memoryFtsStore = createMemoryFtsStoreIfEnabled();
-  const provenance = createProvenanceIfEnabled({
-    memory: agenticMemoryRuntime?.memory ?? null,
-    graph: humanLikeMemory,
-    ledger: agenticLedger,
-    fts: memoryFtsStore,
-  });
-  const userUnderstandingStore = createUserUnderstandingStoreIfEnabled();
-  const structuredFactStore = createStructuredFactStoreIfEnabled();
+      // 后台回填向量投影（幂等，只处理 outbox 待办）
+      const vectorTimer = setTimeout(() => {
+        void primaryMemoryService?.flushVectorOutbox(64).then((r) => {
+          if (r.embedded > 0 || r.failed > 0) {
+            console.info(`[memory-primary] 向量回填 embedded=${r.embedded} failed=${r.failed}`);
+          }
+        }).catch(() => {});
+      }, 8_000);
+      vectorTimer.unref();
+      // 周期维护：情景 TTL 归档投影 + 遗忘 30 天后物理清理 + 向量 outbox 补齐
+      backgroundRuntime.schedule({
+        name: "memory-primary-maintenance",
+        owner: "memory",
+        criticality: "normal",
+        intervalMs: 6 * 60 * 60 * 1000,
+        firstDelayMs: 6 * 60 * 60 * 1000,
+        skipWhenBusy: true,
+        timeoutMs: 10 * 60_000,
+        run: async () => {
+          try {
+            const r = primaryMemoryService?.runMaintenance();
+            if (r && (r.archivedEpisodes > 0 || r.purgedForgotten > 0 || r.purgedEvents > 0)) {
+              console.info(
+                `[memory-primary] 维护完成 archivedEpisodes=${r.archivedEpisodes} purgedForgotten=${r.purgedForgotten} purgedEvents=${r.purgedEvents}`,
+              );
+            }
+            await primaryMemoryService?.flushVectorOutbox(64);
+          } catch (err) {
+            console.warn("[memory-primary] 维护失败（忽略）:", err instanceof Error ? err.message : err);
+          }
+        },
+      });
+    }
+  } catch (err) {
+    console.warn("[memory-primary] 初始化失败（降级，不影响旧记忆链路）:", err instanceof Error ? err.message : err);
+    primaryMemoryService = null;
+  }
+  // 2026-12-27：完全统一——旧事实/理解/生活模型存储不再实例化。
+  // 旧接口调用全部改由 memory-primary 门面承接（读写都落到唯一权威源）。
+  if (primaryMemoryService) {
+    structuredFactStore = createPrimaryFactFacade(primaryMemoryService) as unknown as import("../agentic-memory/structured-fact-store.js").StructuredFactStore;
+    userUnderstandingStore = createPrimaryUnderstandingFacade(primaryMemoryService) as unknown as import("../agentic-memory/user-understanding-store.js").UserUnderstandingStore;
+  }
+  const lifeModelStore: import("../agentic-memory/life-model-store.js").LifeModelStore | null = null;
 
   // ─── 重要日子：Hook → Outbox → Worker 主链路 + 低频对账（2026-12-25 后台架构统一 P0）───
   // 主链路：用户消息入口 / 统一抽取 / 账本写入 / 结构化事实 四个 Hook 同步入箱，
@@ -2060,7 +2054,6 @@ export async function createAppServices(
   // 由 BackgroundRuntime 统一注册：启动 12s 后跑一次，之后每小时一次（env 可调）。
   const importantDateScanService = new ImportantDateScanService({
     importantDateService,
-    ledger: agenticLedger,
     factStore: structuredFactStore ?? null,
     extraActorIds: () => agentMemorySyncService.listSessionIds(),
   });
@@ -2113,103 +2106,10 @@ export async function createAppServices(
     backgroundRuntime.cancel("important-date-reconcile");
     setActiveDomainEventOutbox(null);
   });
-  // ─── 独立事实主库（memory-primary，2026-12-23）───
-  // L0 证据事件 / L1 事实（唯一权威源）/ L2 情景 / L3 关系投影，全部按 actor 隔离。
-  // 首次启动且主库为空时，自动从旧 structured_facts / life_episodes / hm_nodes 幂等迁移。
-  let primaryMemoryService: import("../memory-primary/index.js").MemoryPrimaryService | null = null;
-  try {
-    const { getMemoryPrimaryService, isMemoryPrimaryEnabled, migrateLegacyMemory, resolvePrimaryMemoryDbPath } =
-      await import("../memory-primary/index.js");
-    if (isMemoryPrimaryEnabled()) {
-      primaryMemoryService = getMemoryPrimaryService();
-      const stats = primaryMemoryService.getStats();
-      if (stats.factsActive + stats.factsSuperseded + stats.episodesActive === 0) {
-        const { getAgenticMemoryDir } = await import("../agentic-memory/env.js");
-        const report = migrateLegacyMemory(primaryMemoryService, {
-          legacyAgenticDbPath: process.env.AGENT_AGENTIC_MEMORY_DB?.trim() || join(getAgenticMemoryDir(), "agentic-memory.db"),
-          legacyHumanDbPath: process.env.AGENT_HUMAN_MEMORY_DB?.trim() || join(process.cwd(), "data", "human-memory.sqlite"),
-        });
-        console.info(
-          `[memory-primary] 旧库迁移完成 db=${resolvePrimaryMemoryDbPath()} ` +
-            `facts(active=${report.legacy.structuredFacts.migratedActive},history=${report.legacy.structuredFacts.migratedHistory},superseded=${report.legacy.structuredFacts.markedSuperseded}) ` +
-            `episodes=${report.legacy.episodes.migrated} hmNodes=${report.legacy.hmNodes.migrated} ` +
-            `skipped(synthetic=${report.legacy.structuredFacts.syntheticSkipped + report.legacy.episodes.syntheticSkipped + report.legacy.hmNodes.syntheticSkipped},junk=${report.legacy.hmNodes.junkSkipped})`,
-        );
-      } else {
-        console.info(
-          `[memory-primary] 已启用 db=${resolvePrimaryMemoryDbPath()} ` +
-            `facts(active=${stats.factsActive},superseded=${stats.factsSuperseded}) episodes=${stats.episodesActive} vectors=${stats.vectors}`,
-        );
-      }
-      // 启动幂等补证据：为历史迁移/早期写入但缺证据行的 active 事实补建带来源说明的 L0 与证据行
-      try {
-        const repairedEvidence = primaryMemoryService.repairAllMissingEvidence();
-        if (repairedEvidence > 0) {
-          console.info(`[memory-primary] 启动补证据完成：补建 ${repairedEvidence} 条事实证据链`);
-        }
-      } catch (err) {
-        console.warn("[memory-primary] 启动补证据失败（忽略，不影响启动）:", err instanceof Error ? err.message : err);
-      }
-      // 后台回填向量投影（幂等，只处理 outbox 待办）
-      const vectorTimer = setTimeout(() => {
-        void primaryMemoryService?.flushVectorOutbox(64).then((r) => {
-          if (r.embedded > 0 || r.failed > 0) {
-            console.info(`[memory-primary] 向量回填 embedded=${r.embedded} failed=${r.failed}`);
-          }
-        }).catch(() => {});
-      }, 8_000);
-      vectorTimer.unref();
-      // 周期维护：情景 TTL 归档投影 + 遗忘 30 天后物理清理 + 向量 outbox 补齐
-      backgroundRuntime.schedule({
-        name: "memory-primary-maintenance",
-        owner: "memory",
-        criticality: "normal",
-        intervalMs: 6 * 60 * 60 * 1000,
-        firstDelayMs: 6 * 60 * 60 * 1000,
-        skipWhenBusy: true,
-        timeoutMs: 10 * 60_000,
-        run: async () => {
-          try {
-            const r = primaryMemoryService?.runMaintenance();
-            if (r && (r.archivedEpisodes > 0 || r.purgedForgotten > 0 || r.purgedEvents > 0)) {
-              console.info(
-                `[memory-primary] 维护完成 archivedEpisodes=${r.archivedEpisodes} purgedForgotten=${r.purgedForgotten} purgedEvents=${r.purgedEvents}`,
-              );
-            }
-            await primaryMemoryService?.flushVectorOutbox(64);
-          } catch (err) {
-            console.warn("[memory-primary] 维护失败（忽略）:", err instanceof Error ? err.message : err);
-          }
-        },
-      });
-    }
-  } catch (err) {
-    console.warn("[memory-primary] 初始化失败（降级，不影响旧记忆链路）:", err instanceof Error ? err.message : err);
-    primaryMemoryService = null;
-  }
-  // 用户生活模型（Life Model，2026-10-20）：记忆四层金字塔第 ④ 层——把散在
-  // 结构化事实 / 图式 / 经验学习 / 关系图谱里的产出收敛为「实体-关系-时间」模型。
-  // 与其余 agentic-memory 表共用同一 SQLite（隐私级联天然覆盖）；初始化失败降级 null。
-  let lifeModelStore: LifeModelStore | null = null;
-  try {
-    lifeModelStore = new LifeModelStore();
-  } catch (err) {
-    console.warn("[life-model] 初始化失败（降级，生活模型不可用）:", err);
-  }
   // 事实写后副作用（单一出口）：
   //   · 非 user 主体 → 物化 life_entities（零新增调用）；
   //   · 长尾事实 → 认知图节点，让联想扩散的种子/激活目标覆盖到偏好与自称。
   // Durable fact projections are wired below, after profile dependencies exist.
-  // FTS 关键词第三路（混合检索 P0）：与四件套共用同一 SQLite 文件，
-  // 作为 bridge 融合召回的 BM25 rank 来源；关闭/初始化失败返回 null（无害降级）。
-  const memoryBridge = createMemoryBridgeIfEnabled({
-    memory: agenticMemoryRuntime?.memory ?? null,
-    graph: humanLikeMemory,
-    ingest: agenticMemoryRuntime?.ingest ?? null,
-    retrieval: agenticMemoryRuntime?.retrieval ?? null,
-    fts: memoryFtsStore,
-  });
-
   // 档案字段单一权威源（2026-10-09）：结构化事实库是「称呼/职业/居住地…」的
   // 唯一权威。字段值变更后，去抖收敛 USER_PROFILE.md 与 KV 槽位里的副本到权威值，
   // 保证客户端 / 画像 / prompt 三处读到的永远同一份（此前各自独立写导致漂移）。
@@ -2250,46 +2150,18 @@ export async function createAppServices(
       : reconcileProfileFactsRuntime(actorId, agentMemorySyncService, forgottenFields);
   };
   registerMemoryLifecycleExecutor("forget:profile", async (_action, plan) => {
-    const closure = plan.results?.["resolve:closure"] as { factFields?: string[] } | undefined;
-    const forgotten = (closure?.factFields ?? []).filter((field) => !structuredFactStore?.getFact(plan.actorId, field));
+    const factsResult = plan.results?.["forget:facts"] as { fields?: string[] } | undefined;
+    const forgotten = (factsResult?.fields ?? []).filter((field) => !structuredFactStore?.getFact(plan.actorId, field));
     await reconcileFactProfile(plan.actorId, forgotten);
     return { reconciled: true, limitation: "Only authoritative fact fields can be rebuilt; unlinked free-form history requires erasure inventory" };
   });
 
-  // Every fact writer shares the authority's transactional outbox. Single owner.
+  // 主库写后副作用（单一出口）：重要日子入箱 + 画像字段收敛，不再有第二套投影 outbox。
   if (structuredFactStore) {
-    const drainFactProjections = async (): Promise<void> => {
-      await structuredFactStore.projections.drain(async ({ id, payload }) => {
-        const { fact } = payload;
-        if (!structuredFactStore.isProjectionCurrent(fact)) return;
-        if (fact.entity !== "user" && lifeModelStore) {
-          lifeModelStore.upsertEntity({ actorId: fact.actorId, kind: "person", canonicalName: fact.entity,
-            seenAt: fact.updatedAt, confidence: 0.6, sourceRef: fact.sourceRef ?? "structured_fact" });
-        }
-        if (isTailCategory(fact.category)) {
-          const report = await humanLikeMemory.linkTailFactNodes(fact.actorId, [{ id: fact.id, value: fact.value,
-            field: fact.field, kind: tailKindOf(fact.category), confidence: fact.confidence, sourceRef: fact.sourceRef }]);
-          if (report.skipped && fact.value.length >= 6) throw new Error("Tail fact projection incomplete");
-          await humanLikeMemory.flushPersistence();
-        }
-        if (fact.entity === "user" && fact.temporal === "current" && isProfileField(fact.field)) {
-          await reconcileFactProfile(fact.actorId);
-          if (!structuredFactStore.isProjectionCurrent(fact)) return;
-          const lifecycle = getMemoryLifecycleService();
-          // Durable handoff, not a nested await on the lifecycle actor lock.
-          // Forget can now drain projections without cyclically waiting on itself.
-          const accepted = lifecycle.enqueue(lifecycle.getRequest(`fact-projection:${id}`) ?? { opId: `fact-projection:${id}`,
-            actorId: fact.actorId, intent: "supersede", reason: "profile_fact_changed",
-            target: { kind: "fact_field", field: fact.field, newValue: fact.value,
-              previousValues: structuredFactStore.getAllValuesForField(fact.actorId, fact.field).filter((value) => value !== fact.value) } });
-          void lifecycle.replay(accepted.opId).catch((error) => console.warn("[memory-outbox] retirement remains pending:", error));
-        }
-      });
-    };
     structuredFactStore.setFactObserver((fact) => {
-      // Hook：结构化事实写入 → 重要日子 Outbox（只做关键词快筛 + 入箱，不阻塞投影）
+      if (!fact) return;
       try {
-        if (fact && /生日|纪念日/.test(`${fact.field} ${fact.value}`)) {
+        if (/生日|纪念日/.test(`${fact.field} ${fact.value}`)) {
           domainEventOutbox.enqueue({
             actorId: fact.actorId,
             kind: IMPORTANT_DATE_EVENT_KINDS.factClaim,
@@ -2300,94 +2172,21 @@ export async function createAppServices(
       } catch (err) {
         console.warn("[important-date] 事实 Hook 入箱失败（忽略）:", err);
       }
-      void drainFactProjections().catch((err) => console.warn("[memory-outbox] dispatch failed:", err));
-    });
-    void import("../services/background-scheduler.js").then(({ backgroundScheduler }) => {
-      backgroundScheduler.schedule({ name: "memory-fact-projections", intervalMs: 10_000,
-        firstDelayMs: 5000, skipWhenBusy: false, run: drainFactProjections });
+      if (fact.entity === "user" && fact.temporal === "current" && isProfileField(fact.field)) {
+        scheduleProfileFactReconcile(fact.actorId);
+      }
     });
   }
 
-  // Mem0 落库钩子（方案 B/D 的统一取数口）：账本落 claim → 溯源登记。
-  agenticMemoryRuntime?.ingest.addWriteHook((event) => {
-    if (!agenticLedger && !provenance && !userUnderstandingStore && !structuredFactStore && !memoryFtsStore) return;
+  // 统一抽取旁路产物分发（2026-12-27）：Mem0 写入钩子退役，改由 unified-side-channels 直接分发。
+  // 这里只负责显式存储：指代映射 / 用户理解 / 结构化事实 / 字段级遗忘。
+  addUnifiedSideChannelHandler((event) => {
+    if (!userUnderstandingStore && !structuredFactStore) return;
     const projectionFailures: unknown[] = [];
     if (!structuredFactStore && ((event.facts?.length ?? 0) + (event.referents?.length ?? 0) > 0)) {
       throw new Error("Structured memory store unavailable");
     }
     if (!userUnderstandingStore && event.understandings?.length) throw new Error("Understanding store unavailable");
-    if (event.results.length > 0) {
-      // FTS 关键词索引（混合检索 P0）：与账本同源取数，同步 SQLite 写（μs 级），
-      // 失败不阻断账本/溯源主链路
-      try {
-        memoryFtsStore?.indexMemories(
-          event.actorId,
-          event.results.map((item) => ({
-            id: item.id,
-            memory: item.memory,
-            metadata: { ...(item.metadata ?? {}), context: event.context },
-          })),
-        );
-      } catch (err) {
-        console.warn("[agentic-memory] FTS 索引钩子失败（忽略）:", err);
-      }
-      const records = agenticLedger
-        ? agenticLedger.appendBatch(
-            event.results.map((item) => ({
-              actorId: event.actorId,
-              claim: item.memory,
-              sourceRef: event.record?.sourceRef ?? event.sourceId,
-              confidence: null,
-              mem0Id: item.id,
-              metadata: {
-                context: event.context,
-                highSignal: event.highSignal,
-                ...(item.metadata ?? {}),
-              },
-            })),
-          )
-        : [];
-      // Hook：账本新增用户断言 → 重要日子 Outbox（用户原话，sourceRef=ledger:<id>）
-      if (records.length) {
-        for (const rec of records) {
-          try {
-            if (/生日|纪念日/.test(rec.claim)) {
-              domainEventOutbox.enqueue({
-                actorId: event.actorId,
-                kind: IMPORTANT_DATE_EVENT_KINDS.ledgerClaim,
-                sourceRef: `ledger:${rec.id}`,
-                payload: { ledgerId: rec.id, claim: rec.claim },
-              });
-            }
-          } catch (err) {
-            console.warn("[important-date] 账本 Hook 入箱失败（忽略）:", err);
-          }
-        }
-      }
-      provenance?.recordDerivations(event.record?.sourceRef ?? event.sourceId, event.actorId, {
-        mem0Ids: event.results.map((item) => item.id),
-        ledgerIds: records.map((r) => r.id),
-      });
-    }
-    // P1-6 纠正闭环：用户否认/更正既有信息 → 旧 claim supersede +
-    // 溯源级联（账本 void、Mem0 删除、认知图 overridden）
-    for (const correction of event.corrections ?? []) {
-      const oldClaims = agenticLedger?.findActiveClaimsByText(event.actorId, correction.oldClaim, 3) ?? [];
-      for (const old of oldClaims) {
-        if (old.id === event.results.find((r) => r.memory === correction.newClaim)?.id) continue;
-        if (provenance) {
-          void provenance
-            .invalidateClaim(old.id, `用户纠正 → ${correction.newClaim}`)
-            .catch(() => {});
-        } else {
-          agenticLedger?.supersede(
-            old.id,
-            `void:correction:${Date.now().toString(36)}`,
-            `用户纠正 → ${correction.newClaim}`,
-          );
-        }
-      }
-    }
     // 角色→人名指代映射（2026-09-13 写时结构化）：落结构化事实库
     // field=指代·role，realtime 轮的代码侧指代消解 O(1) 直查该字段，
     // 不再依赖原文频次挖掘。只记录「用户这么指代」，不断言真实关系。
@@ -2529,41 +2328,6 @@ export async function createAppServices(
     if (projectionFailures.length) throw new AggregateError(projectionFailures, "Authoritative memory projections failed");
   }, { critical: true });
 
-  // ─── P0-3/P2-15：索引删除调和 + 存量 linkage 回填 ───
-  // 索引记录被删（旧生命周期/记忆中心删除）→ 通知 bridge 摘除 linkage + FTS 摘除索引；
-  // 启动后 30s 做一次存量回填（旧记忆没有 linkage/词面索引，同步/召回都扫不到）。
-  agenticMemoryRuntime?.lifecycle.setDeletedNotifier((ids) => {
-    memoryBridge?.handleMem0Deleted(ids);
-    try {
-      memoryFtsStore?.remove(ids);
-    } catch {
-      /* FTS 摘除失败静默（残留行会被下次 upsert/清理回收） */
-    }
-  });
-  // 存量回填默认关闭（2026-11-01 提速）：两条回填都会调用 mem0
-  // `getAll({topK:10000})` 全量拉取（实测单次阻塞事件循环 7.9s、空闲期也有
-  // 0.5~2s 抖动），把整个进程的流式输出/工具回执一起拖慢。长期记忆的正确
-  // 读路径是「按需召回」（cognize 的 recallGate + brain.recall 工具），而不是
-  // 启动期全量重建索引；新写入的记忆仍会在写点实时建索引/linkage。
-  // 需要为历史数据重建时显式设 AGENT_MEMORY_FTS_BACKFILL=1 / AGENT_MEMORY_BRIDGE_BACKFILL=1。
-  if (memoryBridge && process.env.AGENT_MEMORY_BRIDGE_BACKFILL?.trim() === "1") {
-    const backfillTimer = setTimeout(() => {
-      void memoryBridge.backfillLinks().catch(() => {});
-    }, 30_000);
-    backfillTimer.unref();
-  }
-  if (memoryFtsStore && process.env.AGENT_MEMORY_FTS_BACKFILL?.trim() === "1") {
-    const ftsBackfillTimer = setTimeout(() => {
-      // 候选 actor：session 登记 ∪ journal 目录（mem0ai v3 getAll 须按 user_id 过滤）
-      const actorCandidates = new Set<string>(agentMemorySyncService.listSessionIds());
-      for (const id of getDailyJournalService()?.listActorIds?.() ?? []) actorCandidates.add(id);
-      void memoryFtsStore
-        .backfillFromMem0(agenticMemoryRuntime?.memory ?? null, [...actorCandidates])
-        .catch(() => {});
-    }, 30_000);
-    ftsBackfillTimer.unref();
-  }
-
   // 组件注册表：clear-service / prompt-context / health 快照从这里取实例
   // 软抑制存储（"别再提这个"，2026-10-19）：启动期建一次，prompt/召回热路径
   // 只走 peek（不建库），避免在未装配环境里顺手写出库文件。
@@ -2574,15 +2338,12 @@ export async function createAppServices(
   }
 
   registerMemoryComponents({
-    ledger: agenticLedger,
-    provenance,
-    bridge: memoryBridge,
     understandingStore: userUnderstandingStore,
     factStore: structuredFactStore,
-    fts: memoryFtsStore,
     lifeModel: lifeModelStore,
     primary: primaryMemoryService,
   });
+  // 2026-12-27 完全统一：旧画像 USER_PROFILE.md 已迁入主库并删除，启动期不再做旧文件迁移。
 
   // ─── 档案字段单一权威源：启动期一次性收敛（2026-10-09）───
   // 存量用户此前的漂移（画像/KV 里的称呼副本、别名重复行、行内历史注解）在启动后
@@ -2634,24 +2395,22 @@ export async function createAppServices(
         seen.add(value);
         out.push({ subject: f.field, value });
       }
-      const legacy =
-        getNightlyMemoryTaskService()?.getFactStore().getFacts(actorId, { kind: "preference" }) ?? [];
-      for (const f of await legacy) {
-        const value = f.value.trim();
-        if (!value || seen.has(value)) continue;
-        seen.add(value);
-        out.push({ subject: f.subject, value });
-      }
+      try {
+        const primary = primaryMemoryService;
+        for (const f of primary?.listFacts(actorId, { status: "active", limit: 200 }) ?? []) {
+          const tailKind = (f.metadata as Record<string, unknown> | undefined)?.tailKind;
+          if (tailKind !== "preference") continue;
+          const value = f.value.trim();
+          if (!value || seen.has(value)) continue;
+          seen.add(value);
+          out.push({ subject: f.predicate, value });
+        }
+      } catch { /* 主库不可用时仅保留结构化投影来源 */ }
       return out;
     },
   });
 
   const narrativeMemoryCore = createNarrativeMemoryPort({
-    agenticIngest: agenticMemoryRuntime?.ingest ?? null,
-    agenticRetrieval: agenticMemoryRuntime?.retrieval ?? null,
-    compressor: agenticMemoryRuntime?.compressor ?? null,
-    humanLikeMemory,
-    bridge: memoryBridge,
     primary: primaryMemoryService,
     onWrite: (actorId, text, source) => {
       void preferenceChangeTrigger.noteMemoryWrite(actorId, text, { sourceRef: source });
@@ -2764,23 +2523,7 @@ export async function createAppServices(
   const memoryConsolidation = configureMemoryConsolidation({
     narrative: narrativeMemory,
     kvSync: agentMemorySyncService,
-    memory: agenticMemoryRuntime?.memory ?? null,
   });
-  agenticMemoryRuntime?.ingest.setLowSignalSink(
-    memoryConsolidation
-      ? (entry) =>
-          memoryConsolidation.submitCandidate({
-            actorId: entry.actorId,
-            text: entry.text,
-            source: "cortex:low_signal",
-            context: entry.context,
-            highSignal: false,
-            sourceRole: entry.sourceRole ?? "user",
-            record: entry.record,
-            createdAt: entry.record?.createdAt ?? new Date().toISOString(),
-          })
-      : null,
-  );
 
   // ─── 记忆回查工具：episodic（当前会话逐轮）+ history（跨会话历史原文，2026-10-10）───
   registerMemoryRecallTools(toolRegistry, {
@@ -2789,11 +2532,6 @@ export async function createAppServices(
   });
   setMemoryChatTools([...MEMORY_RECALL_CHAT_TOOLS, ...MEMORY_INVALIDATION_CHAT_TOOLS]);
 
-  // DailyDigest 仅承载当日 RAM 摘要（prompt 注入），长期归档已收敛到 journal 夜间固化
-  const dailyDigestService = getDailyDigestService();
-  await dailyDigestService.load();
-
-  initMemoryManagerService(narrativeMemory, agentMemorySyncService);
   const stmConfig = getShortTermMemoryConfig();
 
   // ─── 用户时刻统一取用口（2026-10-16 接口统一，用户拍板）───
@@ -2825,47 +2563,23 @@ export async function createAppServices(
   });
 
   const nightlyMemoryService = initNightlyMemoryTaskService({
-    timezone: stmConfig.digestTimezone,
+    timezone: stmConfig.memoryTimezone,
   });
   if (nightlyMemoryService) {
-    const memoryManager = (await import("../services/memory-manager-service.js")).getMemoryManagerService();
     nightlyMemoryService.setDependencies(
-      memoryManager,
       agentMemorySyncService,
       narrativeMemory,
     );
     if (lifeModelStore) nightlyMemoryService.setLifeModelStore(lifeModelStore);
-    // 长尾事实入图（存量补节点）：增量走事实库写后钩子，夜间只补历史。
-    nightlyMemoryService.setTailFactLinker((actorId, facts) =>
-      humanLikeMemory.linkTailFactNodes(actorId, facts),
-    );
     // 重要日子夜间兜底扫描（2026-12-25）：改为委托同一个增量扫描器（水位线扫描 +
 // 结构化事实 + 自愈提醒），夜间巩固后立即补跑一次，与 10 分钟轻量定时器共用同一实例。
     nightlyMemoryService.setImportantDateScanner(async (actorIds) => {
       const result = await importantDateScanService.scanAll(actorIds);
       return result.written;
     });
-    // 认知图孤立节点重连（存量补边）：建边不再截断候选，历史零边节点靠夜间收敛。
-    nightlyMemoryService.setGraphRelinker((actorId, limit) =>
-      humanLikeMemory.relinkIsolatedNodes(actorId, limit),
-    );
-    // 记忆中心站生命周期：准入分层回收（时间线 TTL）、派生噪声退役、同事实覆盖、去重、每账号配额
-    nightlyMemoryService.setHubLifecycleRunner(async (actorIds) => {
-      const report = humanLikeMemory.runHubLifecycle({ actorIds });
-      await humanLikeMemory.flushPersistence().catch(() => {});
-      // 退役节点同步删除读侧投影（Mem0 + FTS），保证软删的记忆不会从向量/词法路继续被召回
-      try {
-        const { getMemoryComponents } = await import("../agentic-memory/index.js");
-        const sync = await getMemoryComponents().bridge?.syncForgetting();
-        if (sync) console.log(`[MemoryHub] projection forgetting sync: ${JSON.stringify(sync)}`);
-      } catch (err) {
-        console.log(`[MemoryHub] projection sync failed (ignored): ${err}`);
-      }
-      return report.stats;
-    });
     nightlyMemoryService.startScheduler();
     app.log.info(
-      `[NightlyMemory] Night mode: ${nightlyMemoryService.isInNightMode() ? "🌙 ON" : "☀️ OFF"} (${stmConfig.digestTimezone})`,
+      `[NightlyMemory] Night mode: ${nightlyMemoryService.isInNightMode() ? "🌙 ON" : "☀️ OFF"} (${stmConfig.memoryTimezone})`,
     );
     // 计划到期补扫（2026-10-19 P0）：夜间任务一天只跑一次且可能被早退跳过；
     // 进程启动 30s 后补一次，白天重启也不会让到期计划悬着。
@@ -2882,12 +2596,11 @@ export async function createAppServices(
   
   const chatSyncService = initDailyChatSyncService();
   if (chatSyncService) {
-    chatSyncService.setDependencies(dailyDigestService, agentMemorySyncService);
     app.log.info(`[DailyChatSync] Service initialized and ready`);
   }
   
   app.log.info(
-    `[ShortTermMemory] mode=${stmConfig.mode}, wal=${stmConfig.walEnabled ? "on" : "off"}, digest=${stmConfig.digestEnabled ? "on" : "off"}, deferArchive=${stmConfig.deferTurnArchive ? "on" : "off"}, tz=${stmConfig.digestTimezone}`,
+    `[ShortTermMemory] mode=${stmConfig.mode}, wal=${stmConfig.walEnabled ? "on" : "off"}, deferArchive=${stmConfig.deferTurnArchive ? "on" : "off"}, tz=${stmConfig.memoryTimezone}`,
   );
 
 
@@ -3810,19 +3523,8 @@ export async function createAppServices(
   // ─── Brain Center 装配 ───
   // 启用 brain 时：实例化四皮层、注册子系统、注入 prompt builder、启动。
   let brainCenter: BrainCenter | null = null;
-  // synapseBus 在 brainNeuroEnabled 块内创建；此处预先声明，
-  // 供 brainEnabled 块内的主动决策闭环在 neuro 未启用时降级为 null。
-  let synapseBus: SynapseBus | null = null;
-  // proactionCortex / memoryCortex 外层声明：端到端认知装配需要同时访问两者
-  // （proactionCortex 在 brainEnabled 块创建，memoryCortex 在 brainNeuroEnabled 块创建）
   let proactionCortex: ProactionCortex | null = null;
-  let memoryCortex: MemoryCortex | null = null;
-  // awarenessCortex 外层声明：brainNeuroEnabled 块内 BrainStem/Cerebellum 需注入 observe()
   let awarenessCortex: AwarenessCortex | null = null;
-  // capabilityCortex / limbicCortex 外层声明：Step 7 DecisionHub 装配块需访问两者
-  // （capabilityCortex 在 brainEnabled 块创建，limbicCortex 在 brainNeuroEnabled 块创建，
-  //  DecisionHub 装配块在两者之外，故需提升至外层作用域）
-  let capabilityCortex: CapabilityCortex | null = null;
   let limbicCortex: LimbicCortex | null = null;
   // 顺嘴搭车队列（2026-10-01 P1）：low 级主动意图挂起等下一轮对话织入回复末尾。
   // 共享单例——主动外发执行器（挂起点）与 ProactivityHub（挂起点+取货口）用同一队列。
@@ -3837,7 +3539,6 @@ export async function createAppServices(
     // - 靠前缀缓存命中降低每轮字节重发开销（content 不变时命中 cache-read）
     // 注：此处使用 singleton kernel；若需 per-actor 个性化 sessionSys，需在 provider 层透传 actorId（独立大改）
     getChatThreadStore().setSessionSystemProvider(() => getRuntimeKernel().buildSessionSystem() ?? null);
-    capabilityCortex = new CapabilityCortex();
     awarenessCortex = new AwarenessCortex();
     // 睡眠样本落盘（2026-10-01 rhythm 断供根修）：重启不丢积累，3 晚即可
     // 凑齐 SLEEP_WINDOW_MIN_SAMPLES 让节律引擎有真实作息数据
@@ -3916,12 +3617,8 @@ export async function createAppServices(
     // 供对话内主动钩子(AgentCore.maybeTriggerConversationProactive)在需要主动开口时
     // 按需感知用户当下意图，避免常驻注入浪费 token。
     awarenessCortex.registerSemanticInferrer(new SemanticAwarenessInferrerImpl());
-    // 端到端认知装配（registerMemory + registerEndToEndMaker + registerCognitiveEngine）
-    // 已移到 memoryCortex 声明之后（见 brainNeuroEnabled 块内），避免作用域问题
-    // （legacy 主动服务与 BRAIN_PROACTION_LEGACY 已删，2026-12-01 出口统一）
 
     // 注册皮层到 BrainCenter
-    brainCenter.registerCapability(capabilityCortex);
     brainCenter.registerAwareness(awarenessCortex);
     brainCenter.registerProaction(proactionCortex);
 
@@ -4685,264 +4382,51 @@ export async function createAppServices(
     app.log.info(`[BodyCenter] ReflexArc 已加载 ${reflexArc.listPatterns().length} 条内置危险模式`);
   }
 
-  // ─── Brain Center 神经解剖分区装配 ───
-  // BRAIN_NEURO_ENABLED 未设置或非 "0"/"false"/"off" → 默认启用 5 个新分区
-  // 关闭时：5 个新分区不实例化，BrainCenter 回退到 4 皮层模式
-  //
-  // 世界模型（World Model）在外层创建：两个装配块（神经分区块 + 端到端认知块）
-  // 都需要访问。BRAIN_WORLD_MODEL_ENABLED=0 时不实例化，所有皮层走原路径（零影响）。
-  const worldModel = createWorldModelFromEnv();
-  if (worldModel) {
-    console.log("[BrainCenter] WorldModel 已创建（RuleBasedWorldModel），将在各皮层装配时注入");
-  }
-  if (brainEnabled && brainNeuroEnabled && brainCenter) {
-    // SynapseBus（突触总线 / 胼胝体）—— 先创建，供各皮层注册并建立订阅关系
-    synapseBus = new SynapseBus();
-    synapseBus.registerHookBus(hookBus);
-    synapseBus.registerMessageHub(messageHubService);
-    synapseBus.registerWsRegistry(wsConnectionRegistry);
+  // ─── Brain Center 精简装配（2026-12-27）──────────────────────────────
+  // 已删除：DecisionHub / RuleRouter / CognitiveEngine / PlannerCortex /
+  // MemoryCortex / memory-cognitive / SynapseBus / 海马体。只保留真实在用的：
+  // 边缘皮层（安全 + 输出脱敏 + 情绪）、小脑（主动消息时机）、用户画像聚合器、
+  // 记忆目录、对话时间线。
+  if (brainEnabled && brainCenter) {
+    if (brainNeuroEnabled) {
+      limbicCortex = new LimbicCortex();
+      limbicCortex.registerTaskSafety(getAgentTaskSafety());
+      const tonePolicyAdapter = {
+        decide: (text: string, _emotion: unknown) => detectAssistantToneMode(text),
+      };
+      limbicCortex.registerTonePolicy(tonePolicyAdapter);
+      const emotionToneAdapter = {
+        detectEmotionFromText,
+        detectPreferredToneFromText,
+        buildToneGuidance: (state: unknown) => buildToneGuidance(state as EmotionState),
+      };
+      limbicCortex.registerEmotionTone(emotionToneAdapter);
+      brainCenter.registerLimbic(limbicCortex);
 
-    // SensoryCortex（感官皮层：耳/眼/嘴）
-    const sensoryCortex = new SensoryCortex();
-    sensoryCortex.registerVoiceDialogue(voiceDialogueService);
-    sensoryCortex.registerVoiceCapability(voiceCapabilityService);
-    sensoryCortex.registerSynapseBus(synapseBus);
-    brainCenter.registerSensory(sensoryCortex);
-
-    // ─── SubTask 14.2 续：BodyBus 上行通路接入 brain ───
-    // BodyBus 桥接到 SynapseBus（body.* 信号上达 brain 域）
-    // BodyBus → SynapseBus.fire，让 brain 侧皮层通过 SynapseBus.subscribe 收到身体信号
-    if (bodyCenter) {
-      const bodyBus = bodyCenter.getBus();
-      bodyBus.bridgeToSynapse(synapseBus);
-      // AwarenessCortex 订阅 body.homeostasis.battery_low / body.vestibular.device_switch
-      awarenessCortex?.attachBodyBus(bodyBus);
-    }
-
-    // MemoryCortex（记忆皮层 / 海马体）
-    memoryCortex = new MemoryCortex();
-    memoryCortex.registerShortTerm(shortTermMemoryGateway);
-    if (agenticMemoryRuntime) {
-      memoryCortex.registerAgentic(agenticMemoryRuntime);
-    }
-    memoryCortex.registerHumanLike(humanLikeMemory);
-    // P0-1/P1-7：写入 fallback 收拢到 bridge（带 linkage）；召回走单次融合
-    if (memoryBridge) {
-      memoryCortex.registerBridge(memoryBridge);
-    }
-    if (narrativeMemory) {
-      memoryCortex.registerNarrative(narrativeMemory);
-    }
-    memoryCortex.registerKvSummary(agentMemorySyncService);
-    // 追加型槽位迁出 KV JSON（2026-12-01）：recall_anchors / memory_strength /
-    // session_epitome 改为 SQLite 单行 upsert，搬完即删旧键，避免每轮重写 700KB
-    // 的 agent-memory-sync.json。失败只降级为旧路径，不影响启动。
-    void (async () => {
-      let store: AppendSlotStore | null = null;
-      try {
-        store = new AppendSlotStore();
-        await migrateAppendSlotsFromKv(
-          agentMemorySyncService as unknown as LegacySlotKv,
-          store,
-        );
-      } catch (err) {
-        console.warn(
-          "[append-slot-kv] 启动迁移失败（继续使用 KV）：",
-          err instanceof Error ? err.message : err,
-        );
-      } finally {
-        store?.close();
+      if (awarenessCortex) {
+        const cerebellum = new Cerebellum();
+        cerebellum.registerAwareness(awarenessCortex);
+        brainCenter.registerCerebellum(cerebellum);
       }
-    })();
-    // 测试数据 TTL 扫描（用户决策 2026-12-02）：测试/评测内容按最后写入时间
-    // 过期即清（默认 30min），每 5 分钟扫一轮；不进夜间批。
-    startEvalActorTtlSweeper({
-      dataDir: getDataDir(),
-      kv: agentMemorySyncService as unknown as LegacySlotKv,
-      humanMemory: humanLikeMemory,
-      openDb: () => openAgenticSqlite(),
-    });
-    const memoryManagerService = getMemoryManagerService();
-    if (memoryManagerService) {
-      memoryCortex.registerMemoryManager(memoryManagerService);
+      console.log("[BrainCenter] 边缘皮层 / 小脑已装配");
     }
-    if (nightlyMemoryService) {
-      memoryCortex.registerNightlyScheduler(nightlyMemoryService);
+    if (bodyCenter && awarenessCortex) {
+      awarenessCortex.attachBodyBus(bodyCenter.getBus());
     }
-    memoryCortex.registerSynapseBus(synapseBus);
-    brainCenter.registerMemory(memoryCortex);
-
-    // ─── Phase 1：长期关系图谱 ───
-    // 复用 HumanLikeMemoryService 的 relationship domain 作为存储后端，
-    // 让 MemoryCortex.recall(domain="relationship") 能拉到关系轨迹摘要（≤200 char）。
-    // 不新增 LLM 调用，纯规则读取 + 压缩输出。
-    try {
-      const { RelationshipGraphService } = await import("../services/relationship-graph-service.js");
-      const relationshipGraph = new RelationshipGraphService(humanLikeMemory);
-      relationshipGraph.setLifeModelStore(lifeModelStore);
-      memoryCortex.registerRelationshipGraph(relationshipGraph);
-      // 生活模型通道（实体/关系）并入召回仲裁；未初始化时传 null（通道跳过）
-      memoryCortex.registerLifeModelStore(lifeModelStore);
-      // 关系状态 → 生活模型收敛（真实挂载）：每轮 getPromptSlice 更新 warmth/rapport
-      // 后回调，规则化里程碑检测（零 LLM）→ 建/刷 self_agent 边 + 追加轨迹点。
-      userPersonalizationService.setRelationshipStateObserver((actorId, state) => {
-        void relationshipGraph.detectAndRecordMilestone(actorId, state).catch(() => {});
-      });
-      console.log("[BrainCenter] 已注册 RelationshipGraphService（Phase 1 关系图谱）");
-    } catch (err) {
-      console.log("[BrainCenter] RelationshipGraphService 注册失败（忽略）:", err);
-    }
-
-    // 缺口 3 修复：注入 AwarenessCortex 到 nightly 服务，启用"夜间 + sleeping"双条件触发 dreaming
-    // 注意：awarenessCortex 在 brainNeuroEnabled 块内创建（行 1093），
-    // 此处注入若 awarenessCortex 未创建则传 null（降级为仅时间窗触发）
     if (nightlyMemoryService) {
       if (awarenessCortex) nightlyMemoryService.setAwarenessCortex(awarenessCortex);
-      // 动态夜间窗口改走统一取用口（2026-10-16 接口统一）；
-      // userTiming 不依赖 awarenessCortex，无它也要注入（多源兜底）
       nightlyMemoryService.setUserTiming(userTiming);
-    }
-
-    // 突触总线注册到 BrainCenter（各皮层已通过 registerSynapseBus 建立订阅）
-    brainCenter.registerSynapse(synapseBus);
-
-    // LimbicCortex（边缘皮层 / 杏仁核 + 情感）
-    limbicCortex = new LimbicCortex();
-    limbicCortex.registerTaskSafety(getAgentTaskSafety());
-    // 注：不再注册 MoodInferenceService（2026-11-01 提速）：LimbicCortex 的 inferEmotion
-    // 会委托它每轮打一次 LLM；不注册时退化为 EmotionModulator（纯规则、零延迟）。
-
-    // 包装 assistant-tone-policy 函数为 TonePolicyLike 对象
-    // services/assistant-tone-policy.ts 导出的是函数而非类，此处适配 decide 入口。
-    const tonePolicyAdapter = {
-      decide: (text: string, _emotion: unknown) =>
-        detectAssistantToneMode(text),
-    };
-    limbicCortex.registerTonePolicy(tonePolicyAdapter);
-
-    // 包装 emotion-tone 函数为 EmotionToneLike 对象
-    // services/user-personalization/emotion-tone.ts 同样是函数模块，此处适配。
-    const emotionToneAdapter = {
-      detectEmotionFromText,
-      detectPreferredToneFromText,
-      buildToneGuidance: (state: unknown) =>
-        buildToneGuidance(state as EmotionState),
-    };
-    limbicCortex.registerEmotionTone(emotionToneAdapter);
-
-    limbicCortex.registerSynapseBus(synapseBus);
-    brainCenter.registerLimbic(limbicCortex);
-
-    // PlannerCortex（额叶规划皮层）
-    const plannerCortex = new PlannerCortex();
-    // 2026-09-05 双面架构：路由唯一权威是 llm-task-router（routeTurnByLlm），
-    // 不再向 PlannerCortex 注册词法路由（旧 routeTask 已删除）。
-
-    // PlanExecuteLoop 适配器：将 runPlanExecuteLoop 函数包装为 { plan, execute, react } 对象。
-    // - plan(goal): 调用 runPlanExecuteLoop 生成计划（函数内部已含执行），缓存结果。
-    // - execute(plan): 返回缓存的执行结果（plan=null 触发 applyExecutionResult 将所有
-    //   pending step 标记为 completed，避免 mergeStepStatuses 把 step 回退为 pending）。
-    // - react(observation): 原样返回（PlannerCortex 为同步调用）。
-    // 限制：规划皮层无 per-request 的 toolCtx/baseStreamOpts，工具执行由 AgentCore 主路径
-    //       处理；此适配器让 PlannerCortex.plan() 能产出 LLM 生成的结构化计划，替代关键词兜底。
-    let lastPeResult: PlanExecuteLoopResult | null = null;
-    const planExecuteAdapter = {
-      plan: async (goal: string, opts?: unknown) => {
-        if (!externalChat) {
-          return { finalText: "", plan: null };
-        }
-        const actorId = (opts as { actorId?: string } | undefined)?.actorId ?? "planner-cortex";
-        lastPeResult = await runPlanExecuteLoop({
-          provider: externalChat,
-          planSessionId: `planner-cortex:${actorId}:${Date.now()}`,
-          userText: goal,
-          toolCtx: undefined,
-          baseStreamOpts: undefined,
-        });
-        return lastPeResult;
-      },
-      execute: async (_plan: unknown, _opts?: unknown) => {
-        return { finalText: lastPeResult?.finalText ?? "", plan: null };
-      },
-      react: (observation: unknown) => observation,
-    };
-    plannerCortex.registerPlanExecuteLoop(planExecuteAdapter);
-
-    // 注册 ToolExecutor：让 PlannerCortex.execute 在 PlanExecuteLoop 返回空时
-    // fallback 到真实执行 expectedTools，实现 plan→execute→react 闭环。
-    plannerCortex.registerToolExecutor({
-      execute: async (name, args, opts) => {
-        const actorId = opts?.actorId ?? "planner-cortex";
-        return toolRegistry.execute(name, args, {
-          sessionId: actorId,
-          userId: actorId,
-          agentAccessMode: "full",
-        });
-      },
-    });
-
-    // 2026-08-29 master 委派层已删除：PlannerCortex.delegate 无真实委派目标，
-    // 不再注册 MasterCoordinator（任务统一走 plan-and-execute 全量工具循环）。
-
-    brainCenter.registerPlanner(plannerCortex);
-
-    // ─── DelegateJudge 装配（shouldDelegate 的 LLM 语义判断）───
-    // 仅在边界情况（步骤数 > 阈值但规则未命中委派关键词）时调用 LLM 做语义判断。
-    // 热路径成本控制：白名单预筛 + 规则快速路径 + 步骤数阈值 → 绝大多数请求不触发 LLM。
-    // BRAIN_LLM_SHOULDDELEGATE_ENABLED=0 时降级到纯规则 shouldDelegate。
-    // 决策器实现已抽到 brain/decision-maker-factory.ts，支持未来"换大脑"时同步替换。
-    const delegateJudge = createDefaultDelegateJudge((actorId) => resolveIsolatedChatProvider(actorId));
-    plannerCortex.registerDelegateJudge(delegateJudge);
-
-    // ─── subcortical 分区（脑干/小脑）───
-    // 脑干：自主节律——45s 心跳扫描，察觉 sustained_busy / late_night / 趋势翻转，
-    //       产出合成 LifeSignal 回流 hub，让 Agent 具备"自己察觉"的持续感知。
-    // 小脑：时序协调——皮层决定说，小脑决定何时说。busy/sleeping defer、
-    //       用户开口打断时清空 defer 队列 + 设 60s 抑制窗口，避免抢话。
-    // 两者均注入 awarenessCortex.observe() 用于读用户活动状态。
-    // 生命周期由 BrainCenter.start()/stop() 统一托管（startCortex/stopCortex）。
-    if (awarenessCortex) {
-      const brainStem = new BrainStem();
-      brainStem.registerLifeSignalHub(lifeSignalHubService);
-      brainStem.registerAwareness(awarenessCortex);
-      brainStem.registerUserPersonalization(userPersonalizationService);
-      // 人格/情绪簇集成：注入 MemoryCortex 引用，使 PersonalityAdjuster
-      // 能在 observeTurnAsync 中读写 MemoryCortex.personalityCache
-      if (memoryCortex) {
-        userPersonalizationService.registerMemoryCortex(memoryCortex);
-      }
-      brainCenter.registerBrainStem(brainStem);
-
-      const cerebellum = new Cerebellum();
-      cerebellum.registerAwareness(awarenessCortex);
-      brainCenter.registerCerebellum(cerebellum);
-    }
-
-    // ─── Phase 4：多模态融合皮层 ───
-    // 纯规则冲突检测 + 优先级仲裁，无 LLM 调用、不增加 token。
-    // BRAIN_MULTIMODAL_FUSION_ENABLED=0 时 BrainCenter 内部自动降级回 buildSensoryFrame。
-    if (sensoryCortex) {
-      const { MultimodalFusionCortex } = await import("../brain/multimodal-fusion-cortex.js");
-      brainCenter.registerMultimodalFusion(new MultimodalFusionCortex());
-    }
-
-    // ─── 世界模型（World Model）装配：第一部分 ───
-    // plannerCortex 在此块内创建，注入 WorldModel 开启 model-based planning 能力。
-    // predictiveCodingFeed / metaCognition 在第二块创建，由第二部分注入。
-    if (worldModel) {
-      plannerCortex.registerWorldModel(worldModel);
-      console.log("[BrainCenter] WorldModel 已注入 PlannerCortex（model-based planning）");
     }
   }
 
-  // ─── 端到端认知装配（整体端到端调度的核心）───
-  // proactionCortex 在 brainEnabled 块创建，memoryCortex 在 brainNeuroEnabled 块创建。
-  // 两者就绪后注入端到端决策器：一次 LLM 完成"理解+决策+响应"，不再切片式串联各脑区。
-  if (proactionCortex && memoryCortex && brainCenter) {
-    // ProactionCortex 主动认知端到端：注入记忆 + 端到端决策器
-    proactionCortex.registerMemory(memoryCortex as unknown as MemoryCortexLike);
-    // 注入最近对话提供者：让主动决策能感知用户当前话题走向，
-    // 避免用户已转换话题后还回去讲旧话题（根源修复"重复且不正面回复"问题）。
+  // ─── ProactionCortex 主动认知装配 ───
+  if (proactionCortex && brainCenter) {
+    const bc = brainCenter;
+    proactionCortex.registerMemory({
+      recall: (actorId: string, query: string, opts?: { domain?: string; limit?: number }) =>
+        bc.recall(actorId, query, opts as { domain?: import("../brain/types.js").MemoryDomainKind; limit?: number }),
+    } as unknown as MemoryCortexLike);
+    // 最近对话提供者：让主动决策感知用户当前话题走向
     const recentConvProvider: RecentConversationProvider = {
       fetchRecentConversation(actorId: string, limit = 6): string {
         try {
@@ -4967,12 +4451,7 @@ export async function createAppServices(
       },
     };
     proactionCortex.registerRecentConversationProvider(recentConvProvider);
-    // 决策器实现已抽到 brain/decision-maker-factory.ts，支持未来"换大脑"时同步替换。
-    const endToEndMaker = createDefaultEndToEndDecisionMaker((actorId) => resolveIsolatedChatProvider(actorId));
-    proactionCortex.registerEndToEndMaker(endToEndMaker);
-
-    // 注册 ActionExecutor：让 ProactionCortex 决策后能直接执行环境控制类动作
-    // （如关窗/调空调/创建日程），而非只发消息。注入 ToolRegistry 的包装。
+    // 注册动作执行器：让 ProactionCortex 决策后能直接执行环境控制类动作（如关窗/调空调/建日程）
     proactionCortex.registerActionExecutor({
       execute: async (name, args, opts) => {
         const actorId = opts?.actorId ?? "proaction-cortex";
@@ -4983,416 +4462,50 @@ export async function createAppServices(
         });
       },
     });
-
-    // BrainCenter 被动认知端到端：注入认知引擎（一次 LLM 完成路由+响应+记忆判断）
-    // 认知引擎实现已抽到 brain/cognitive-engine-factory.ts，通过 COGNITIVE_ENGINE_IMPL 环境变量
-    // 配置驱动选择不同实现，支持未来"换大脑"（升级到更强 LLM / 切换到 AGI 世界模型）。
-    const cognitiveEngine = createCognitiveEngineFromEnv();
-    brainCenter.registerCognitiveEngine(cognitiveEngine);
-
-    // ─── Step 7 扩展：DecisionHub 装配（规则驱动端到端认知）───
-    // 替代 cognitiveEngine 的 LLM 路由判断：规则驱动，避免幻觉。
-    // BrainCenter.cognize 阶段 2 优先调用 DecisionHub.decidePassive，
-    // 未注册时回退到 cognitiveEngine（向后兼容）。
-    const ruleRouter = new RuleRouter();
-    const actionExecutor = new ActionExecutor({
-      execute: async (name, args, opts) => {
-        const actorId = opts?.actorId ?? "decision-hub";
-        return toolRegistry.execute(name, args, {
-          sessionId: actorId,
-          userId: actorId,
-          agentAccessMode: "full",
-        });
-      },
-    });
-    // 注入 LimbicCortex 用于统一安全检查
-    if (limbicCortex) {
-      actionExecutor.registerLimbic(limbicCortex as unknown as import("../brain/action-executor.js").LimbicCortexLike);
-    }
-    // Task 12 工具下沉：把 BodyGateway 注入 ActionExecutor，
-    // 使 BrainCenter 决策的 BrainDecisionAction 走 BodyGateway（先过反射弧，再路由到 BodyModule.act），
-    // 未下沉工具降级到 ActionExecutor 自带的 toolRegistry fallback。
-    // bodyCenter 为 null（BODY_CENTER_ENABLED=0）时不注入，ActionExecutor 自动走原 toolRegistry 直连路径。
-    if (bodyCenter) {
-      actionExecutor.registerBodyGateway(bodyCenter.getGateway());
-      // P0-2 工具执行反馈闭环：注入 BodyBus，让 execute 成功/失败后回流信号
-      // 到 BodyBus（body.action.executed / body.action.failed），
-      // 下一轮 cognize 可通过 BodyBus 感知上一轮 hand 做了什么。
-      actionExecutor.registerBodyBus(bodyCenter.getBus());
-    }
-    const decisionHub = new DecisionHub(ruleRouter, actionExecutor);
-    // 注入共享认知能力（记忆/状态/能力）
-    if (memoryCortex) {
-      decisionHub.registerMemory(memoryCortex as unknown as import("../brain/decision-hub.js").MemoryCortexLike);
-    }
-    if (awarenessCortex) {
-      decisionHub.registerAwareness(awarenessCortex as unknown as import("../brain/decision-hub.js").AwarenessCortexLike);
-    }
-    if (capabilityCortex) {
-      decisionHub.registerCapability(capabilityCortex as unknown as import("../brain/decision-hub.js").CapabilityCortexLike);
-    }
-    brainCenter.setDecisionHub(decisionHub);
-    console.log("[BrainCenter] DecisionHub 装配完成（规则驱动端到端认知 + 统一 ActionExecutor）");
-
-    // ─── Step 7 扩展：7 个新皮层模块装配 ───
-    // 类人化 4 模块 + Agent 特化 3 模块，全部注册到 BrainCenter + DecisionHub
-    const workingMemoryCortex = new WorkingMemoryCortex();
-    const taskSwitchingCortex = new TaskSwitchingCortex();
-    taskSwitchingCortex.registerWorkingMemory(workingMemoryCortex); // 任务切换联动工作记忆
-    const contextCortexLocal = new ContextCortex();
-    if (awarenessCortex) {
-      contextCortexLocal.registerAwareness(awarenessCortex as unknown as import("../brain/context-cortex.js").ContextAwarenessLike);
-    }
-    const toolPlanningCortex = new ToolPlanningCortex();
-    const onlineLearningCortex = new OnlineLearningCortex();
-
-    // 注册到 BrainCenter
-    brainCenter.registerWorkingMemoryCortex(workingMemoryCortex);
-    brainCenter.registerTaskSwitchingCortex(taskSwitchingCortex);
-    brainCenter.registerContextCortex(contextCortexLocal);
-    brainCenter.registerToolPlanningCortex(toolPlanningCortex);
-    brainCenter.registerOnlineLearningCortex(onlineLearningCortex);
-
-    const emotionModulator = new EmotionModulator();
-    brainCenter.registerEmotionModulator(emotionModulator);
-    decisionHub.registerEmotionModulator(emotionModulator);
-
-    // 深度优化：让脑干定期调度 WorkingMemoryCortex.decay() 和白天 idle 记忆整理
-    // 通过 BrainCenter.getBrainStem() 拿回 brainStem 引用（brainStem 在上方 if 块内创建）
-    const brainStemRef = brainCenter.getBrainStem() as unknown as
-      | (import("../brain/brain-stem.js").BrainStem & {
-          registerWorkingMemory(wm: import("../brain/brain-stem.js").BrainStemWorkingMemoryLike): void;
-          registerMemoryConsolidator(mc: import("../brain/brain-stem.js").BrainStemMemoryConsolidatorLike): void;
-          registerSequencePatternMiner(miner: import("../services/sequence-pattern-miner.js").SequencePatternMiner): void;
-        })
-      | null;
-    if (brainStemRef) {
-      brainStemRef.registerWorkingMemory(workingMemoryCortex);
-      // 仿人记忆连续性：白天 idle 时触发轻量记忆整理，不必等到夜晚 dreaming
-      const memMgrForBrainStem = getMemoryManagerService();
-      if (memMgrForBrainStem) {
-        brainStemRef.registerMemoryConsolidator(memMgrForBrainStem);
-      }
-
-      // ─── Phase 3：序列模式预测 ───
-      // 让脑干心跳扫描时调 SequencePatternMiner 从 LifeSignalHub 历史挖掘序列模式，
-      // 当前事件流匹配模式前缀时合成 predicted_action 信号。
-      // 纯规则无 LLM 调用，PredictiveActionSynthesizer 已在 BrainStem 内部实例化。
-      try {
-        const { SequencePatternMiner } = await import("../services/sequence-pattern-miner.js");
-        const miner = new SequencePatternMiner(lifeSignalHubService);
-        brainStemRef.registerSequencePatternMiner(miner);
-        console.log("[BrainStem] 已注册 SequencePatternMiner（Phase 3 序列预测）");
-      } catch (err) {
-        console.log("[BrainStem] SequencePatternMiner 注册失败（忽略）:", err);
-      }
-    }
-
-    // ─── 记忆认知架构升级（Phase 4）：7 个子模块装配 ───
-    // 主开关 BRAIN_MEMORY_COGNITIVE_ENABLED 缺省开启；关闭时 7 个子模块均不实例化，
-    // MemoryCortex 行为与升级前完全一致（零影响降级）。
-    // 各子模块内部还有独立开关（如 BRAIN_MEMORY_ASSOCIATIVE_ENABLED 等），
-    // 控制运行时方法行为；此处仅负责实例化与注入。
-    const memoryCognitiveEnabled = !["0", "false", "off"].includes(
-      (process.env.BRAIN_MEMORY_COGNITIVE_ENABLED ?? "").trim().toLowerCase(),
-    );
-    if (memoryCognitiveEnabled) {
-      try {
-        // 实例化子模块（依赖注入：humanLikeMemory / knowledge 服务 / synapseBus）
-        const associativeGraph = new MemoryAssociativeGraph({
-          humanLike: humanLikeMemory as unknown as import("../brain/memory-cognitive/memory-associative-graph.js").HumanLikeMemoryAssociativeLike,
-        });
-        const metacognitionBridge = new MemoryMetacognitionBridge({
-          memoryCortex: memoryCortex as unknown as import("../brain/memory-cognitive/memory-metacognition-bridge.js").MemoryCortexLike,
-        });
-        const forgettingController = new MemoryForgettingController();
-        forgettingController.registerHumanLikeMemory(
-          humanLikeMemory as unknown as import("../brain/memory-cognitive/memory-forgetting-controller.js").HumanLikeMemoryForgettingLike,
-        );
-        if (synapseBus) {
-          forgettingController.registerSynapseBus(
-            synapseBus as unknown as import("../brain/memory-cognitive/memory-forgetting-controller.js").SynapseBusLike,
-          );
-        }
-        // P2 遗忘曲线收尾：夜间巩固流水线跑完后统一衰减/剪枝（共享曲线 + 访问频率 +
-        // 情绪显著度）。注意这里用懒 getter，避免依赖 nightly 服务的创建顺序。
-        getNightlyMemoryTaskService()?.setDecayRunner(async (actorIds) => {
-          const totals = { scanned: 0, decayed: 0, pruned: 0 };
-          for (const actorId of actorIds) {
-            try {
-              const stats = await forgettingController.continuousScore(actorId);
-              totals.scanned += stats.scanned;
-              totals.decayed += stats.decayed;
-              totals.pruned += stats.pruned;
-            } catch (err) {
-              console.warn(`[MemoryForgetting] night decay failed for ${actorId}:`, err);
-            }
-          }
-          return totals;
-        });
-        const salienceFilter = new MemorySalienceFilter();
-        const experienceLearningLoop = new MemoryExperienceLearningLoop();
-        // 图式形成（记忆建立联系）：同 sceneTag 经验 ≥3 条时 LCS 抽取公共步骤；
-        // 2026-10-22 重新接线——写入侧由 MemoryCortex.scheduleSchemaFormation 触发，
-        // 读出侧 recall 匹配图式返回 schemaHint。
-        const schemaFormation = new MemorySchemaFormation({
-          humanLike: humanLikeMemory as unknown as import("../brain/memory-cognitive/memory-schema-formation.js").HumanLikeMemorySchemaLike,
-        });
-        // 生活模型持久化（P0 接线）：图式写入 life_patterns、经验/信念写入
-        // life_episodes/life_beliefs，否则原纯内存 Map 重启即失。未初始化时跳过。
-        if (lifeModelStore) {
-          schemaFormation.setPersistence(lifeModelStore);
-          experienceLearningLoop.setPersistence(lifeModelStore);
-        }
-
-        // 推理引擎（多线索交叉推理）：BRAIN_MEMORY_INFERENCE_ENABLED 缺省开启
-        // 注入依赖：humanLikeMemory（读节点 + 回写）+ associativeGraph（扩散）
-        // 关闭时不实例化，MemoryCortex.inferFromClues 始终返回空结果（优雅降级）
-        let inferenceEngine: MemoryInferenceEngine | null = null;
-        const inferenceEnabled = !["0", "false", "off"].includes(
-          (process.env.BRAIN_MEMORY_INFERENCE_ENABLED ?? "").trim().toLowerCase(),
-        );
-        // 4 项仿人推理能力的环境开关（各自独立，缺省开启）
-        const ruleLearningEnabled = !["0", "false", "off"].includes(
-          (process.env.BRAIN_MEMORY_RULE_LEARNING_ENABLED ?? "").trim().toLowerCase(),
-        );
-        const analogyMigrationEnabled = !["0", "false", "off"].includes(
-          (process.env.BRAIN_MEMORY_ANALOGY_MIGRATION_ENABLED ?? "").trim().toLowerCase(),
-        );
-        const emotionModulationEnabled = !["0", "false", "off"].includes(
-          (process.env.BRAIN_MEMORY_EMOTION_MODULATION_ENABLED ?? "").trim().toLowerCase(),
-        );
-        const autoInferenceEnabled = !["0", "false", "off"].includes(
-          (process.env.BRAIN_MEMORY_AUTO_INFERENCE_ENABLED ?? "").trim().toLowerCase(),
-        );
-
-        if (inferenceEnabled) {
-          // 4 项仿人推理能力扩展（各自独立开关，未启用时不实例化）
-          const inferenceHumanLike = humanLikeMemory as unknown as import("../brain/memory-cognitive/memory-inference-engine.js").HumanLikeMemoryInferenceLike;
-          // LLM 规则归纳器：BRAIN_MEMORY_LLM_INDUCER_ENABLED 缺省开启
-          // 仅当 externalChat 可用且 ruleLearning 开启时才实例化（否则降级到纯算法）
-          const llmInducerEnabled = !["0", "false", "off"].includes(
-            (process.env.BRAIN_MEMORY_LLM_INDUCER_ENABLED ?? "").trim().toLowerCase(),
-          );
-          const llmInducer =
-            llmInducerEnabled && externalChat?.isEnabled()
-              ? new LLMRuleInducer({ chatFor: (actorId) => resolveChatProvider(actorId) })
-              : null;
-          if (llmInducer) {
-            console.log("[BrainCenter] LLM 规则归纳器已启用（学规则用 LLM，推理仍走算法）");
-          } else if (llmInducerEnabled) {
-            console.log("[BrainCenter] LLM 规则归纳器未启用（chatProvider 不可用，降级到纯算法）");
-          }
-          const ruleLearner = ruleLearningEnabled
-            ? new RuleLearner({ humanLike: inferenceHumanLike, llmInducer })
-            : null;
-          const analogyMigrator = analogyMigrationEnabled
-            ? new AnalogyMigrator()
-            : null;
-          const emotionModulator = emotionModulationEnabled
-            ? new InferenceEmotionModulator()
-            : null;
-
-          inferenceEngine = new MemoryInferenceEngine({
-            humanLike: inferenceHumanLike,
-            associativeGraph,
-            emotionModulator,
-            ruleLearner,
-            analogyMigrator,
-            // 注入 llmInducer：若 ruleLearner 未注入但 llmInducer 已注入，自动创建
-            llmInducer,
-          });
-
-          // 无意识触发（BrainStemAutoInferer）：注册到 BrainStem 心跳
-          // 每 N 次心跳自动跑推理，结果存入缓存（不主动通知用户）
-          if (autoInferenceEnabled && brainStemRef) {
-            const autoInferer = new BrainStemAutoInferer({
-              inferenceEngine,
-              humanLike: inferenceHumanLike,
-            });
-            brainStemRef.onHeartbeat(() => {
-              const actors = brainStemRef.getKnownActors();
-              for (const actorId of actors) {
-                void autoInferer.onHeartbeat(actorId);
-              }
-            });
-            console.log("[BrainStem] 已桥接 BrainStemAutoInferer 到 45s 心跳（无意识推理）");
-          }
-
-          // LLM 规则归纳器：启动时自动触发一次 autoLearn（避免冷启动）
-          // 仅在 llmInducer 已注入且 chatProvider 可用时触发
-          // 失败静默降级（不阻塞服务启动）
-          if (llmInducer) {
-            const bootstrapActorIds = process.env.BRAIN_MEMORY_LLM_INDUCER_BOOTSTRAP_ACTORS;
-            const actorIdsToLearn = bootstrapActorIds
-              ? bootstrapActorIds.split(",").map((s) => s.trim()).filter(Boolean)
-              : ["default"];
-            void (async () => {
-              try {
-                for (const aid of actorIdsToLearn) {
-                  const learned = await inferenceEngine!.autoLearn(aid);
-                  if (learned.length > 0) {
-                    console.log(
-                      `[BrainCenter] 启动时 LLM 规则归纳完成 actor=${aid} 学到 ${learned.length} 条规则`,
-                    );
-                  }
-                }
-              } catch (err) {
-                console.log(`[BrainCenter] 启动时 LLM 规则归纳失败（忽略，不影响启动）: ${err}`);
-              }
-            })();
-          }
-        }
-
-        // 通过 BrainCenter.registerMemoryCognitiveSubmodules 统一注入到 MemoryCortex
-        brainCenter.registerMemoryCognitiveSubmodules({
-          associativeGraph,
-          metacognitionBridge,
-          forgettingController,
-          salienceFilter,
-          experienceLearningLoop,
-          inferenceEngine,
-        });
-
-        // 图式形成注册（2026-10-22 重新接线）：写入侧 scheduleSchemaFormation 触发抽取，
-        // 读出侧 recall 经 attachSchemaHint 返回图式提示（此前实例化后从未 register）。
-        memoryCortex.registerSchemaFormation(schemaFormation);
-
-        // ─── 记忆模块整体优化装配（P0/P1/P2）──────────────────────────
-        // P0-1 用户画像聚合器：USER_PROFILE.md 动态更新（对话内 LLM 结构化抽取
-        //   ADD/UPDATE/DELETE → 确定性落位；无轮次队列、无后台整文合成）。
-        const userProfileAggregator = createUserProfileAggregator();
-        userProfileAggregatorRef.current = userProfileAggregator;
-        brainCenter.registerUserProfileAggregator(userProfileAggregator);
-        // 画像写入直达落位：Agent 的统一抽取结果经聚合器确定性写进画像，
-        // 不再经过候选队列 / 待确认 / 人工审核层。总开关只保留「自动学习」。
-        // 2026-10-21 抽取链路合并：画像增量与记忆/事实走同一次统一抽取调用。
-        // ingest 侧读取当前画像快照并入 prompt，产物 profileOps 经写入钩子回到这里
-        // 确定性落位——不再单独为画像跑一次 LLM。
-        agenticMemoryRuntime?.ingest.setProfileSnapshotProvider((actorId) =>
-          userProfileAggregator.readProfile(actorId),
-        );
-        // 对话主链路走统一写入者（memory-consolidation-service）时，抽取发生在那条链路，
-        // 这里必须同样注入画像快照口，否则 profileOps 永远不被请求、画像断流。
-        memoryConsolidation?.setProfileSnapshotProvider((actorId) =>
-          userProfileAggregator.readProfile(actorId),
-        );
-        agenticMemoryRuntime?.ingest.addWriteHook((event) => {
-          if (!event.profileOps || event.profileOps.length === 0) return;
-          void userProfileAggregator
-            .applyProfileOpsFromUnified(event.actorId, event.profileOps)
-            .catch((err) => {
-              console.warn("[profile-write] 画像直写失败（下轮抽取会重新校正）:", err);
-            });
-        });
-        // 存量画像净噪（2026-10-20）：启动时一次性扫 data/user_profiles/*/USER_PROFILE.md，
-        // 用确定性规则清掉历史坏行（疑问句/对助手的 meta 观察/临时行程/行为频率/
-        // 无权威字段如「常用语言」/残留占位行）。零 LLM、幂等、不阻塞启动。
-        void userProfileAggregator.sanitizeStoredProfiles().catch(() => {
-          /* 净噪失败不阻断启动 */
-        });
-        // 画像事实写入单一所有权：聚合器 LLM 抽取可用时，UserPersonalizationService
-        // 不再走正则 patches（曾把「我叫什么？」的疑问词写成称呼）与周期性 LLM 整文件重写，
-        // 避免两条写路径互相覆盖。
-        userPersonalizationService.setProfileWritesDelegatedToAggregator(
-          userProfileAggregator.canExtract,
-        );
-        // 画像写入只在对话内发生（统一抽取一次调用捎带 profileOps → 确定性落位）。
-        // 不再从记忆整理（夜间 dreaming / idle）反触发整文画像 LLM 重写。
-
-        // P1-1 召回查询扩展器：recall 前指代消解 + 话题扩展 + 多意图拆分
-        //（单窗口长会话优化核心，纯规则零延迟）。
-        brainCenter.registerRecallQueryExpander(new RecallQueryExpander());
-
-        // P1-3 隐式反馈检测器：纠正/认同/重复提问/换话题 → 记忆相关性反馈回灌。
-        brainCenter.registerImplicitFeedbackDetector(new MemoryImplicitFeedbackDetector());
-
-        // P2-1 记忆目录（元认知）：统计记忆规模/时间分布/主题，供 prompt 注入
-        //   "我知道你什么"摘要（brainCenter.getInventorySummary 消费）。
-        //   全局单例：prompt-context-builder assembleMemory 同步读缓存注入【记忆目录】。
-        const memoryInventory = new MemoryInventory(null);
-        memoryCortex.registerMemoryInventory(memoryInventory);
-        setGlobalMemoryInventory(memoryInventory);
-        // 对话时间线：记录首次对话时间/累计轮次/最近对话，首次事实落长期记忆图。
-        // 全局单例：turn-lifecycle 每轮 recordTurn，prompt-context-builder 注入摘要。
-        setConversationTimelineService(new ConversationTimelineService());
-        // ────────────────────────────────────────────────────────────
-
-        // 心跳桥接：BrainStem 45s 心跳 → ForgettingController.continuousScore
-        // 让遗忘曲线打分跟随脑干节律，无需额外定时器。
-        // 回调内遍历 brainStemRef.getKnownActors()，对每个 actor 执行连续打分。
-        if (brainStemRef) {
-          brainStemRef.onHeartbeat(() => {
-            const actors = brainStemRef.getKnownActors();
-            for (const actorId of actors) {
-              void forgettingController.continuousScore(actorId);
-            }
-          });
-          console.log("[BrainStem] 已桥接 ForgettingController.continuousScore 到 45s 心跳");
-        }
-
-        console.log("[BrainCenter] 记忆认知架构升级（Phase 4）：7 个子模块装配完成");
-      } catch (err) {
-        console.log("[BrainCenter] 记忆认知架构升级装配失败（降级到原行为）:", err);
-      }
-    }
-
-    // 深度优化：TopicExtractor（LLM 驱动）已下线（2026-11-01 提速）：
-    // 每轮额外一次 LLM 实测恒定 2s 超时且输出为空，工作记忆主题词改为纯规则路径。
-
-    // 注入到 DecisionHub（让 decidePassive 调用新模块）
-    decisionHub.registerWorkingMemory(workingMemoryCortex);
-    decisionHub.registerTaskSwitching(taskSwitchingCortex);
-    decisionHub.registerContextCortex(contextCortexLocal);
-    decisionHub.registerToolPlanning(toolPlanningCortex);
-    decisionHub.registerOnlineLearning(onlineLearningCortex);
-
-    console.log("[BrainCenter] Step 7 扩展装配完成（7 个新皮层模块全部接入 BrainCenter + DecisionHub）");
   }
 
-  // ─── Brain Center 启动 + 工具注册（移至此处确保 9 分区均注册后再启动）───
+  // ─── 记忆模块整体优化装配（P0/P1）：用户画像聚合器 + 记忆目录 + 对话时间线 ───
+  if (brainEnabled && brainCenter) {
+    const userProfileAggregator = createUserProfileAggregator();
+    userProfileAggregatorRef.current = userProfileAggregator;
+    brainCenter.registerUserProfileAggregator(userProfileAggregator);
+    memoryConsolidation?.setProfileSnapshotProvider((actorId) =>
+      userProfileAggregator.readProfile(actorId),
+    );
+    addUnifiedSideChannelHandler((event) => {
+      if (!event.profileOps || event.profileOps.length === 0) return;
+      void userProfileAggregator
+        .applyProfileOpsFromUnified(event.actorId, event.profileOps)
+        .catch((err) => {
+          console.warn("[profile-write] 画像直写失败（下轮抽取会重新校正）:", err);
+        });
+    });
+    void userProfileAggregator.sanitizeStoredProfiles().catch(() => {
+      /* 净噪失败不阻断启动 */
+    });
+    userPersonalizationService.setProfileWritesDelegatedToAggregator(
+      userProfileAggregator.canExtract,
+    );
+    setConversationTimelineService(new ConversationTimelineService());
+  }
+
+  // ─── Brain Center 启动 + 工具注册 ───
   if (brainEnabled && brainCenter) {
     await brainCenter.start();
-    // 预热：启动后立即触发一次 BrainStem 扫描（加速首次记忆整理触发）
-    void brainCenter.sweepBrainStem().catch(() => {});
-    console.log("[BrainCenter] 预热完成（BrainStem 首次扫描已触发）");
-
-    // 注册 brain.* 工具到 ToolRegistry，并把 schema 暴露给 LLM。
-    // brainCenter 为 null 时（brain 未启用），registerBrainTools 不会注册任何 handler，
-    // setBrainChatTools 也不会被调用，BRAIN_TOOLS schema 不进入 LLM 可见列表。
     registerBrainTools(toolRegistry, brainCenter);
     setBrainChatTools(BRAIN_TOOLS);
-
-    // ─── 把 ToolRegistry 已注册工具名注入 CapabilityCortex ───
-    // 让 introspect 返回的 descriptor.tools 是真实工具名，
-    // 而非 loadSeed 时的空数组。必须在所有 registerXxxTools 完成后调用。
-    if (capabilityCortex) {
-      // 先从 capability-modules 自动派生 domain → toolNames 映射，
-      // 新增 capability-module 时不需要改 DOMAIN_TOOL_PATTERNS
-      const modules = buildCapabilityModules(capabilityModuleDeps);
-      for (const mod of modules) {
-        const toolNames = mod.chatTools
-          .map((t) => (t.type === "function" && t.function?.name ? t.function.name : ""))
-          .filter(Boolean);
-        if (toolNames.length > 0) {
-          capabilityCortex.registerDomainToolNames(mod.domain, toolNames);
-        }
-      }
-      capabilityCortex.attachToolNames(toolRegistry.list());
-    }
-
-    // ─── SubTask 14.2: BodyCenter 注入 BrainCenter（下行通路）───
-    // brainCenter.registerBodyGateway 内部会检查 BODY_CENTER_ENABLED，
-    // 关闭时（isBodyCenterEnabled=false）会忽略注入，回退纯脑模式。
+    // brain.remember 只写 memory-primary 主库（统一写入端口）
+    brainCenter.registerMemoryWriter(async (actorId, item) => {
+      if (!narrativeMemory) return;
+      await narrativeMemory.ingest(actorId, item.content, `brain.remember:${item.source ?? "chat"}`, {
+        context: "main",
+        highSignal: item.importance === "high" || item.importance === "critical",
+        sourceRole: "user",
+        writer: "brain.remember",
+      });
+    });
     if (bodyCenter) {
       brainCenter.registerBodyGateway(bodyCenter.getGateway());
-      // DecisionHub 内部 ActionExecutor 也注入 bodyGateway（让 decidePassive 走 BodyGateway）
-      // ActionExecutor 在 brainNeuroEnabled 块内创建，此处通过 BrainCenter 间接拿不到，
-      // 已通过 brainCenter.registerBodyGateway 在 cognize 阶段 1 调 bodyGateway.sense 覆盖；
-      // decidePassive 路径走 BrainCenter.cognize → CognitiveEngine → 主 Agent toolLoop，
-      // 主 Agent 的 toolLoop 经 ChatToolExecutionContext.executeTool 直接调 toolRegistry.execute，
-      // 而下沉到 BodyModule 的工具已被 registerTools 注册到 toolRegistry，故能间接命中 BodyModule.act。
-      // 这里只注入 brainCenter.bodyGateway，让 cognize 能感知 where_am_i + bodyState。
     }
   }
 
@@ -5492,10 +4605,11 @@ export async function createAppServices(
     // 不算送达——返回 false 让 ReachRouter 走手机系统推送兜底（此前恒 true，
     // 兜底是死代码，告知类 attention 事件手机离线时一条推送都收不到）。
     sendChat: async (actorId, payload) => {
-      if (synapseBus) {
-        await synapseBus.sendToUser(actorId, payload);
-      } else {
+      // WS 直推；失败时落 MessageHub 离线补投（原 SynapseBus.sendToUser 语义）
+      try {
         wsConnectionRegistry.trySend(actorId, JSON.stringify(payload));
+      } catch (err) {
+        console.log(`[reach.sendChat] WS 推送异常: ${err instanceof Error ? err.message : String(err)}`);
       }
       const conns = wsConnectionRegistry.getOnlineDeviceClasses(actorId);
       return conns.length > 0;
@@ -5517,6 +4631,40 @@ export async function createAppServices(
   };
   const reachRouter = new ReachRouter(attentionStore, reachChannels);
   reachRouter.start();
+  // 出口策略 ask → 注意力台账的 confirm 记录（手机端「待确认」面板 30s 轮询可见）；
+  // 批准/拒绝/聊天回复同意/过期均闭合对应记录，不再滞留。
+  onEgressPendingClosed = (approvalId, note) => {
+    try {
+      reachRouter.resolveByConfirmId(approvalId, note);
+    } catch {
+      /* 关闭注意力记录失败不影响确认流程 */
+    }
+  };
+  onEgressPendingCreated = (p) => {
+    try {
+      if (attentionStore.getByConfirmId(p.approvalId)) return;
+      attentionStore.create({
+        actorId: p.actorId,
+        kind: "egress_approval",
+        title: `需要确认：${p.label}`,
+        summary: `动作 ${p.label} 需要你确认后执行（仅本次有效）。`,
+        urgency: "alert",
+        decision: "confirm",
+        spend: true,
+        deadlineAt: p.expiresAt,
+        confirmId: p.approvalId,
+        meta: {
+          source: "egress",
+          approvalId: p.approvalId,
+          tool: p.tool,
+          action: p.action ?? null,
+          risk: p.risk,
+        },
+      });
+    } catch {
+      /* 确认记录登记失败不影响确认流程 */
+    }
+  };
 
   // 世界状态板前向引用：hub 的对话轮回调入板（板在传感装配段构造）
   const worldBoardRef: { current: WorldBoard | null } = { current: null };
@@ -5788,10 +4936,6 @@ export async function createAppServices(
         ...(loc.district ? { district: loc.district } : {}),
       });
     },
-  });
-  // 接线 2：session-epitome 待办闭环（完成检测 → hub.onUserLoopCompleted 恭喜）
-  memoryCortex?.setEpitomeLoopClosedListener((actorId, loopText) => {
-    proactivityHub.onUserLoopCompleted(actorId, loopText);
   });
   // ─── InterestWatcher 兴趣话题追踪装配（对标扣子主动推送体验）───
   // 用户长期关注的话题从对话中被 LLM 挖出，
@@ -6658,13 +5802,12 @@ export async function createAppServices(
         kind: o.kind,
         outcome: o.outcome,
       })),
-    onMemoryCandidate: (actorId, candidate, meta) => {
+    onMemoryCandidate: (actorId, candidate) => {
       if (isEphemeralActorId(actorId)) return;
-      void humanLikeMemory
-        .ingest(actorId, candidate, "intel:panel", {
-          context: "main",
-          metadata: { entryId: meta.entryId, eventKey: meta.eventKey },
-        })
+      const port = narrativeMemory;
+      if (!port) return;
+      void port
+        .ingest(actorId, candidate, "intel:panel", { context: "main" })
         .catch((e) => {
           app.log.warn(`[intel] 记忆沉淀失败（忽略）: ${e instanceof Error ? e.message : String(e)}`);
         });
@@ -8013,7 +7156,7 @@ export async function createAppServices(
   });
   // 「别跟进这个」按钮的执行器（notification-action-executors.ts）从这里取实例
   setFollowUpService(followUpService);
-  agenticMemoryRuntime?.ingest.addWriteHook((event) => {
+  addUnifiedSideChannelHandler((event) => {
     if (!event.followUps?.length) return;
     try {
       followUpService.ingestFromExtraction({
@@ -8030,7 +7173,7 @@ export async function createAppServices(
   // 与统一抽取同一批产物、零额外 LLM 调用；Hook 本身只同步入箱（幂等、不丢），
   // 由 DomainEventWorker 异步消费：importantDates → ImportantDateService.ingestLLM，
   // pendingPlans → addPendingScheduleTask（唯一草稿入口，去重 + 清理都走它）。
-  agenticMemoryRuntime?.ingest.addWriteHook((event) => {
+  addUnifiedSideChannelHandler((event) => {
     if (!event.importantDates?.length && !event.pendingPlans?.length) return;
     const actorId = event.actorId;
     const sourceRef = event.record?.sourceRef ?? event.sourceId;
@@ -9071,12 +8214,6 @@ export async function createAppServices(
     });
   });
 
-  // ─── 溯源证据作废钩子 ───
-  provenance?.setEvidenceVoidedHook(({ ledgerIds, voidToken, reason }) => {
-    console.info(`[provenance] 证据作废级联：${ledgerIds.length} 条 ledger 关联作废（${reason}）`);
-    void voidToken;
-  });
-
   // ─── P2-16：记忆系统健康快照（调试用；隔离收尾后改为按请求者收口 + 需设备凭据）───
   app.get("/api/memory/health", async (request, reply) => {
     const actorId = requireActor(request, reply, { mode: "device" });
@@ -9103,6 +8240,21 @@ export async function createAppServices(
         if (!plane) return { ok: false, detail: "专家委派编排面未装配" };
         return plane.resolvePendingApproval(actorId, jobId, decision);
       },
+    },
+    // 出口策略确认卡（2026-12-25）：聊天里被 ask 的花钱/不可逆动作进收件箱，
+    // 批准即一次性放行并续跑原工具（不再只有「拒绝执行」死胡同）。
+    egressPlane: egressPolicy,
+    egressExecutor: async (actorId, pending) => {
+      const out = await agentCore.executeApprovedEgressAction({
+        actorId,
+        sessionId: pending.sessionId,
+        tool: pending.tool,
+        args: pending.args,
+      });
+      if (!out.ok) {
+        return { ok: false, detail: String(out.result?.error ?? "执行失败") };
+      }
+      return { ok: true, detail: `${pending.label} 已执行` };
     },
   });
 

@@ -573,15 +573,16 @@ test("看板：四卡派生（近日要事排序/出门准备/重要日子/待�
   assert.equal(board.prep!.departAt, "2026-12-19T08:45:00.000Z");
   assert.equal(board.prep!.urgent, true);
 
-  // 近日要事：明天起 7 天内，有行动线索优先、时间升序；无提示的按时间升序排后
+  // 近日要事：明天起 7 天内，不同事件且彼此间隔 ≥24h；有行动线索优先、时间升序；
+  // t-insurance 距 t-plain 仅 14 小时，被间隔规则过滤，不再塞进近日要事
   const next7Ids = board.next7.items.map((i) => i.taskId);
-  assert.deepEqual(next7Ids, ["t-eve", "t-plain", "t-insurance"]);
-  assert.equal(board.next7.total, 3);
+  assert.deepEqual(next7Ids, ["t-eve", "t-plain"]);
+  assert.equal(board.next7.total, 2);
   assert.equal(board.next7.items.find((i) => i.taskId === "t-eve")!.pillLabel, "让它订");
-  assert.equal(board.next7.items.find((i) => i.taskId === "t-insurance")!.pillLabel, undefined);
   // 重要日子年度提醒 / 已取消不进
   assert.ok(!next7Ids.includes("t-imp"));
   assert.ok(!next7Ids.includes("t-cancel"));
+  assert.ok(!next7Ids.includes("t-insurance"));
 
   // 重要的日子：30 天窗口内（明天「朋友生日」 + 5 天后「妈妈生日」），按剩余天数升序；
   // 名字不带「生日」的 birthday 加后缀
@@ -596,6 +597,52 @@ test("看板：四卡派生（近日要事排序/出门准备/重要日子/待�
 
   // 轮播顺序：prep urgent 置顶 → next7 → mem → todo（prep 已置顶，不再重复）
   assert.deepEqual(board.slotOrder, ["prep", "next7", "mem", "todo"]);
+});
+
+test("看板：近日要事去重 + 时间间隔（周期任务只留最近一次、同标题不重复、24h 内不塞第二件）", () => {
+  const now = new Date("2026-12-25T09:00:00Z"); // 北京 12-25 17:00
+  const tasks: BoardTaskView[] = [
+    // 同一周期任务在 7 天窗口内展开出 6 个实例：只应保留最近一次 12-26 11:00
+    view({
+      taskId: "swim",
+      title: "去游泳",
+      at: "2026-12-26T03:00:00.000Z",
+      occurrences: [
+        "2026-12-26T03:00:00.000Z",
+        "2026-12-27T03:00:00.000Z",
+        "2026-12-29T03:00:00.000Z",
+        "2026-12-30T03:00:00.000Z",
+        "2026-12-31T03:00:00.000Z",
+        "2027-01-01T03:00:00.000Z",
+      ],
+    }),
+    // 另一个任务但同标题（带标点）：视为同一事件，不再入选
+    view({ taskId: "swim-copy", title: "去游泳！", at: "2026-12-28T03:00:00.000Z" }),
+    // 与「取快递」仅隔 12 小时：同一天扎堆，只保留较早且有行动线索的那条
+    view({ taskId: "pickup", title: "取快递", at: "2026-12-27T06:00:00.000Z", description: "记得带身份证" }),
+    view({ taskId: "dinner", title: "朋友聚餐", at: "2026-12-27T14:00:00.000Z" }),
+    // 距离 12-26 11:00 超过 24h 的不同事件：应保留
+    view({ taskId: "train", title: "坐高铁去贵阳", at: "2026-12-29T01:00:00.000Z", description: "提前 30 分钟" }),
+  ];
+  const board = buildScheduleBoard({ tasks, now, timezone: TZ });
+  assert.deepEqual(
+    board.next7.items.map((i) => [i.taskId, i.at]),
+    [
+      ["pickup", "2026-12-27T06:00:00.000Z"],
+      ["swim", "2026-12-26T03:00:00.000Z"],
+      ["train", "2026-12-29T01:00:00.000Z"],
+    ],
+    "去游泳只出现最近一次；同标题副本与 24h 内的聚餐被过滤；有线索的取快递排前",
+  );
+  assert.equal(board.next7.total, 3);
+  assert.equal(board.next7.items.filter((i) => i.title === "去游泳").length, 1);
+  // 保留项之间时间间隔都 ≥24h
+  const times = board.next7.items.map((i) => Date.parse(i.at));
+  for (let i = 0; i < times.length; i++) {
+    for (let j = i + 1; j < times.length; j++) {
+      assert.ok(Math.abs(times[i]! - times[j]!) >= 24 * 60 * 60 * 1000);
+    }
+  }
 });
 
 test("看板：importantDays 过滤 30 天窗口外；tentative 不入 today/next7；非 urgent prep 排 next7 后", () => {

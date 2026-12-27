@@ -112,3 +112,18 @@ test("A2：单条轮（无 bubbles）→ 信封正文完整保留", () => {
   const textBlocks = (payload.renderEnvelope?.blocks ?? []).filter((b) => b.type === "text");
   assert.ok(textBlocks.some((b) => b.text === body), "单条轮的正文只能走信封");
 });
+
+test("空轮（2026-12-25 根因回归）：空正文无结构（语音投递轮）done 帧不带空 text 块、不带空信封", () => {
+  const payload = donePayloadOf({ finalText: "" });
+  assert.equal(payload.renderEnvelope, undefined, "没有任何可渲染块时 done 帧不上 wire 空信封");
+  const raw = buildDoneFrame({
+    sessionId: "s1",
+    traceId: "t1",
+    envelope: buildRenderEnvelope({ finalText: "" }),
+    messageId: "assistant-t1",
+  });
+  const parsed = JSON.parse(raw) as { payload: { renderEnvelope?: unknown; blocks?: unknown; finalText?: string } };
+  assert.equal(parsed.payload.renderEnvelope, undefined);
+  assert.equal(parsed.payload.blocks, undefined, "legacy blocks 也不得凭空出现一个空 text 块");
+  assert.equal(parsed.payload.finalText, "");
+});

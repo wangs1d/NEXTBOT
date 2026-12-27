@@ -255,38 +255,60 @@ export function createProfileUpdateHandler(_deps: MemoryGovernanceModuleDeps): T
 }
 
 /**
- * memory.invalidate（溯源作废）：用户撤回消息/否认说过，或某条断言被证伪。
+ * memory.invalidate（来源/断言作废）：用户撤回消息/否认说过，或某条断言被证伪。
  *
- * schema 一直由 MEMORY_INVALIDATION_CHAT_TOOLS 下发给模型，但此前没有注册
- * 执行器——模型真调用时会拿到「未知工具」。级联能力（账本标记 void、Mem0
- * 删除、认知图节点 overridden）早已在 ProvenanceService 里实现，这里只做
- * 参数校验与接线，不重复实现删除逻辑。
+ * 2026-12-27 起重写：Mem0 时代的溯源图谱（ProvenanceService：账本 void / Mem0 删除 /
+ * 认知图 overridden）已整体退役；作废直接落到唯一权威 memory-primary：
+ *   - sourceRef → forgetBySourceRef：撤回该来源产生的事实与情景并立墓碑/撤投影
+ *   - claimId  → forget：按主库事实/情景 ID 撤回
  */
 export function createInvalidateHandler(_deps: MemoryGovernanceModuleDeps): ToolHandler {
-  return async (input: Record<string, unknown>) => {
+  return async (input: Record<string, unknown>, context: ToolContext) => {
+    const actorId = resolveActorId(context);
     const sourceRef = typeof input.sourceRef === "string" ? input.sourceRef.trim() : "";
     const claimId = typeof input.claimId === "string" ? input.claimId.trim() : "";
     const reason = typeof input.reason === "string" ? input.reason.trim() : "";
+    if (!actorId) return { ok: false, error: "缺少用户身份，无法作废记忆" };
     if (!reason) return { ok: false, error: "reason 必填（说明为什么要作废）" };
     if (!sourceRef && !claimId) {
       return { ok: false, error: "sourceRef 与 claimId 至少提供一个" };
     }
 
-    const provenance = getMemoryComponents().provenance;
-    if (!provenance) return { ok: false, error: "溯源作废未启用（AGENT_PROVENANCE 关闭）" };
+    const primary = getMemoryComponents().primary;
+    if (!primary) return { ok: false, error: "记忆主库未启用" };
 
-    const report = sourceRef
-      ? await provenance.invalidateSource(sourceRef, reason)
-      : await provenance.invalidateClaim(claimId, reason);
-    const touched = report.ledgerSuperseded + report.mem0Deleted + report.graphOverridden;
+    let forgottenFacts = 0;
+    let forgottenEpisodes = 0;
+    if (sourceRef) {
+      const out = primary.forgetBySourceRef(actorId, sourceRef, { reason });
+      forgottenFacts += out.forgottenFacts;
+      forgottenEpisodes += out.forgottenEpisodes;
+    }
+    if (claimId) {
+      const factId = claimId.startsWith("mem:fact:") ? claimId.slice("mem:fact:".length) : claimId;
+      const fact = primary.listFacts(actorId, { status: "all", limit: 5000 })
+        .find((f) => f.id === factId && f.status !== "forgotten");
+      if (fact) {
+        const out = primary.forget(actorId, { factId: fact.id, reason });
+        forgottenFacts += out.forgottenFacts;
+        forgottenEpisodes += out.forgottenEpisodes;
+      } else {
+        const episodeId = claimId.startsWith("mem:ep:") ? claimId.slice("mem:ep:".length) : claimId;
+        const out = primary.forget(actorId, { episodeId, reason });
+        forgottenFacts += out.forgottenFacts;
+        forgottenEpisodes += out.forgottenEpisodes;
+      }
+    }
+    const touched = forgottenFacts + forgottenEpisodes;
     return {
       ok: true,
       ...(sourceRef ? { sourceRef } : {}),
       ...(claimId ? { claimId } : {}),
-      ...report,
+      forgottenFacts,
+      forgottenEpisodes,
       hint:
         touched > 0
-          ? "已作废并完成级联清理。向用户简短确认即可，不要展开内部存储细节。"
+          ? "已作废并完成撤回。向用户简短确认即可，不要展开内部存储细节。"
           : "没有找到可作废的记录（来源/断言不存在或已作废）。如实告诉用户没找到，不要编造。",
     };
   };

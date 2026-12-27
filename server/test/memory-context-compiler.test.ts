@@ -2,29 +2,44 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { compileMemoryContext } from "../src/agent/memory-context-compiler.js";
+import type { MemoryContextCandidate } from "../src/agent/memory-context-candidate.js";
+import { semanticFingerprint } from "../src/services/memory-record-utils.js";
 import type { AgentPromptMemoryContext } from "../src/external-model/types.js";
 
-test("跨源去重：事实先认领，画像同值不再出现", () => {
-  const memory: AgentPromptMemoryContext = {
-    userFacts: "【用户档案·结构化事实】\n（说明行）\n- 所在城市：杭州\n- 职业：独立开发者",
-    userProfileSummary: "【用户长期画像】\n- 所在城市：杭州\n- 宠物：一只猫",
+function cand(over: Partial<MemoryContextCandidate> & Pick<MemoryContextCandidate, "id" | "text">): MemoryContextCandidate {
+  return {
+    source: "fact",
+    section: "state",
+    relevance: 0.9,
+    reason: "test",
+    ...over,
   };
-  const { memory: out, dedupedLines } = compileMemoryContext(memory);
+}
+
+test("跨源去重：事实先认领，画像同值不再出现", () => {
+  const memory: AgentPromptMemoryContext = {};
+  const { memory: out, dedupedLines } = compileMemoryContext(memory, Date.now(), undefined, {
+    candidates: [
+      cand({ id: "f1", text: "所在城市：杭州" }),
+      cand({ id: "f2", source: "profile", text: "所在城市：杭州", relevance: 0.85 }),
+      cand({ id: "p1", source: "profile", text: "宠物：一只猫", relevance: 0.8 }),
+    ],
+  });
   assert.equal(dedupedLines, 1);
   assert.match(out.memoryCurrentState ?? "", /所在城市：杭州/);
   assert.match(out.memoryCurrentState ?? "", /宠物：一只猫/);
   assert.equal((out.memoryCurrentState ?? "").match(/所在城市：杭州/g)?.length, 1);
-  assert.equal(out.userFacts, undefined, "候选源编译后清空");
-  assert.equal(out.userProfileSummary, undefined);
-  assert.doesNotMatch(out.memoryCurrentState ?? "", /说明行/);
 });
 
 test("历史/计划行不进当前状态", () => {
-  const memory: AgentPromptMemoryContext = {
-    userFacts:
-      "【用户档案·结构化事实】\n- 称呼：王哥\n- 城市：〔历史〕杭州\n- 旅行：〔计划〕三亚（2026-12-01 起）",
-  };
-  const { memory: out } = compileMemoryContext(memory);
+  const memory: AgentPromptMemoryContext = {};
+  const { memory: out } = compileMemoryContext(memory, Date.now(), undefined, {
+    candidates: [
+      cand({ id: "n1", text: "称呼：王哥", temporal: "current" }),
+      cand({ id: "c1", text: "城市：杭州", temporal: "past" }),
+      cand({ id: "t1", text: "旅行：三亚", temporal: "upcoming" }),
+    ],
+  });
   assert.match(out.memoryCurrentState ?? "", /称呼：王哥/);
   assert.doesNotMatch(out.memoryCurrentState ?? "", /杭州|三亚/);
 });
@@ -48,10 +63,11 @@ test("按需回忆最多 5 行，总预算 1200", () => {
   const memory: AgentPromptMemoryContext = {
     eventRecall: Array.from({ length: 8 }, (_, i) => `- 2026/11/${10 + i} 查过比价 ${i}`).join("\n"),
     narrativeRecall: `- 旧事：${"很长的叙事".repeat(200)}`,
-    userFacts: "- 称呼：王哥\n- 城市：兴义",
     memoryOpenLoops: "- 交房租\n- 订机票\n- 牙医复诊\n- 第四件",
   };
-  const { memory: out, chars, budgetChars } = compileMemoryContext(memory, now);
+  const { memory: out, chars, budgetChars } = compileMemoryContext(memory, now, undefined, {
+    candidates: [cand({ id: "n1", text: "称呼：王哥" }), cand({ id: "c1", text: "城市：兴义" })],
+  });
   const recallLines = (out.memoryRecall ?? "").split("\n").filter((l) => l.startsWith("- "));
   assert.ok(recallLines.length <= 5);
   assert.ok(chars <= budgetChars);
@@ -62,12 +78,12 @@ test("按需回忆最多 5 行，总预算 1200", () => {
 
 test("输入对象不被修改", () => {
   const memory: AgentPromptMemoryContext = {
-    userFacts: "- 所在城市：杭州",
-    userProfile: "- 所在城市：杭州",
+    residentProfile: "【常驻核心画像】\n- 姓名：王铭川",
+    memoryOpenLoops: "- 交房租",
   };
   compileMemoryContext(memory);
-  assert.match(memory.userProfile ?? "", /所在城市：杭州/);
-  assert.match(memory.userFacts ?? "", /所在城市：杭州/);
+  assert.match(memory.residentProfile ?? "", /姓名：王铭川/);
+  assert.match(memory.memoryOpenLoops ?? "", /交房租/);
 });
 test("长尾召回块进按需回忆，检索序号前缀被剥掉，时间锚保留", () => {
   const memory: AgentPromptMemoryContext = {
@@ -81,4 +97,26 @@ test("长尾召回块进按需回忆，检索序号前缀被剥掉，时间锚�
   assert.match(out.memoryRecall ?? "", /用户习惯去游泳和健身/);
   assert.doesNotMatch(out.memoryRecall ?? "", /r7\|/);
   assert.equal(out.tailFactsRecall, undefined);
+});
+
+test("常驻画像已覆盖的同源行：动态候选被 covered_by_resident 拦截，不再双写", () => {
+  const memory: AgentPromptMemoryContext = {
+    residentProfile: "【常驻画像】\n- 称呼：大哥",
+  };
+  const { memory: out, dedupedLines, trace } = compileMemoryContext(memory, Date.now(), undefined, {
+    candidates: [
+      cand({ id: "n1", text: "称呼：大哥" }),
+      cand({ id: "c1", text: "所在城市：兴义", relevance: 0.85 }),
+    ],
+    residentFingerprints: new Set([semanticFingerprint("称呼：大哥")]),
+  });
+  assert.doesNotMatch(out.memoryCurrentState ?? "", /称呼：大哥/);
+  assert.match(out.memoryCurrentState ?? "", /所在城市：兴义/);
+  assert.equal(dedupedLines, 1);
+  assert.ok(
+    trace.decisions.some((d) => d.reason === "covered_by_resident" && d.selected === false),
+    "去重原因应可追溯（covered_by_resident）",
+  );
+  // 常驻稳定字段不是编译候选源：编译后原样保留（由 assembler 放进稳定层）
+  assert.match(out.residentProfile ?? "", /【常驻画像】/);
 });

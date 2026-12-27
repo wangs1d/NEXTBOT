@@ -32,14 +32,12 @@ import {
   normalize,
   parseJsonObject,
 } from "../src/agentic-memory/unified-extractor.js";
-import { AgenticMemoryIngestService } from "../src/agentic-memory/ingest.js";
 import {
   MemoryConsolidationService,
   resetMemoryConsolidationForTests,
 } from "../src/services/memory-consolidation-service.js";
 import { resetMemoryEchoGuard } from "../src/services/memory-echo-guard.js";
 import type { NarrativeMemoryPort } from "../src/services/narrative-memory-port.js";
-import type { MemoryIndex as Memory } from "../src/agentic-memory/memory-index.js";
 
 async function withStore(fn: (store: UserUnderstandingStore) => Promise<void>): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), "user-understanding-"));
@@ -191,42 +189,6 @@ test("matchTopicsInText: 问句命中话题词直达当前理解", async () => {
   });
 });
 
-test("renderForPrompt: 渲染理解块，命中主题带寻址标记，修订附演变历史", async () => {
-  await withStore(async (store) => {
-    store.applyUnderstanding({
-      actorId: "user-1",
-      topic: "老婆",
-      note: "用户提到过喜欢景甜",
-      kind: "preference",
-    });
-    store.applyUnderstanding({
-      actorId: "user-1",
-      topic: "老婆",
-      note: "用户改口说'老婆'是刘浩存——粉丝式称呼，并非真实关系",
-      kind: "correction",
-    });
-    store.applyUnderstanding({
-      actorId: "user-1",
-      topic: "居住地",
-      note: "用户住在杭州",
-      kind: "literal",
-    });
-
-    const block = store.renderForPrompt("user-1", new Set(["老婆"]));
-    assert.ok(block);
-    assert.ok(block!.includes("【Agent 对用户的理解】"));
-    // 人称视角铁律：块头不得以「我」开头（与用户第一人称记忆条目混淆）
-    assert.ok(!block!.includes("【我对用户的理解】"));
-    assert.ok(block!.includes("不要当作真实事实转述"));
-    assert.ok(block!.includes("用户改口说'老婆'是刘浩存"));
-    assert.ok(block!.includes("← 本轮提问相关，基于此理解回答"));
-    assert.ok(block!.includes("理解演变：此前理解「用户提到过喜欢景甜」"));
-    // 未命中的主题不带寻址标记
-    assert.ok(!block!.includes("用户住在杭州 ←"));
-    assert.equal(store.renderForPrompt("user-none"), null);
-  });
-});
-
 test("purgeActor: 隐私清理移除该 actor 全部理解", async () => {
   await withStore(async (store) => {
     store.applyUnderstanding({ actorId: "user-1", topic: "老婆", note: "用户的'老婆'是刘浩存（粉丝式）" });
@@ -272,126 +234,9 @@ test("normalize: 解析 understandings（非法 kind 归 other，丢弃缺字段
 });
 
 // ============================================================
-// 4. ingest 钩子贯通：understandings 经 Mem0WriteEvent 到达钩子
+// 4.（已退役）Mem0 ingest 钩子贯通测试随第二套索引下线；
+// 理解分发由 unified-side-channels + 显式存储直写承担。
 // ============================================================
-
-test("persistUnifiedExtraction: memories infer:false 直存 + 钩子携带 understandings", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "understanding-ingest-"));
-  try {
-    const added: Array<{ content: string; infer: boolean }> = [];
-    const fakeMemory = {
-      async add(entries: Array<{ content: string }>, opts: { infer?: boolean }) {
-        for (const e of entries) added.push({ content: e.content, infer: opts?.infer !== false });
-        return { results: [{ id: "mem0-1", memory: entries[0]!.content }] };
-      },
-    } as unknown as Memory;
-    const ingest = new AgenticMemoryIngestService(fakeMemory);
-
-    let hookUnderstandings: Array<{ topic: string; kind: string }> | undefined = undefined;
-    ingest.addWriteHook((event) => {
-      hookUnderstandings = event.understandings;
-    });
-
-    await ingest.persistUnifiedExtraction(
-      "user-1",
-      "chat:turn-9",
-      {
-        decision: "remember",
-        semanticClass: "人物",
-        memories: ["用户半开玩笑地自称'老婆'是明星刘浩存（粉丝式称呼）"],
-        commitments: [],
-        corrections: [],
-        understandings: [
-          {
-            topic: "老婆",
-            note: "用户半开玩笑地自称'老婆'是明星刘浩存——粉丝式称呼，并非真实关系",
-            kind: "fandom",
-            confidence: 0.97,
-          },
-        ],
-        facts: [],
-      },
-      "main",
-      false,
-    );
-
-    assert.equal(added[0]!.infer, false); // 抽取产物直存，不再二次 infer
-    assert.ok(hookUnderstandings);
-    assert.equal(hookUnderstandings![0]!.topic, "老婆");
-    assert.equal(hookUnderstandings![0]!.kind, "fandom");
-  } finally {
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
-  }
-});
-
-test("persistUnifiedExtraction: memories 为空时原文兜底打低重要度标记（TTL 加速淡出）", async () => {
-  const added: Array<{ content: string; opts: Record<string, unknown> }> = [];
-  const fakeMemory = {
-    async add(entries: Array<{ content: string }>, opts: Record<string, unknown>) {
-      added.push({ content: entries[0]!.content, opts });
-      return { results: [{ id: "mem0-fb", memory: entries[0]!.content }] };
-    },
-  } as unknown as Memory;
-  const ingest = new AgenticMemoryIngestService(fakeMemory);
-
-  const results = await ingest.persistUnifiedExtraction(
-    "user-1",
-    "chat:turn-10",
-    {
-      decision: "remember",
-      semanticClass: "stable_preference",
-      memories: [], // 抽取未产出条目 → 走 fallbackText 原文兜底
-      commitments: [],
-      corrections: [],
-      understandings: [],
-      facts: [],
-    },
-    "main",
-    true,
-    "用户说了一堆没被蒸馏出条目的原话",
-  );
-
-  assert.equal(results.length, 1, "兜底条目应落库");
-  const meta = (added[0]!.opts as { metadata?: Record<string, unknown> }).metadata ?? {};
-  assert.equal(meta.extractionFallback, true, "兜底条目应有 extractionFallback 标记");
-  assert.equal(meta.importance, 0.15, "兜底条目重要度压到 0.15（TTL 加速淡出，无 ≥0.8 豁免）");
-  assert.equal(
-    meta.memorySemanticClass,
-    undefined,
-    "stable_* 语义类豁免不套在未蒸馏原文上（防原文永久保留）",
-  );
-});
-
-test("persistUnifiedExtraction: reject 决策记忆不落库，understandings 仍进钩子", async () => {
-  const fakeMemory = {
-    async add() {
-      throw new Error("reject 路径不应落库");
-    },
-  } as unknown as Memory;
-  const ingest = new AgenticMemoryIngestService(fakeMemory);
-  let hookUnderstandings: Array<{ topic: string }> | undefined;
-  ingest.addWriteHook((event) => {
-    hookUnderstandings = event.understandings;
-  });
-
-  const results = await ingest.persistUnifiedExtraction(
-    "user-1",
-    "chat:turn-10",
-    {
-      decision: "reject",
-      memories: [],
-      commitments: [],
-      corrections: [],
-      understandings: [{ topic: "宠物", note: "用户提到想养金毛", kind: "other" }],
-      facts: [],
-    },
-    "main",
-    false,
-  );
-  assert.equal(results.length, 0);
-  assert.ok(hookUnderstandings);
-  assert.equal(hookUnderstandings![0]!.topic, "宠物");
-});
 
 // ============================================================
 // 5. 统一写入者贯通：低信号候选 → extractUnified → writeDecided(unified)
@@ -442,7 +287,6 @@ test("统一写入者: 低信号闲聊（'我老婆是刘浩存'）走统一抽�
     const service = new MemoryConsolidationService({
       narrative: port,
       kvSync: null,
-      memory: null,
       filePath: join(dir, "candidates.json"),
     });
     // 模拟理解型抽取：memories 保留语气与性质，understandings 带 kind=fandom
@@ -544,7 +388,6 @@ test("统一写入者: 无用消息（天气寒暄，LLM 误标 remember）被�
     const service = new MemoryConsolidationService({
       narrative: port,
       kvSync: null,
-      memory: null,
       filePath: join(dir, "candidates.json"),
     });
     // 模拟 LLM 手松：天气闲聊被误标 remember，但五维分暴露低持久+低影响

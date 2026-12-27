@@ -9,7 +9,7 @@ import { ShortTermMemoryGatewayService } from "../src/services/short-term-memory
 // 存储文件放进系统临时目录，避免测试数据散落到仓库（见项目记忆：测试文件统一管理）
 const storePath = join(mkdtempSync(join(tmpdir(), "short-term-memory-")), "test-short-term-memory.json");
 
-test("buildPromptContext 只带原文窗口与当前任务，不再注入 mission/待办/偏好副本", () => {
+test("buildPromptContext 只带当前任务状态，不再注入原文/mission/待办/偏好副本", () => {
   const service = new ShortTermMemoryGatewayService(storePath);
   const sessionId = "session-memory-test";
 
@@ -29,7 +29,8 @@ test("buildPromptContext 只带原文窗口与当前任务，不再注入 missio
   assert.doesNotMatch(promptContext!, /open-loops:/);
   assert.doesNotMatch(promptContext!, /agent-commitments:/);
   assert.match(promptContext!, /current-focus:/);
-  assert.match(promptContext!, /recent-context:/);
+  assert.doesNotMatch(promptContext!, /recent-context:|episodic-context/);
+  assert.ok(service.searchEpisodic(sessionId, "Flutter").some((turn) => turn.user.includes("Flutter")));
 });
 
 // buildRecallQuery 已在记忆架构重构中删除：长期检索改由 agent/recall-gate.ts

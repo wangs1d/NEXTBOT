@@ -19,7 +19,6 @@ import { UserProfileStore } from "../src/services/user-personalization/user-prof
 import { readProfileMeta, touchProfileLines } from "../src/brain/profile-lines-meta.js";
 import { MemorySuppressionStore, setMemorySuppressionStoreForTests } from "../src/agentic-memory/memory-suppression.js";
 import { admitProfileCandidate } from "../src/brain/profile-context-recall.js";
-import { prepareMemoryWrite } from "../src/agentic-memory/write-policy.js";
 import { normalize } from "../src/agentic-memory/unified-extractor.js";
 
 function metadata(id: string, quote = "我住在成都"): ClaimMetadata {
@@ -246,7 +245,7 @@ test("narrative quotations cannot launder rejected profile assertions or trigger
   assert.deepEqual(result.memories, ["用户原话：“我不住上海”"]);
   assert.equal(result.memoryEvidence?.[0]?.metadata?.evidence[0]?.quote, "我不住上海");
   const invented = groundUnifiedExtraction({ ...extraction(), memories: ["用户年收入百万"] }, "今天很开心");
-  assert.deepEqual(prepareMemoryWrite("u", "chat:test", "今天很开心", invented).extraction?.memories, []);
+  assert.deepEqual(invented.memories, []);
 });
 
 test("a shared word cannot launder a rejected or high-risk claim through narrative or understanding", () => {
@@ -345,29 +344,53 @@ test("semantic recall chooses minimal coverage and abstains on ambiguous near-ti
   assert.deepEqual(ambiguous, []);
 });
 
-test("写入侧身份契约：测试/匿名身份整条拒绝，事实与理解不得漏进库", () => {
-  const extracted = {
-    ...extraction([{ field: "居住地", value: "成都", temporal: "current" }]),
-    memories: ["用户搬到成都"],
-    understandings: [{ topic: "咖啡", note: "用户偏好美式", kind: "preference" as const }],
-  } as UnifiedExtraction;
+test("写入侧身份契约：测试/匿名身份整条拒绝，事实与理解不得漏进库", async () => {
+  const { default: Database } = await import("better-sqlite3");
+  const { StructuredFactStore } = await import("../src/agentic-memory/structured-fact-store.js");
+  const { UserUnderstandingStore } = await import("../src/agentic-memory/user-understanding-store.js");
+  const { addUnifiedSideChannelHandler, publishUnifiedSideChannels } = await import("../src/agentic-memory/unified-side-channels.js");
+  const db = new Database(":memory:");
+  const facts = new StructuredFactStore(db), und = new UserUnderstandingStore(db);
+  const seen: string[] = [];
+  const remove = addUnifiedSideChannelHandler((e) => {
+    seen.push(e.actorId);
+    for (const f of e.facts ?? []) facts.applyFact({ actorId: e.actorId, field: f.field, value: f.value, confidence: f.confidence ?? null });
+    for (const u of e.understandings ?? []) und.applyUnderstanding({ actorId: e.actorId, topic: u.topic, note: u.note, kind: u.kind });
+  });
+  try {
+    const extracted = {
+      ...extraction([{ field: "居住地", value: "成都", temporal: "current" }]),
+      memories: ["用户搬到成都"],
+      understandings: [{ topic: "咖啡", note: "用户偏好美式", kind: "preference" as const }],
+    } as UnifiedExtraction;
 
-  for (const actorId of ["test:profile", "probe:nightly", "e2e:truth", "anonymous", "style-gate-test"]) {
-    const decision = prepareMemoryWrite(actorId, "chat", "我搬到成都了，喜欢美式", extracted);
-    assert.equal(decision.rejected, true, `${actorId} 的写入必须被拒`);
-    assert.equal(decision.extraction?.memories.length, 0, `${actorId} 记忆正文不得落库`);
-    assert.equal(decision.extraction?.facts.length, 0, `${actorId} 结构化事实不得落库（旧漏洞）`);
-    assert.equal(decision.extraction?.understandings.length, 0, `${actorId} 理解档案不得落库（旧漏洞）`);
-    assert.ok(
-      decision.reason === "test_actor" || decision.reason === "ephemeral_actor",
-      `拒绝原因要可诊断，实际 ${decision.reason}`,
-    );
+    for (const actorId of ["test:profile", "probe:nightly", "e2e:truth", "anonymous", "style-gate-test"]) {
+      await publishUnifiedSideChannels({
+        actorId,
+        sourceId: "chat",
+        facts: extracted.facts,
+        understandings: extracted.understandings,
+      });
+    }
+    assert.deepEqual(seen, [], "测试/匿名身份不得触发任何旁路写入（事实/理解/画像都不会落库）");
+    // 匿名/占位身份在显式存储层同样被拒
+    assert.equal(facts.applyFact({ actorId: "anonymous", field: "居住地", value: "成都" }), null);
+    assert.equal(und.applyUnderstanding({ actorId: "anonymous", topic: "咖啡", note: "用户偏好美式", kind: "preference" }), null);
+
+    // 普通身份不受影响
+    await publishUnifiedSideChannels({
+      actorId: "alice",
+      sourceId: "chat",
+      facts: extracted.facts,
+      understandings: extracted.understandings,
+    });
+    assert.deepEqual(seen, ["alice"]);
+    assert.equal(facts.getFact("alice", "居住地")?.value, "成都");
+    assert.equal(und.getActiveUnderstandings("alice").length, 1);
+  } finally {
+    remove();
+    db.close();
   }
-
-  // 普通身份不受影响：同样的抽取结果正常通过
-  const ok = prepareMemoryWrite("alice", "chat", "我搬到成都了，喜欢美式", extracted);
-  assert.equal(ok.extraction?.facts.length, 1);
-  assert.equal(ok.extraction?.understandings.length, 1);
 });
 
 test("2026-12-20 live 回归：删除指令不落成备注 ADD，forget 字段确定性补 DELETE 画像操作", () => {

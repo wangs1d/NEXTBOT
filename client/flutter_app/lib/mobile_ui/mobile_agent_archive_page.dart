@@ -434,7 +434,10 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
     return MobileGlassBackdrop(
       dark: dark,
       child: Scaffold(
-        backgroundColor: Colors.transparent,
+        // 记忆页：暗色直接用纯黑（设计定稿 v7），其余档案页沿用磨砂底。
+        backgroundColor: widget.kind == AgentArchiveKind.memory && dark
+            ? Colors.black
+            : Colors.transparent,
         appBar: AppBar(
           backgroundColor: Colors.transparent,
           forceMaterialTransparency: true,
@@ -442,6 +445,7 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
           elevation: 0,
           scrolledUnderElevation: 0,
           toolbarHeight: 60,
+          centerTitle: false,
           automaticallyImplyLeading: false,
           titleSpacing: 0,
           title: Padding(
@@ -974,192 +978,435 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
     });
   }
 
-  Widget _memoryAboutNote(MobilePalette p) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        Text.rich(
-          TextSpan(
-            children: <InlineSpan>[
-              TextSpan(
-                text: "About this file",
-                style: TextStyle(
-                    fontWeight: FontWeight.w700, color: p.textSecondary),
-              ),
-              TextSpan(
-                text: "：我和他之间的事，都记在这份文件里。可以直接改，也可以随时跟我说一声让我忘掉。",
-                style: TextStyle(color: p.textSecondary),
-              ),
-            ],
-          ),
-          style: const TextStyle(fontSize: 12, height: 1.6),
-        ),
-      ],
-    );
-  }
-
-  /// 整篇 Markdown 直接渲染：`## 章节`（`##` 弱化）+ `- 条目`（`-` 弱化），纯文档无卡片底。
-  List<Widget> _memoryDocWidgets(MobilePalette p, String text) {
-    final List<Widget> out = <Widget>[];
-    final Color markColor = p.textMuted.withValues(alpha: 0.75);
-    for (final String rawLine in text.replaceAll("\r\n", "\n").split("\n")) {
+/// 记忆页 v7：黑白配色、Muse 式卡片 + 朴素清单。
+  /// 不再渲染 Markdown 符号（## / -），只把四节里的条目拉平成「一句话 + 日期」。
+  List<_MemRow> _memoryRows(MemoryDocData doc) {
+    final List<_MemRow> rows = <_MemRow>[];
+    String section = "";
+    for (final String rawLine in doc.text.replaceAll("\r\n", "\n").split("\n")) {
       final String line = rawLine.trim();
       if (line.isEmpty) continue;
-      final RegExpMatch? heading = RegExp(r"^#{1,6}\s+(.*)$").firstMatch(line);
+      final RegExpMatch? heading = RegExp(r"^#{1,6}\s+(.*)$").firstMatch(line) ??
+          RegExp(r"^\*\*(.+?)\*\*[：:]?$").firstMatch(line);
       if (heading != null) {
-        final String title = (heading.group(1) ?? "").trim();
-        out.add(Padding(
-          padding: EdgeInsets.only(top: out.isEmpty ? 8 : 18, bottom: 4),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.baseline,
-            textBaseline: TextBaseline.alphabetic,
-            children: <Widget>[
-              Text("##",
-                  style: TextStyle(
-                      fontSize: 13, fontWeight: FontWeight.w600, color: markColor)),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  title,
-                  style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w700,
-                    height: 1.3,
-                    color: p.textPrimary,
+        section = (heading.group(1) ?? "").trim();
+        continue;
+      }
+      if (section.isEmpty) continue;
+      String item = line
+          .replaceFirst(RegExp(r"^(?:[-*•·]|\d+[.、)])\s+"), "")
+          .trim();
+      if (item.isEmpty) continue;
+      String meta = "";
+      final RegExpMatch? dated =
+          RegExp(r"^(\d{1,2})[.·](\d{1,2})\s*[·.]?\s*").firstMatch(item);
+      if (dated != null) {
+        final String mm = (dated.group(1) ?? "").padLeft(2, "0");
+        final String dd = (dated.group(2) ?? "").padLeft(2, "0");
+        meta = "$mm·$dd";
+        final String rest = item.substring(dated.end).trim();
+        if (rest.isNotEmpty) item = rest;
+      }
+      rows.add(_MemRow(text: item, meta: meta, section: section));
+    }
+    return rows;
+  }
+
+  /// 卡片右下角日期：MM.DD.YY。
+  String _memoryCardDate(String raw) {
+    final DateTime? t = DateTime.tryParse(raw)?.toLocal();
+    if (t == null) return "";
+    String two(int n) => n.toString().padLeft(2, "0");
+    return "${two(t.month)}.${two(t.day)}.${two(t.year % 100)}";
+  }
+
+  /// Muse 式「记忆」卡：黑白渐变、内高光、细描边，无彩色。
+  Widget _memoryCard(MobilePalette p, MemoryDocData doc) {
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    final String date = _memoryCardDate(doc.updatedAt);
+    // 浅色：纯白卡 + 描边/投影/浅灰渐变拉开与页面底的区分；暗色：黑卡 + 冷白高光。
+    final Color titleColor = dark ? Colors.white : const Color(0xFF111112);
+    final Color enColor = dark
+        ? Colors.white.withValues(alpha: 0.62)
+        : const Color(0xFF8E8E96);
+    final Color dateColor = dark
+        ? Colors.white.withValues(alpha: 0.86)
+        : const Color(0xFF111112).withValues(alpha: 0.72);
+    final Color heartColor = dark
+        ? Colors.white.withValues(alpha: 0.62)
+        : const Color(0xFF111112).withValues(alpha: 0.26);
+    return Container(
+      height: 158,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(26),
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: dark
+              ? const <Color>[Color(0xFF232326), Color(0xFF111113), Color(0xFF030304)]
+              : const <Color>[Color(0xFFFFFFFF), Color(0xFFF4F4F6), Color(0xFFE3E3E8)],
+          stops: const <double>[0.0, 0.55, 1.0],
+        ),
+        border: Border.all(
+          color: dark
+              ? Colors.white.withValues(alpha: 0.12)
+              : Colors.black.withValues(alpha: 0.10),
+          width: 0.5,
+        ),
+        boxShadow: <BoxShadow>[
+          BoxShadow(
+            color: Colors.black.withValues(alpha: dark ? 0.55 : 0.13),
+            blurRadius: dark ? 28 : 30,
+            offset: Offset(0, dark ? 12 : 10),
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(26),
+        child: Stack(
+          children: <Widget>[
+            // 左下角一团很淡的冷白高光，做出黑卡面的磨砂层次。
+            // 2026-12-28 用户定：右上角那团冷白高光太突兀，已删除，不再加回。
+            Positioned(
+              left: -56,
+              bottom: -96,
+              child: Container(
+                width: 190,
+                height: 190,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: RadialGradient(
+                    colors: <Color>[
+                      dark
+                          ? Colors.white.withValues(alpha: 0.07)
+                          : Colors.black.withValues(alpha: 0.05),
+                      Colors.white.withValues(alpha: 0),
+                    ],
+                    stops: const <double>[0.0, 0.70],
                   ),
                 ),
               ),
-            ],
-          ),
-        ));
-        continue;
-      }
-      final String item = line.replaceFirst(RegExp(r"^(?:[-*•·]|\d+[.、)])\s+"), "");
-      out.add(Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Padding(
-              padding: const EdgeInsets.only(top: 1),
-              child: Text("-",
-                  style: TextStyle(
-                      fontSize: 13.5, height: 1.75, color: markColor)),
             ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                item,
-                style: TextStyle(
-                  fontSize: 13.5,
-                  height: 1.75,
-                  color: p.textPrimary,
+            // 顶部内高光：一条从白到透明的细亮边，黑卡不糊成一块死黑。
+            Positioned.fill(
+              child: IgnorePointer(
+                child: Container(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(26),
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: <Color>[
+                        Colors.white.withValues(alpha: dark ? 0.08 : 0.92),
+                        Colors.white.withValues(alpha: 0),
+                      ],
+                      stops: const <double>[0.0, 0.16],
+                    ),
+                  ),
                 ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 18, 18, 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: <Widget>[
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        "记忆",
+                        style: TextStyle(
+                          fontSize: 21,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.6,
+                          height: 1.25,
+                          color: titleColor,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        "MEMORY",
+                        style: TextStyle(
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: 2.2,
+                          color: enColor,
+                        ),
+                      ),
+                    ],
+                  ),
+                  Row(
+                    children: <Widget>[
+                      Text(
+                        date,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w500,
+                          letterSpacing: 0.8,
+                          color: dateColor,
+                          fontFeatures: const <FontFeature>[
+                            FontFeature.tabularFigures(),
+                          ],
+                        ),
+                      ),
+                      const Spacer(),
+                      Icon(
+                        Icons.favorite_rounded,
+                        size: 18,
+                        color: heartColor,
+                      ),
+                    ],
+                  ),
+                ],
               ),
             ),
           ],
         ),
-      ));
-    }
-    return out;
-  }
-
-  Widget _memoryDocFoot(MobilePalette p, MemoryDocData doc) {
-    final String age = _ageLabel(doc.updatedAt);
-    final String right = <String>[
-      "${doc.itemCount} 条",
-      if (doc.sourceCount > 0) "来自 ${doc.sourceCount} 段对话",
-    ].join(" · ");
-    return Row(
-      children: <Widget>[
-        if (age.isNotEmpty)
-          Text.rich(
-            TextSpan(
-              children: <InlineSpan>[
-                TextSpan(
-                    text: "上次更新 ",
-                    style: TextStyle(color: p.textMuted)),
-                TextSpan(
-                  text: age,
-                  style: TextStyle(
-                      fontWeight: FontWeight.w700, color: p.textSecondary),
-                ),
-              ],
-            ),
-            style: const TextStyle(fontSize: 11.5),
-          ),
-        const Spacer(),
-        Text(
-          right,
-          style: TextStyle(fontSize: 11.5, color: p.textMuted),
-        ),
-      ],
+      ),
     );
   }
 
-  Widget _memoryProfileJump(MobilePalette p) {
+  Widget _memoryListPanel(MobilePalette p, List<_MemRow> rows) {
     final bool dark = Theme.of(context).brightness == Brightness.dark;
-    return MobileGlassPanel(
-      radius: BorderRadius.circular(16),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(16),
-        onTap: () {
-          Navigator.of(context).push<void>(
-            MaterialPageRoute<void>(
-              builder: (_) => MobileAgentArchivePage(
-                kind: AgentArchiveKind.profile,
-                agentName: widget.agentName,
-              ),
-            ),
-          );
-        },
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 11, 10, 11),
-          child: Row(
-            children: <Widget>[
-              Container(
-                width: 28,
-                height: 28,
-                decoration: BoxDecoration(
-                  color: _tileBg(dark),
-                  borderRadius: BorderRadius.circular(9),
-                  border: Border.all(color: _hair(dark), width: 0.8),
+    final Color hair = dark
+        ? Colors.white.withValues(alpha: 0.08)
+        : Colors.black.withValues(alpha: 0.06);
+    return Container(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(22),
+        color: dark ? const Color(0xFF0E0E10) : Colors.white,
+        border: Border.all(
+          color: dark
+              ? Colors.white.withValues(alpha: 0.10)
+              : Colors.black.withValues(alpha: 0.05),
+          width: 0.5,
+        ),
+        boxShadow: dark
+            ? null
+            : <BoxShadow>[
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.06),
+                  blurRadius: 18,
+                  offset: const Offset(0, 8),
                 ),
-                child: Icon(Icons.person_outline_rounded,
-                    size: 15, color: p.textSecondary),
+              ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(22),
+        child: Column(
+          children: <Widget>[
+            for (int i = 0; i < rows.length; i++) ...<Widget>[
+              if (i > 0)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Container(height: 0.5, color: hair),
+                ),
+              InkWell(
+                onTap: () => unawaited(_openMemoryRowSheet(rows[i])),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.baseline,
+                    textBaseline: TextBaseline.alphabetic,
+                    children: <Widget>[
+                      Expanded(
+                        child: Text(
+                          rows[i].text,
+                          style: TextStyle(
+                            fontSize: 14,
+                            height: 1.5,
+                            letterSpacing: 0.1,
+                            color: p.textPrimary,
+                          ),
+                        ),
+                      ),
+                      if (rows[i].meta.isNotEmpty) ...<Widget>[
+                        const SizedBox(width: 12),
+                        Text(
+                          rows[i].meta,
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            color: p.textMuted,
+                            fontFeatures: const <FontFeature>[
+                              FontFeature.tabularFigures(),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
               ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 单条记忆底部浮层：日期 / 那句话 / 来源一句 / 改一改 · 忘掉。
+  Future<void> _openMemoryRowSheet(_MemRow row) async {
+    final MemoryDocData? doc = _doc;
+    if (doc == null || _busy) return;
+    bool doEdit = false;
+    bool doForget = false;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (BuildContext ctx) {
+        final bool dark = Theme.of(ctx).brightness == Brightness.dark;
+        final MobilePalette p = MobileTheme.of(ctx);
+        final Color sheet = dark ? const Color(0xFF121214) : Colors.white;
+        final Color solidBg = dark ? Colors.white : const Color(0xFF111112);
+        final Color solidFg = dark ? const Color(0xFF0A0A0A) : Colors.white;
+        return SafeArea(
+          top: false,
+          child: Container(
+            decoration: BoxDecoration(
+              color: sheet,
+              borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+              boxShadow: const <BoxShadow>[
+                BoxShadow(color: Color(0x52000000), blurRadius: 50, offset: Offset(0, -18)),
+              ],
+            ),
+            padding: const EdgeInsets.fromLTRB(20, 8, 20, 26),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Center(
+                  child: Container(
+                    width: 34,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: dark
+                          ? Colors.white.withValues(alpha: 0.14)
+                          : Colors.black.withValues(alpha: 0.10),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                if (row.meta.isNotEmpty)
+                  Text(
+                    row.meta,
+                    style: TextStyle(fontSize: 11, color: p.textMuted),
+                  ),
+                const SizedBox(height: 8),
+                Text(
+                  row.text,
+                  style: TextStyle(
+                    fontSize: 21,
+                    fontWeight: FontWeight.w700,
+                    height: 1.42,
+                    letterSpacing: 0.2,
+                    color: p.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  row.meta.isNotEmpty ? "记在 ${row.meta.replaceAll("·", "·")} 那天的聊天里" : "记在聊天里",
+                  style: TextStyle(fontSize: 11.5, color: p.textMuted),
+                ),
+                const SizedBox(height: 22),
+                Row(
                   children: <Widget>[
-                    Text(
-                      "他是谁、他的偏好",
-                      style: TextStyle(
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w600,
-                        height: 1.3,
-                        color: p.textPrimary,
+                    Expanded(
+                      flex: 13,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () {
+                          doEdit = true;
+                          Navigator.pop(ctx);
+                        },
+                        child: Container(
+                          height: 48,
+                          decoration: BoxDecoration(
+                            color: solidBg,
+                            borderRadius: BorderRadius.circular(24),
+                          ),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: <Widget>[
+                              Icon(Icons.edit_outlined, size: 16, color: solidFg),
+                              const SizedBox(width: 6),
+                              Text(
+                                "改一改",
+                                style: TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                  color: solidFg,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
                       ),
                     ),
-                    const SizedBox(height: 2),
-                    Text(
-                      "关于他本人的事在「画像」里，不重复记在这",
-                      style: TextStyle(
-                        fontSize: 11,
-                        height: 1.35,
-                        color: p.textMuted,
+                    const SizedBox(width: 9),
+                    Expanded(
+                      flex: 10,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () {
+                          doForget = true;
+                          Navigator.pop(ctx);
+                        },
+                        child: Container(
+                          height: 48,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(24),
+                            border: Border.all(
+                              color: dark
+                                  ? Colors.white.withValues(alpha: 0.14)
+                                  : Colors.black.withValues(alpha: 0.10),
+                              width: 0.5,
+                            ),
+                          ),
+                          child: Center(
+                            child: Text(
+                              "忘掉",
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                                color: p.textSecondary,
+                              ),
+                            ),
+                          ),
+                        ),
                       ),
                     ),
                   ],
                 ),
-              ),
-              _chevron(p),
-            ],
+              ],
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
+    if (!mounted) return;
+    if (doEdit) {
+      unawaited(_openMemoryDocEditor());
+    } else if (doForget) {
+      unawaited(_forgetMemoryRow(row));
+    }
+  }
+
+  Future<void> _forgetMemoryRow(_MemRow row) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    final MemoryDocSaveResult res = await _api.forgetMemoryDocLine(row.text);
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (!res.ok || res.doc == null) {
+      _toast(res.error.isNotEmpty ? res.error : "没忘掉，再试一次");
+      return;
+    }
+    setState(() => _doc = res.doc);
+    _toast("忘掉了");
   }
 
   List<Widget> _buildMemory(MobilePalette p, MemoryCenterData data) {
@@ -1193,18 +1440,19 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
         ),
       ];
     }
+    final List<_MemRow> rows = _memoryRows(doc);
     final List<Widget> out = <Widget>[
-      const SizedBox(height: 2),
-      _memoryAboutNote(p),
+      const SizedBox(height: 4),
+      _memoryCard(p, doc),
     ];
-    if (doc.isEmpty) {
+    if (rows.isEmpty) {
       out.addAll(<Widget>[
-        const SizedBox(height: 26),
+        const SizedBox(height: 22),
         Text(
           "我们之间还没写下什么。多聊聊，值得留下的我会自己写进来。",
-          style: TextStyle(fontSize: 14, height: 1.75, color: p.textSecondary),
+          style: TextStyle(fontSize: 14, height: 1.7, color: p.textSecondary),
         ),
-        const SizedBox(height: 18),
+        const SizedBox(height: 16),
         Align(
           alignment: Alignment.centerLeft,
           child: GestureDetector(
@@ -1237,13 +1485,9 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
         ),
       ]);
     } else {
-      out.add(const SizedBox(height: 16));
-      out.addAll(_memoryDocWidgets(p, doc.text));
-      out.add(const SizedBox(height: 18));
-      out.add(_memoryDocFoot(p, doc));
+      out.add(const SizedBox(height: 14));
+      out.add(_memoryListPanel(p, rows));
     }
-    out.add(const SizedBox(height: 14));
-    out.add(_memoryProfileJump(p));
     return out;
   }
 
@@ -2376,4 +2620,12 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
     final String yy = (t.year % 100).toString().padLeft(2, "0");
     return "$yy-$mm-$dd";
   }
+}
+
+/// 记忆清单的一行：一句话 + 可选日期（从「MM.DD · 」前缀拆出）+ 所属节。
+class _MemRow {
+  const _MemRow({required this.text, required this.meta, required this.section});
+  final String text;
+  final String meta;
+  final String section;
 }

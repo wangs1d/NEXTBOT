@@ -47,12 +47,13 @@ test("计划不改现状：说'下个月搬去成都'后，居住地仍是兴义
     assert.equal(plan?.fact.planState, "pending");
     assert.equal(store.getFact("u1", "居住地")?.value, "兴义");
 
-    const block = store.renderForPrompt("u1");
-    assert.ok(block);
-    assert.ok(block!.includes("〔计划〕成都"));
-    assert.ok(block!.includes("尚未发生"));
+    const plans = store.getPlannedFacts("u1");
+    assert.equal(plans.length, 1);
+    assert.equal(plans[0]!.value, "成都");
+    assert.equal(plans[0]!.planState, "pending");
+    assert.equal(plans[0]!.validFrom, "2026-11-05");
     // 现状行不能被计划顶替
-    assert.ok(block!.includes("- 居住地：兴义"));
+    assert.equal(store.getFact("u1", "居住地")?.value, "兴义");
   });
 });
 
@@ -78,10 +79,6 @@ test("到期无证据：只降级 lapsed'未确认'，绝不写成已发生", as
     assert.equal(plans[0]!.temporal, "upcoming"); // 没有被改写成 past
     assert.equal(store.getFact("u1", "居住地")?.value, "兴义"); // 现状没动
     assert.equal(store.getPastFacts("u1", "居住地").length, 0); // 没有伪造历史
-
-    const block = store.renderForPrompt("u1");
-    assert.ok(block!.includes("〔原计划〕成都"));
-    assert.ok(block!.includes("未确认是否发生"));
   });
 });
 

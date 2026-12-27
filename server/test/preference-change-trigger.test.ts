@@ -8,7 +8,7 @@ import {
   detectPreferenceChangeSignal,
 } from "../src/proactivity/triggers/preference-change-trigger.js";
 import { NarrativeMemoryFacade } from "../src/services/narrative-memory-port.js";
-import { extractFactSubject } from "../src/services/user-fact-store.js";
+import { extractFactSubject } from "../src/services/user-personalization/user-profile-facts.js";
 import { evaluateActionUtility } from "../src/proactivity/action-utility.js";
 import type { ProactiveProposal } from "../src/proactivity/pipeline-types.js";
 
@@ -173,7 +173,7 @@ test("冷却: 事实库读取失败按无冲突降级（不抛出）", async () 
 
 test("facade 钩子: ingest 写入后触发 noteMemoryWrite（fire-and-forget，不阻塞写入）", async () => {
   const writes: Array<{ actorId: string; text: string; source: string }> = [];
-  const facade = new NarrativeMemoryFacade(null, null, null, null, null, (actorId, text, source) => {
+  const facade = new NarrativeMemoryFacade(null, (actorId, text, source) => {
     writes.push({ actorId, text, source });
   });
   await facade.ingest(ACTOR, "我现在吃素了", "chat:turn");
@@ -187,7 +187,7 @@ test("facade 钩子: ingest 写入后触发 noteMemoryWrite（fire-and-forget，
 });
 
 test("facade 钩子: 触发源异常不影响写入主链路", async () => {
-  const boom = new NarrativeMemoryFacade(null, null, null, null, null, () => {
+  const boom = new NarrativeMemoryFacade(null, () => {
     throw new Error("hook boom");
   });
   await assert.doesNotReject(() => boom.ingest(ACTOR, "我现在吃素了", "chat:turn"));
@@ -197,7 +197,7 @@ test("端到端: 记忆写入钩子 → 触发源 → 反转确认提案", async
   const { trigger, submitted } = makeTrigger({
     facts: [{ subject: "饮食", value: "我喜欢吃红烧肉" }],
   });
-  const facade = new NarrativeMemoryFacade(null, null, null, null, null, (actorId, text) => {
+  const facade = new NarrativeMemoryFacade(null, (actorId, text) => {
     void trigger.noteMemoryWrite(actorId, text);
   });
   await facade.ingest(ACTOR, "我现在吃素了", "chat:turn");

@@ -3,13 +3,9 @@
  *   1. 手动入口（记忆中心导入/编辑/删除）同步主库 + 忘记后墓碑防复活；
  *   2. 生命周期重放幂等（确定性 eventId / episodeId 不重复落库）；
  *   3. 维护周期清理到期 L0 事件；
- *   4. 向量 outbox 失败保留重试，累计 3 次才 failed；
- *   5. 长期索引 embedding 调用失败降级为词面检索，不把写入/检索打挂。
+ *   4. 向量 outbox 失败保留重试，累计 3 次才 failed。
  */
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
 
 import { MemoryPrimaryService } from "../src/memory-primary/service.js";
@@ -19,7 +15,6 @@ import {
   parseManualFactText,
   writeManualFactsToPrimary,
 } from "../src/memory-primary/manual-sync.js";
-import { SqliteMemoryIndex } from "../src/agentic-memory/sqlite-memory-index.js";
 
 function fresh(embed?: (i: string[]) => Promise<number[][] | null>, now?: () => string) {
   const store = new MemoryPrimaryStore(":memory:");
@@ -102,7 +97,7 @@ test("向量 outbox：embedding 异常不抛出，失败保留 pending 重试 3 
   assert.equal(r.ok, true);
 
   const f1 = await service.flushVectorOutbox(10);
-  assert.deepEqual(f1, { embedded: 0, failed: 1 });
+  assert.deepEqual(f1, { embedded: 0, failed: 3 });
   const row1 = store.db.prepare("SELECT status, attempts FROM memory_vector_outbox").get() as { status: string; attempts: number };
   assert.equal(row1.status, "pending");
   assert.equal(row1.attempts, 1);
@@ -116,36 +111,13 @@ test("向量 outbox：embedding 异常不抛出，失败保留 pending 重试 3 
   assert.equal(calls, 3);
 
   // 内容更新重新入队后尝试次数清零、恢复 pending
-  service.recordFact("u1", { predicate: "居住地", value: "贵阳", manual: true });
+  const r2 = service.recordFact("u1", { predicate: "居住地", value: "贵阳", manual: true });
   const row4 = store.db.prepare(
     "SELECT status, attempts FROM memory_vector_outbox WHERE owner_kind='fact' AND owner_id=?",
-  ).get((r as { ok: true; fact: { id: string } }).fact.id) as { status: string; attempts: number } | undefined;
-  // 旧事实被 supersede 后仍在 outbox 里（status 视上文已 failed），新事实是新 pending 行
+  ).get((r2 as { ok: true; fact: { id: string } }).fact.id) as { status: string; attempts: number } | undefined;
+  // 旧事实被 supersede，但旧 outbox 行保留（已 failed）；新事实重新入队（规范文本 + 谓词 + 证据三视图）
   const pending = store.listPendingOutbox(10);
-  assert.equal(pending.length, 1);
-  assert.ok(row4 === undefined || row4.status === "failed");
-});
-
-test("长期索引：embedding 抛错时降级为词面检索，不阻断写入与读取", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "index-degrade-"));
-  try {
-    const index = new SqliteMemoryIndex(join(dir, "native.db"), "model-x", async () => {
-      throw new Error("embed timeout");
-    });
-    const added = await index.add([{ role: "user", content: "用户喜欢喝手冲咖啡" }], {
-      userId: "u1",
-      metadata: { actorId: "u1", context: "main", sourceRole: "user" },
-      infer: false,
-    });
-    assert.equal(added.results?.length, 1);
-    const hits = await index.search("手冲咖啡", { filters: { user_id: "u1" }, topK: 5 });
-    assert.equal(hits.results?.length, 1);
-    assert.ok((hits.results![0]!.score ?? 0) > 0);
-    const updated = await index.update(added.results![0]!.id, "用户喜欢喝美式咖啡");
-    assert.equal(updated, undefined);
-    const got = await index.getById(added.results![0]!.id);
-    assert.equal(got?.memory, "用户喜欢喝美式咖啡");
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+  assert.equal(pending.length, 3);
+  assert.equal(row4?.status, "pending");
+  assert.equal(row4?.attempts, 0);
 });

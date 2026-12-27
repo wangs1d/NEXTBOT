@@ -29,9 +29,17 @@ import { openSqlite } from "../storage/sqlite.js";
  * outbox（hm_memory_jobs）与它同库才能保证固化状态一致。
  */
 export function resolveMemoryDbPath(jsonPath?: string): string {
-  const base =
-    jsonPath ?? process.env.AGENT_HUMAN_MEMORY_FILE?.trim() ?? join(getDataDir(), "human-memory.json");
-  return base.endsWith(".json") ? `${base.slice(0, -5)}.sqlite` : `${base}.sqlite`;
+  // 2026-12-27 统一单库：旧 human-memory.sqlite 已退役；默认落进唯一主库
+  // memory-primary.db（hm_turns / hm_memory_jobs 等表与主库同文件）。
+  // 显式 jsonPath / 环境变量仍保留给测试与独立实例隔离使用。
+  const explicit = jsonPath ?? process.env.AGENT_HUMAN_MEMORY_FILE?.trim();
+  if (!explicit) {
+    return (
+      process.env.AGENT_MEMORY_PRIMARY_DB?.trim() ||
+      join(getDataDir(), "agentic_memory", "memory-primary.db")
+    );
+  }
+  return explicit.endsWith(".json") ? `${explicit.slice(0, -5)}.sqlite` : `${explicit}.sqlite`;
 }
 
 export interface GraphCollections {

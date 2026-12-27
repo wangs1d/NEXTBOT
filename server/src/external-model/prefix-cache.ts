@@ -35,7 +35,10 @@ export type PreparePromptCachePlanArgs = {
    * 同一签名（model/variant/baseSystem/includeRenderProtocol）的 stableSystemPrompt
    * 以首轮为快照冻结——后续轮稳定层字节完全一致，DeepSeek 隐式前缀缓存可
    * 命中 system+历史 前缀。稳定层记忆中途写入（画像抽取/理解修订）下一会话
-   * 生效，本会话内动态层不受影响。STABLE_PROMPT_SESSION_FREEZE=0 关闭。
+   * 生效，本会话内动态层不受影响。唯一例外：稳定层最底部的【常驻画像】快照
+   * （memory.residentProfile）按内容 revision 做整块版本切换（见
+   * freezeStableForSession），TTL 冷却刷新后才换新版本。
+   * STABLE_PROMPT_SESSION_FREEZE=0 关闭。
    */
   sessionId?: string;
   /**
@@ -232,10 +235,16 @@ export function preparePromptCachePlan(
     args.includeRenderProtocol !== false,
   );
 
-  // P0-1② 会话级冻结：同会话+同签名沿用首轮 stable 快照（字节稳定 → 前缀
-  // 缓存可命中）。冻结只覆盖 requestSystemMessages/promptCache key 的 stable
-  // 部分；fullSystemPrompt 的动态段与 tailDynamicContext 每轮照常新鲜。
-  const frozenStable = freezeStableForSession(args, stableSystemPrompt);
+  // P0-1② 会话级冻结 + 常驻画像版本切换（2026-12-27）：同会话+同签名沿用首轮
+  // stable 快照（字节稳定 → 前缀缓存可命中）；但稳定层最底部的【常驻画像】
+  // 快照带内容版本号（revision）：快照刷新出了新内容时整份稳定层换新版本，
+  // 而不是把新旧版本拼在一起。冻结只覆盖 requestSystemMessages/promptCache key
+  // 的 stable 部分；fullSystemPrompt 的动态段与 tailDynamicContext 每轮照常新鲜。
+  const frozenStable = freezeStableForSession(
+    args,
+    stableSystemPrompt,
+    stableMemoryRevision(args.memory),
+  );
   const stableToUse = frozenStable;
   const fullToUse =
     dynamicSystemPrompt && frozenStable !== stableSystemPrompt
@@ -281,21 +290,39 @@ export function preparePromptCachePlan(
 }
 
 /**
- * 会话级稳定层快照（P0-1②，2026-09-29）：key = sessionId|model|variant|baseHash|renderFlag。
+ * 会话级稳定层快照（P0-1②，2026-09-29；2026-12-27 加版本切换）。
+ * key = sessionId|model|variant|baseHash|renderFlag。
  * 首轮写入快照；后续轮无论稳定层记忆是否中途更新（画像抽取每轮写、理解档案
  * 修订等），都沿用首轮字节——更新下个会话自然生效。无 sessionId / 开关关闭 /
  * LRU 淘汰后重开新快照：行为退回逐轮渲染（正确性不受影响，只是缓存差）。
+ *
+ * 版本切换（2026-12-27）：稳定层里的慢变位【常驻画像】（memory.residentProfile）
+ * 内容寻址渲染，revision = 它的内容哈希。rev 不变 → 沿用首轮快照（哪怕后台
+ * 又写了新事实，最多等快照 TTL 刷新窗）；rev 变了（快照按 TTL 冷却刷新出
+ * 新内容）→ 整份稳定层一步换成新版本（不跨版本拼接），前缀只在常驻块及之后
+ * 失效一次，前面的 base/规则/人格/能力/技能索引照常命中。
  */
-const SESSION_STABLE_SNAPSHOT = new Map<string, string>();
+type SessionStableSnapshot = {
+  revision: string;
+  stableSystemPrompt: string;
+};
+const SESSION_STABLE_SNAPSHOT = new Map<string, SessionStableSnapshot>();
 const SESSION_STABLE_SNAPSHOT_MAX = 256;
 
 function stableFreezeEnabled(): boolean {
   return envEnabled("STABLE_PROMPT_SESSION_FREEZE", true);
 }
 
+/** 稳定层慢变版本号：目前只有常驻核心画像带版本（其余稳定层记忆维持会话冻结语义）。 */
+function stableMemoryRevision(memory?: AgentPromptMemoryContext): string {
+  const resident = memory?.residentProfile ?? "";
+  return resident ? createHash("sha256").update(resident).digest("hex").slice(0, 12) : "none";
+}
+
 function freezeStableForSession(
   args: PreparePromptCachePlanArgs,
   stableSystemPrompt: string,
+  revision: string,
 ): string {
   if (!args.sessionId || !stableFreezeEnabled()) return stableSystemPrompt;
   const key = [
@@ -306,17 +333,19 @@ function freezeStableForSession(
     args.includeRenderProtocol !== false ? "r1" : "r0",
   ].join("|");
   const existing = SESSION_STABLE_SNAPSHOT.get(key);
-  if (existing !== undefined) {
+  if (existing && existing.revision === revision) {
     // LRU touch
     SESSION_STABLE_SNAPSHOT.delete(key);
     SESSION_STABLE_SNAPSHOT.set(key, existing);
-    return existing;
+    return existing.stableSystemPrompt;
   }
-  if (SESSION_STABLE_SNAPSHOT.size >= SESSION_STABLE_SNAPSHOT_MAX) {
+  if (!existing && SESSION_STABLE_SNAPSHOT.size >= SESSION_STABLE_SNAPSHOT_MAX) {
     const oldest = SESSION_STABLE_SNAPSHOT.keys().next().value as string | undefined;
     if (oldest !== undefined) SESSION_STABLE_SNAPSHOT.delete(oldest);
   }
-  SESSION_STABLE_SNAPSHOT.set(key, stableSystemPrompt);
+  // 新会话首轮 / 常驻画像快照换版本：直接以本次渲染结果为整份新快照覆盖旧版本。
+  SESSION_STABLE_SNAPSHOT.delete(key);
+  SESSION_STABLE_SNAPSHOT.set(key, { revision, stableSystemPrompt });
   return stableSystemPrompt;
 }
 

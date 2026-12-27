@@ -6,7 +6,7 @@
  *   1. 传 profileContext 时，同一次请求里带【当前用户画像】+ profileOps schema，
  *      返回的 profileOps 被严格解析；
  *   2. 不传 profileContext（普通轮）时 prompt 体积不变，不含画像段；
- *   3. ingest 低信号路径产出的 profileOps 经写入钩子透出（记忆写入行为不变）；
+ *   3. （已退役）ingest 低信号路径测试随 Mem0 第二套索引下线；
  *   4. 画像聚合器消费 profileOps 走确定性落位（无第二次 LLM）。
  */
 
@@ -15,9 +15,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { MemoryIndex as Memory } from "../src/agentic-memory/memory-index.js";
 
-import { AgenticMemoryIngestService, type Mem0WriteEvent } from "../src/agentic-memory/ingest.js";
 import { extractUnified, type UnifiedLlmClient } from "../src/agentic-memory/unified-extractor.js";
 import { UserProfileAggregator } from "../src/brain/user-profile-aggregator.js";
 
@@ -92,55 +90,7 @@ test("统一抽取：普通轮不带 profileContext 时 prompt 不增加画像�
   assert.ok(!user!.content.includes("【当前用户画像】"), "普通轮不应注入当前画像");
 });
 
-test("ingest 低信号：不再捎带画像抽取，候选交给夜间批处理（唯一路径）", async () => {
-  const { client } = capturingClient({
-    ...BASE_PAYLOAD,
-    profileOps: [{ op: "ADD", section: "interest", line: "喜欢钓鱼" }],
-  });
-  const memory = {
-    add: async () => ({ results: [] }),
-  } as unknown as Memory;
-
-  const ingest = new AgenticMemoryIngestService(memory);
-  ingest.setExtractionClient(client);
-  let snapshotRequested = 0;
-  ingest.setProfileSnapshotProvider(async () => {
-    snapshotRequested += 1;
-    return "# 用户画像\n- 居住地：杭州";
-  });
-
-  const events: Mem0WriteEvent[] = [];
-  ingest.addWriteHook((e) => events.push(e));
-
-  // 2026-11-13：PROFILE_WRITE_SCHEDULING 回滚档已删除，低信号轮不再有第二条
-  // 抽取路径。行为与旧 batch 档一致，但不再依赖环境变量。
-  await ingest.ingestText("actor-merge-prof-batch", "test-source", "我喜欢钓鱼", { context: "main" });
-  await new Promise((r) => setTimeout(r, 100));
-
-  assert.equal(snapshotRequested, 0, "低信号轮不读画像快照（省每轮注入成本）");
-  assert.equal(events.length, 0, "低信号轮不透出 profileOps（夜间批处理覆盖）");
-});
-
-test("ingest 低信号：统一写入者缺位时不落 Mem0（不再有第二套抽取语义）", async () => {
-  let addCalls = 0;
-  const memory = {
-    add: async () => {
-      addCalls += 1;
-      return { results: [] };
-    },
-  } as unknown as Memory;
-
-  const ingest = new AgenticMemoryIngestService(memory);
-  // 不设 lowSignalSink = 统一写入者未接管（AGENT_MEMORY_CONSOLIDATION_ENABLED=0）
-  await ingest.ingestText("actor-no-writer", "test-source", "今天天气不错", { context: "main" });
-
-  assert.equal(
-    addCalls,
-    0,
-    "统一写入者缺位时低信号内容直接丢弃——旧实现会直写 Mem0(infer:true)，" +
-      "那是与 extractUnified 语义不一致的第二套抽取器",
-  );
-});
+// （已退役）ingest 低信号路径两条测试随 Mem0 第二套索引下线；低信号候选统一走 memory-consolidation-service + unified-side-channels。
 
 test("统一抽取：偏好/沟通类无「字段：」前缀的整句按 section 补默认字段，不再被静默丢弃", async () => {
   const { client } = capturingClient({

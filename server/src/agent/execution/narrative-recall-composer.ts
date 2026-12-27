@@ -33,20 +33,6 @@ export function appendWorkingMemorySummary(
   return narrativeRecall ? narrativeRecall + block : block.trim();
 }
 
-export function appendRecentConversationHistory(
-  narrativeRecall: string | undefined,
-  recentConversationHistory: string,
-  threadMessageCount = -1,
-): string | undefined {
-  if (!recentConversationHistory) return narrativeRecall;
-  if (threadMessageCount >= 12) return narrativeRecall;
-
-  const hint =
-    "The following is recap context for reference resolution and topic continuity, not the user's latest instruction.";
-  const block = `\n\n[recent-conversation-recap]\n${hint}\n${recentConversationHistory}`;
-  return narrativeRecall ? narrativeRecall + block : block.trim();
-}
-
 export function appendLearningDecisionGuidance(
   narrativeRecall: string | undefined,
   recallItems: MemoryRecallItem[] | undefined,

@@ -234,8 +234,11 @@ export function decodeLegacyText(text: string): EnvelopeBlock[] {
   }
   flush();
 
-  // 恒返回门：哪怕空文本也给一个 text 块，下游永不面对零块信封
-  if (blocks.length === 0) return [textBlock("")];
+  // 空文本 → 零块（2026-12-25 根因修正）：此前这里有一条「恒返回门」——
+  // 空文本也塞一个 text="" 的块。空 text 块不是正文，却被客户端 v2 信封解析
+  // 当成「本轮有结构化产出」，语音投递轮（finalText="" 且无卡）因此每轮都在
+  // 语音条下面多落一条空文本气泡。空集投影 projectToText([]) === ""，
+  // 可逆约束不受影响；有正文/有结构时块照常产出。
   return blocks;
 }
 
@@ -287,12 +290,13 @@ const V1_UNSUPPORTED_FORMS = new Set(["video", "data_brief", "image_result"]);
 /** 组装本轮统一信封。所有旧字段由它展开，调用方不再各自派生。 */
 export function buildRenderEnvelope(input: RenderEnvelopeInput): RenderEnvelope {
   const blocks: EnvelopeBlock[] = decodeLegacyText(input.finalText ?? "");
-  // 恒返回门：正文可能被形态块/结构化块完全占满（如只有 [RENDER_AS:video]
-  // 的卡片轮），也必须有 text 块作为正文与语音的落点。
-  // raw 为空 → 不改变 finalText 投影。
-  if (!blocks.some((b) => b.type === "text")) {
-    blocks.push({ type: "text", text: "", raw: "" });
-  }
+  // 正文落点（2026-12-25 根因修正）：正文可能被形态块/结构化块完全占满
+  // （如只有 [RENDER_AS:video] 的卡片轮），这时才需要一个空 text 块作为正文
+  // 与语音的落点。补齐动作挪到下方所有块组装完之后，且仅在 blocks 非空时补：
+  // 整轮什么都没有（语音投递轮、空正文无卡等）时 blocks 保持为空，绝不伪造
+  // 只有一个空 text 块的信封——那种信封会被客户端当成「本轮有结构化产出」，
+  // 在语音条下面多落一条空文本气泡。
+  const hasTextBlock = blocks.some((b) => b.type === "text");
 
   // 中途推送的结构化卡：编成 card 块，位置在正文之后、媒体之前。
   //
@@ -332,6 +336,12 @@ export function buildRenderEnvelope(input: RenderEnvelopeInput): RenderEnvelope 
   }
   if (followups.length > 0) {
     blocks.push({ type: "followups", items: followups, raw: "" });
+  }
+
+  // 正文落点补齐（见上）：仅在有卡/媒体/摘要/接续建议等非文本块时才补。
+  // 放在首位保持「text 块在卡/媒体之前」的块序；raw 为空 → 不改变 finalText 投影。
+  if (!hasTextBlock && blocks.length > 0) {
+    blocks.unshift({ type: "text", text: "", raw: "" });
   }
 
   const finalText = projectToText(blocks);

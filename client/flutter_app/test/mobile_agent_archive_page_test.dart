@@ -208,28 +208,43 @@ void main() {
     expect(find.text("能接住他的梗，也敢顺口损他两句"), findsOneWidget);
   });
 
-  testWidgets("记忆页：「记忆」文件页 —— 顶栏 记忆 + 编辑 + 更多，正文纯文档，不再搬对话原话", (WidgetTester tester) async {
+  testWidgets("记忆页 v7：Muse 式记忆卡 + 朴素清单，不出现筛选器 / 徽标 / Markdown 符号", (WidgetTester tester) async {
     await _pump(tester, AgentArchiveKind.memory, _memoryData, doc: _memoryDoc);
 
-    // 顶栏：文件名就叫「记忆」，右侧铅笔 + ⋯
-    expect(find.text("记忆"), findsOneWidget);
+    // 顶栏：最左返回 + 记忆 + 铅笔 + ⋯；页面里另有卡片标题「记忆」
+    expect(find.byTooltip("返回"), findsOneWidget);
+    expect(find.text("记忆"), findsNWidgets(2));
+    expect(find.text("MEMORY"), findsOneWidget);
     expect(find.byTooltip("编辑记忆"), findsOneWidget);
     expect(find.byTooltip("更多"), findsOneWidget);
-    // 正文是四节 Markdown 文档
-    expect(find.text("我们的约定"), findsOneWidget);
-    expect(find.text("一起走过的"), findsOneWidget);
-    expect(find.text("我记得的第一次"), findsOneWidget);
+    // 清单：一句 + 日期，不再是 ## / - 文档
     expect(find.text("每周日晚上，帮他把下周安排过一遍。"), findsOneWidget);
-    expect(find.text("10.02 · 第一次见面"), findsOneWidget);
-    expect(find.textContaining("About this file", findRichText: true),
-        findsOneWidget);
-    // 页底分工出口 + 计数脚注
-    expect(find.text("他是谁、他的偏好"), findsOneWidget);
-    expect(find.text("4 条 · 来自 5 段对话"), findsOneWidget);
+    expect(find.text("一起挑了两张壁纸。"), findsOneWidget);
+    expect(find.text("第一次见面"), findsOneWidget);
+    expect(find.text("10·02"), findsOneWidget);
+    expect(find.text("我们的约定"), findsNothing);
+    expect(find.text("一起走过的"), findsNothing);
+    expect(find.textContaining("##", findRichText: true), findsNothing);
+    expect(find.textContaining("About this file", findRichText: true), findsNothing);
+    // 无筛选器、无徽标、无多余说明文案、无页底画像跳转卡
+    expect(find.text("全部"), findsNothing);
+    expect(find.text("一直生效"), findsNothing);
+    expect(find.text("他是谁、他的偏好"), findsNothing);
     // 不再把 episodic 原话 / 承诺 / 长期记忆原文平铺上屏
     expect(find.text("昨天去爬了宝石山"), findsNothing);
     expect(find.text("下周三面试"), findsNothing);
     expect(find.text("用户养的猫叫年糕"), findsNothing);
+
+    // 点一条记忆 → 底部浮层：那句话 + 日期 + 来源一句 + 改一改 / 忘掉
+    await tester.tap(find.text("第一次见面"));
+    await tester.pumpAndSettle();
+    expect(find.text("改一改"), findsOneWidget);
+    expect(find.text("忘掉"), findsOneWidget);
+    expect(find.text("记在 10·02 那天的聊天里"), findsOneWidget);
+
+    // 返回键在最左侧（x < 40），不会跑到屏幕中间
+    final Rect back = tester.getRect(find.byTooltip("返回"));
+    expect(back.left, lessThan(40));
   });
 
   testWidgets("导入记忆页：Muse 版式 —— 提示词 / 粘贴框 / 添加记忆", (WidgetTester tester) async {

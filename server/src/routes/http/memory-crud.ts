@@ -10,85 +10,62 @@
 // 或 hook 没覆盖，裸传别人邮箱就能读、改、删别人的全部长期记忆。
 // 单条 memory id 还要过 `memoryEntryBelongsTo`：不能凭一个 id 改别人的条目。
 //
-// 编辑/删除后会失效记忆目录缓存（memory-inventory），保证下一轮召回即见最新。
 // 画像文件由 UserProfileAggregator 按轮次增量维护，这里仅提供只读视图。
 import type { FastifyInstance } from "fastify";
 
 import { requireActor } from "../../http/request-actor.js";
-import { getAgenticMemoryRuntime, getMemoryComponents } from "../../agentic-memory/index.js";
+import { getMemoryComponents } from "../../agentic-memory/index.js";
 import { getMemorySuppressionStore } from "../../agentic-memory/memory-suppression.js";
 import { getMemoryLifecycleService } from "../../agentic-memory/memory-lifecycle-controller.js";
 import { getRerankStatsSnapshot } from "../../agentic-memory/rerank-cross-encoder.js";
 import { canonicalFactField } from "../../agentic-memory/structured-fact-store.js";
-import { actorIdVariants } from "../../agentic-memory/actor-key.js";
-import { getGlobalMemoryInventory } from "../../brain/memory-inventory.js";
 import { UserProfileAggregator } from "../../brain/user-profile-aggregator.js";
 import { forgetMemoryTarget } from "../../services/memory-forget-service.js";
-import {
-  forgetManualDerivedFromPrimary,
-  replaceManualFactsInPrimary,
-} from "../../memory-primary/index.js";
+import { replaceManualFactsInPrimary } from "../../memory-primary/index.js";
+
+type PrimaryMemoryItem = {
+  id: string;
+  content: string;
+  createdAt?: string;
+  updatedAt?: string;
+  source?: string;
+  importance?: number;
+  highSignal?: boolean;
+};
+
+type OwnedPrimaryItem =
+  | { kind: "fact"; rawId: string; text: string; fact: import("../../memory-primary/types.js").MemoryFact }
+  | { kind: "episode"; rawId: string; text: string; episode: import("../../memory-primary/types.js").MemoryEpisode };
+
+function primaryItemText(fact: { predicate: string; value: string }): string {
+  return `${fact.predicate}：${fact.value}`;
+}
 
 /**
- * 这条记忆 id 是否属于 `actorId`（按索引 actor_id 分区逐变体确认）。
- *
- * 优先用 MemoryIndex.getById(id, variant) 做带 actor 过滤的 O(1) 查询；实现不支持
- * getById 时退回逐变体分页扫描。读失败/查不到 → 视为不属于（fail-closed）：编辑和
- * 删除是破坏性操作，宁可回 404 也不赌。
+ * 在 memory-primary（唯一权威）里定位一条属于 actorId 的可见记忆。
+ * 统一 ID 约定：fact → "mem:fact:<id>"，episode → "mem:ep:<id>"；也接受裸 id。
  */
-async function findOwnedMemoryRecord(
-  actorId: string,
-  id: string,
-): Promise<{ record: Mem0Record; variant: string } | null> {
-  const runtime = getAgenticMemoryRuntime();
-  if (!runtime?.memory?.getById) return null;
-  const variants = new Set(actorIdVariants(actorId));
-  for (const variant of actorIdVariants(actorId)) {
-    try {
-      const item = (await runtime.memory.getById(id, variant)) as Mem0Record | null;
-      if (!item) continue;
-      const metaActor = item.metadata?.actorId;
-      if (metaActor && !variants.has(metaActor)) continue;
-      return { record: item, variant };
-    } catch {
-      /* 逐变体失败继续 */
-    }
+function findOwnedPrimaryItem(actorId: string, id: string): OwnedPrimaryItem | null {
+  const primary = getMemoryComponents().primary;
+  if (!primary) return null;
+  const trimmed = id.trim();
+  if (!trimmed) return null;
+  const factId = trimmed.startsWith("mem:fact:") ? trimmed.slice("mem:fact:".length) : trimmed;
+  const episodeId = trimmed.startsWith("mem:ep:") ? trimmed.slice("mem:ep:".length) : trimmed;
+  if (trimmed.startsWith("mem:fact:") || !trimmed.startsWith("mem:ep:")) {
+    const fact = primary.listFacts(actorId, { status: "all", limit: 5000 }).find(
+      (f) => f.id === factId && f.status !== "forgotten",
+    );
+    if (fact) return { kind: "fact", rawId: fact.id, text: primaryItemText(fact), fact };
+  }
+  if (trimmed.startsWith("mem:ep:") || !trimmed.startsWith("mem:fact:")) {
+    const episode = primary.listEpisodes(actorId, { includeExpired: true }).find(
+      (e) => e.id === episodeId && e.status !== "forgotten",
+    );
+    if (episode) return { kind: "episode", rawId: episode.id, text: episode.summary, episode };
   }
   return null;
 }
-
-async function memoryEntryBelongsTo(actorId: string, id: string): Promise<boolean> {
-  if (await findOwnedMemoryRecord(actorId, id)) return true;
-  const runtime = getAgenticMemoryRuntime();
-  if (!runtime?.memory || runtime.memory.getById) return false;
-  const PAGE = 500;
-  const variants = new Set(actorIdVariants(actorId));
-  for (const variant of actorIdVariants(actorId)) {
-    try {
-      for (let offset = 0; ; offset += PAGE) {
-        const page = (await runtime.memory.getAll({
-          filters: { user_id: variant },
-          topK: PAGE,
-          offset,
-        })) as { results?: Mem0Record[] };
-        const rows = page.results ?? [];
-        if (rows.some((r) => r.id === id && (!r.metadata?.actorId || variants.has(r.metadata.actorId)))) return true;
-        if (rows.length < PAGE) break;
-      }
-    } catch {
-      /* 逐变体查失败 → 继续；全失败即 false */
-    }
-  }
-  return false;
-}
-
-type Mem0Record = {
-  id: string;
-  memory?: string;
-  metadata?: { actorId?: string; source?: string; importance?: number; highSignal?: boolean };
-  createdAt?: string;
-  updatedAt?: string;
-};
 
 export function registerMemoryCrudRoutes(app: FastifyInstance): void {
   app.get("/api/memory/items", async (request, reply) => {
@@ -97,37 +74,43 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
     // 就能读出别人的全部长期记忆条目。
     const actorId = requireActor(request, reply, { mode: "device" });
     if (!actorId) return;
-    const runtime = getAgenticMemoryRuntime();
-    if (!runtime?.memory) {
-      return reply.code(503).send({ ok: false, error: "记忆系统未启用（检查 OPENAI_API_KEY / AGENT_AGENTIC_MEMORY_ENABLED）" });
+    const primary = getMemoryComponents().primary;
+    if (!primary) {
+      return reply.code(503).send({ ok: false, error: "记忆系统未启用（memory-primary 未初始化）" });
     }
     const keyword = String(query.q ?? "").trim().toLowerCase();
     const limit = Math.min(Math.max(Number(query.limit) > 0 ? Number(query.limit) : 200, 1), 1000);
     try {
-      // mem0ai v3 getAll 强制 filters.user_id；actor 存量数据两种形式并存，逐形式扫
-      const records: Mem0Record[] = [];
-      for (const variant of actorIdVariants(actorId)) {
-        const allResult = (await runtime.memory.getAll({
-          topK: 10000,
-          filters: { user_id: variant },
-        })) as { results?: Mem0Record[] };
-        records.push(...(allResult.results ?? []));
+      // 2026-12-27：长期记忆唯一权威 = memory-primary；不再读第二套索引。
+      const items: PrimaryMemoryItem[] = [];
+      for (const fact of primary.listFacts(actorId, { status: "active", limit: 5000 })) {
+        items.push({
+          id: `mem:fact:${fact.id}`,
+          content: primaryItemText(fact),
+          createdAt: fact.createdAt,
+          updatedAt: fact.updatedAt,
+          source: fact.sourceRef ?? undefined,
+          importance: fact.pinned ? 1 : undefined,
+          highSignal: fact.pinned,
+        });
       }
-      const items = records
-        .filter((m) => (m.metadata?.actorId ?? actorId) === actorId)
-        .filter((m) => !keyword || String(m.memory ?? "").toLowerCase().includes(keyword))
+      for (const episode of primary.listEpisodes(actorId)) {
+        if (episode.status !== "active") continue;
+        items.push({
+          id: `mem:ep:${episode.id}`,
+          content: episode.summary,
+          createdAt: episode.createdAt,
+          updatedAt: episode.updatedAt,
+          source: "episode",
+          importance: episode.salience,
+          highSignal: episode.permanent,
+        });
+      }
+      const filtered = items
+        .filter((m) => !keyword || m.content.toLowerCase().includes(keyword))
         .sort((a, b) => String(b.updatedAt ?? b.createdAt ?? "").localeCompare(String(a.updatedAt ?? a.createdAt ?? "")))
-        .slice(0, limit)
-        .map((m) => ({
-          id: m.id,
-          content: String(m.memory ?? ""),
-          createdAt: m.createdAt,
-          updatedAt: m.updatedAt,
-          source: m.metadata?.source,
-          importance: m.metadata?.importance,
-          highSignal: m.metadata?.highSignal === true,
-        }));
-      return { ok: true, actorId, count: items.length, items };
+        .slice(0, limit);
+      return { ok: true, actorId, count: filtered.length, items: filtered };
     } catch (err) {
       return reply.code(500).send({
         ok: false,
@@ -144,27 +127,37 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
     const content = String(body.content ?? "").trim();
     if (!id) return reply.code(400).send({ ok: false, error: "id required" });
     if (!content) return reply.code(400).send({ ok: false, error: "content required（清空请直接删除）" });
-    const runtime = getAgenticMemoryRuntime();
-    if (!runtime?.memory) {
+    const primary = getMemoryComponents().primary;
+    if (!primary) {
       return reply.code(503).send({ ok: false, error: "记忆系统未启用" });
     }
     try {
-      // 归属校验：只能改自己名下的记忆（索引层按 actor_id 过滤，逐变体确认归属）
-      const owned = await findOwnedMemoryRecord(actorId, id);
+      const owned = findOwnedPrimaryItem(actorId, id);
       if (!owned) return reply.code(404).send({ ok: false, error: "记忆不存在" });
-      const before = owned.record;
-      // 主库同步（唯一权威源）：先写新并验证成功，再撤旧；失败关闭不返回假 ok
-      const primary = getMemoryComponents().primary;
-      if (primary && before?.memory && before.memory.trim() !== content.trim()) {
-        const rep = replaceManualFactsInPrimary(primary, actorId, before.memory, content, {
-          sourceRef: `memory-crud:update:${id}`,
+      if (owned.kind === "fact") {
+        // 主库事实：写新并验证成功后再撤旧；失败关闭不返回假 ok
+        const rep = replaceManualFactsInPrimary(primary, actorId, owned.text, content, {
+          sourceRef: `memory-crud:update:${owned.rawId}`,
         });
         if (!rep.ok) {
           return reply.code(409).send({ ok: false, error: "主库事实写入失败，已保留原记忆", rejected: rep.result.rejected });
         }
+      } else {
+        // 情景记忆：重建摘要（新情景入主库，旧情景撤回），保持发生时间/主题等字段
+        const ep = owned.episode;
+        primary.addEpisode(actorId, {
+          summary: content,
+          occurredAt: ep.occurredAt,
+          participants: ep.participants,
+          topics: ep.topics,
+          salience: ep.salience,
+          permanent: ep.permanent,
+          expiresAt: ep.expiresAt,
+          sourceEventIds: ep.sourceEventIds,
+          metadata: { ...(ep.metadata ?? {}), editedFrom: ep.id },
+        });
+        primary.forget(actorId, { episodeId: ep.id, reason: "manual_edit" });
       }
-      await runtime.memory.update(id, content, owned.variant);
-      getGlobalMemoryInventory()?.invalidate(actorId);
       return { ok: true, id };
     } catch (err) {
       return reply.code(500).send({
@@ -180,23 +173,20 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
     if (!actorId) return;
     const id = String(body.id ?? "").trim();
     if (!id) return reply.code(400).send({ ok: false, error: "id required" });
-    const runtime = getAgenticMemoryRuntime();
-    if (!runtime?.lifecycle) {
+    const primary = getMemoryComponents().primary;
+    if (!primary) {
       return reply.code(503).send({ ok: false, error: "记忆系统未启用" });
     }
     try {
-      // 归属校验：不能凭一个 id 删掉别人的记忆（删除也带 actor 过滤，归属不符不记删除）
-      const owned = await findOwnedMemoryRecord(actorId, id);
+      // 归属校验：只在请求者自己的主库分区里定位；归属不符不记删除
+      const owned = findOwnedPrimaryItem(actorId, id);
       if (!owned) return reply.code(404).send({ ok: false, error: "记忆不存在或删除失败" });
-      const before = owned.record;
-      const deleted = await runtime.lifecycle.deleteByIds([id], { actorId: owned.variant });
-      if (deleted.length === 0) {
+      const out = owned.kind === "fact"
+        ? primary.forget(actorId, { factId: owned.rawId, reason: "manual_delete" })
+        : primary.forget(actorId, { episodeId: owned.rawId, reason: "manual_delete" });
+      if (out.forgottenFacts + out.forgottenEpisodes === 0) {
         return reply.code(404).send({ ok: false, error: "记忆不存在或删除失败" });
       }
-      // 主库同步：这条记忆承载的 L1 事实/情景一并遗忘
-      const primary = getMemoryComponents().primary;
-      if (primary && before?.memory) forgetManualDerivedFromPrimary(primary, actorId, before.memory, "manual_delete");
-      getGlobalMemoryInventory()?.invalidate(actorId);
       return { ok: true, id };
     } catch (err) {
       return reply.code(500).send({
@@ -333,45 +323,62 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
   app.get("/api/memory/life", async (request, reply) => {
     const actorId = requireActor(request, reply, { mode: "device" });
     if (!actorId) return;
-    const store = getMemoryComponents().lifeModel;
-    if (!store) return reply.code(503).send({ ok: false, error: "生活模型未启用" });
-    try {
-      const all = store.listEntities(actorId);
-      const byId = new Map(all.map((e) => [e.id, e]));
+    const components = getMemoryComponents();
+    const store = components.lifeModel;
+    if (store) {
+      try {
+        const all = store.listEntities(actorId);
+        const byId = new Map(all.map((e) => [e.id, e]));
+        return {
+          ok: true,
+          actorId,
+          selfAgentEdge: store.getSelfAgentEdge(actorId),
+          entities: all
+            .filter((e) => e.kind !== "self")
+            .map((e) => ({
+              id: e.id,
+              kind: e.kind,
+              name: e.canonicalName,
+              aliases: e.aliases,
+              sensitivity: e.sensitivity,
+              lastSeenAt: e.lastSeenAt,
+            })),
+          relations: store
+            .getEdges(actorId)
+            .filter((e) => e.kind !== "self_agent")
+            .map((e) => ({
+              id: e.id,
+              kind: e.kind,
+              subKind: e.subKind,
+              intimacy: e.intimacy,
+              sentiment: e.sentiment,
+              status: e.status,
+              from: byId.get(e.fromEntityId)?.canonicalName ?? e.fromEntityId,
+              to: byId.get(e.toEntityId)?.canonicalName ?? e.toEntityId,
+            })),
+        };
+      } catch (err) {
+        return reply.code(500).send({
+          ok: false,
+          error: `读取生活模型失败: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    }
+    // 完全统一后无独立 life_model 库：实体/关系直接读 memory-primary 的 L3 投影。
+    if (components.primary) {
+      const { listPrimaryLifeGraph } = await import("../../memory-primary/legacy-store-facades.js");
+      const graph = listPrimaryLifeGraph(components.primary, actorId);
       return {
         ok: true,
         actorId,
-        selfAgentEdge: store.getSelfAgentEdge(actorId),
-        entities: all
-          .filter((e) => e.kind !== "self")
-          .map((e) => ({
-            id: e.id,
-            kind: e.kind,
-            name: e.canonicalName,
-            aliases: e.aliases,
-            sensitivity: e.sensitivity,
-            lastSeenAt: e.lastSeenAt,
-          })),
-        relations: store
-          .getEdges(actorId)
-          .filter((e) => e.kind !== "self_agent")
-          .map((e) => ({
-            id: e.id,
-            kind: e.kind,
-            subKind: e.subKind,
-            intimacy: e.intimacy,
-            sentiment: e.sentiment,
-            status: e.status,
-            from: byId.get(e.fromEntityId)?.canonicalName ?? e.fromEntityId,
-            to: byId.get(e.toEntityId)?.canonicalName ?? e.toEntityId,
-          })),
+        selfAgentEdge: null,
+        entities: graph.entities.map((e) => ({
+          id: e.id, kind: e.kind, name: e.name, aliases: e.aliases, sensitivity: e.sensitivity, lastSeenAt: e.lastSeenAt,
+        })),
+        relations: graph.relations,
       };
-    } catch (err) {
-      return reply.code(500).send({
-        ok: false,
-        error: `读取生活模型失败: ${err instanceof Error ? err.message : String(err)}`,
-      });
     }
+    return reply.code(503).send({ ok: false, error: "记忆系统未启用" });
   });
 
   /** 「忘掉这个人」：实体 + 边 + 轨迹 + 该实体名下事实 三清（隐私级物理删除）。 */
@@ -379,23 +386,51 @@ export function registerMemoryCrudRoutes(app: FastifyInstance): void {
     const body = (request.body ?? {}) as { actorId?: string; entityId?: string; name?: string };
     const actorId = requireActor(request, reply, { mode: "device" });
     if (!actorId) return;
-    const store = getMemoryComponents().lifeModel;
-    if (!store) return reply.code(503).send({ ok: false, error: "生活模型未启用" });
+    const components = getMemoryComponents();
+    const store = components.lifeModel;
     const entityId = String(body.entityId ?? "").trim();
     const name = String(body.name ?? "").trim();
-    const entity = entityId
-      ? store.getEntity(actorId, entityId)
+    if (store) {
+      const entity = entityId
+        ? store.getEntity(actorId, entityId)
+        : name
+          ? store.findEntityByName(actorId, name)
+          : null;
+      if (!entity) return reply.code(404).send({ ok: false, error: "实体不存在" });
+      const removed = store.deleteEntity(actorId, entity.id);
+      const removedFacts = components.factStore?.deleteFactsByEntity(actorId, entity.canonicalName) ?? 0;
+      return {
+        ok: true,
+        entity: entity.canonicalName,
+        removedEntities: removed.entities,
+        removedEdges: removed.edges,
+        removedFacts,
+      };
+    }
+    // 主库 L3 投影：按实体名/ID 忘掉该人的全部事实与关系（统一走主库遗忘墓碑）。
+    const primary = components.primary;
+    if (!primary) return reply.code(503).send({ ok: false, error: "记忆系统未启用" });
+    const { listPrimaryLifeGraph } = await import("../../memory-primary/legacy-store-facades.js");
+    const graph = listPrimaryLifeGraph(primary, actorId);
+    const target = entityId
+      ? graph.entities.find((e) => e.id === entityId)
       : name
-        ? store.findEntityByName(actorId, name)
-        : null;
-    if (!entity) return reply.code(404).send({ ok: false, error: "实体不存在" });
-    const removed = store.deleteEntity(actorId, entity.id);
-    const removedFacts = getMemoryComponents().factStore?.deleteFactsByEntity(actorId, entity.canonicalName) ?? 0;
+        ? graph.entities.find((e) => e.name === name || e.aliases.includes(name))
+        : undefined;
+    if (!target) return reply.code(404).send({ ok: false, error: "实体不存在" });
+    const activeFacts = primary.listFacts(actorId, { status: "active", limit: 5000 });
+    const matches = activeFacts.filter((f) =>
+      f.entity === target.name || f.predicate === `指代·${target.name}` || f.value === target.name);
+    let removedFacts = 0;
+    for (const fact of matches) {
+      removedFacts += primary.forget(actorId, { factId: fact.id, reason: "life_entity_forget" }).forgottenFacts;
+    }
+    const remainingRelations = listPrimaryLifeGraph(primary, actorId).relations;
     return {
       ok: true,
-      entity: entity.canonicalName,
-      removedEntities: removed.entities,
-      removedEdges: removed.edges,
+      entity: target.name,
+      removedEntities: 1,
+      removedEdges: Math.max(0, graph.relations.length - remainingRelations.length),
       removedFacts,
     };
   });

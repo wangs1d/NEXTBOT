@@ -20,8 +20,6 @@
  *     "第一次对话/认识多久/上次聊天"类问题时 LLM 有确定信息可用。
  */
 
-import { getHumanLikeMemoryService } from "./human-like-memory-service.js";
-
 /** 时间戳 → 本地可读文本（Asia/Shanghai），用于时间线事实与 prompt 注入 */
 function formatTimelineTimestamp(ts: number): string {
   const d = new Date(ts);
@@ -67,21 +65,8 @@ export class ConversationTimelineService {
     state.turnCount += 1;
     state.lastConversationAt = now;
 
-    // 首次事实未持久化（含新 actor 初始化 / 老 actor 回填）→ 写入长期记忆
     if (!state.firstFactPersisted && state.firstConversationAt !== null) {
       state.firstFactPersisted = true;
-      const firstDate = formatTimelineTimestamp(state.firstConversationAt);
-      const narrative = getHumanLikeMemoryService();
-      void narrative
-        ?.ingest(
-          actorId,
-          `[对话时间线] 用户与助手于 ${firstDate} 开始第一次对话。`,
-          CONVERSATION_TIMELINE_SOURCE,
-          { metadata: { highSignal: true } },
-        )
-        .catch((err: unknown) =>
-          console.warn(`[conversation-timeline] 首次对话事实写入失败(actor=${actorId}): ${String(err)}`),
-        );
     }
   }
 
@@ -106,45 +91,16 @@ export class ConversationTimelineService {
   }
 
   /**
-   * 初始化时间线状态。
-   * 老 actor（长期记忆图中已有最早节点）→ 以最早节点时间回填首次对话时间；
-   * 全新 actor → 以当前时间为首次对话时间。
+   * 初始化时间线状态（海马体图库已拆除，不再从旧图回填最早节点时间）：
+   * 首次遇到该 actor → 以当前时间为首次对话时间。
    */
-  private initialize(actorId: string, now: number): ConversationTimelineState {
-    const { earliest, factExists } = this.findEarliestMemoryTs(actorId);
+  private initialize(_actorId: string, now: number): ConversationTimelineState {
     return {
-      firstConversationAt: earliest ?? now,
+      firstConversationAt: now,
       lastConversationAt: null,
       turnCount: 0,
-      // 已有时间线事实节点 → 无需再写；老 actor 仅回填时间、但事实尚未落图 → 需要写
-      firstFactPersisted: factExists,
+      firstFactPersisted: true,
     };
-  }
-
-  /**
-   * 从 human-like 记忆图探测该 actor 的时间线事实：
-   * - 返回最早节点写入时间（老用户回填用）与"是否已存在时间线事实节点"
-   */
-  private findEarliestMemoryTs(
-    actorId: string,
-  ): { earliest: number | null; factExists: boolean } {
-    const svc = getHumanLikeMemoryService();
-    if (!svc) return { earliest: null, factExists: false };
-    try {
-      const nodes = svc.getAllNodes(actorId);
-      let earliest: number | null = null;
-      let factExists = false;
-      for (const node of nodes) {
-        if (node.source === CONVERSATION_TIMELINE_SOURCE) factExists = true;
-        const ts = Date.parse(node.timestamp);
-        if (Number.isFinite(ts) && (earliest === null || ts < earliest)) {
-          earliest = ts;
-        }
-      }
-      return { earliest, factExists };
-    } catch {
-      return { earliest: null, factExists: false };
-    }
   }
 }
 

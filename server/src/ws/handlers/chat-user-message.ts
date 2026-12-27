@@ -2569,10 +2569,11 @@ async function processBatchedMessage(
       // 不再下发正文与正式 done——但**已流出的泡必须定稿**。客户端前台 watchdog
       // 自 2026-10-28 起已移除（操作不设时间上限），不发收尾帧那些泡会一直转圈。
       //
-      // 收尾帧刻意**不带 renderEnvelope**：信封一定会补一个 text 块（buildRenderEnvelope
-      // 的恒返回门），而渲染层「序列里有 text 块就只按块渲染正文」——空 text 块会把
-      // 泡的正文吞掉。不带信封时客户端走「无 v2 信封」路径：bubbles 按 id 定稿
-      // （文本 = 已流出的过程话），正文由消息自身的 text 承载，正是要的效果。
+      // 收尾帧刻意**不带 renderEnvelope**：信封在有卡/媒体等结构时会补一个
+      // 空 text 块（buildRenderEnvelope 的正文落点补齐），而渲染层「序列里有
+      // text 块就只按块渲染正文」——空 text 块会把泡的正文吞掉。不带信封时
+      // 客户端走「无 v2 信封」路径：bubbles 按 id 定稿（文本 = 已流出的过程话），
+      // 正文由消息自身的 text 承载，正是要的效果。
       // finalText 为空 → 不冒充正文、不弹后台通知；本分支在 WAL 回写之前，
       // 被打断的轮不落聊天记录（下一轮才是定稿）。
       try {

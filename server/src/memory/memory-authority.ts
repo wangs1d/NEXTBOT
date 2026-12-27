@@ -42,16 +42,10 @@ export type MemoryDomain =
   | "identity"; // 身份域：Agent 自我身份
 
 export type MemorySlotId =
-  | "structured_facts"
   | "user_profile"
-  | "memory_summary"
-  | "user_understanding"
-  | "life_models"
   | "memory_events"
   | "commitments"
-  | "memory_index"
   | "memory_primary"
-  | "cognition_graph"
   | "agent_name";
 
 /** 生产者：运行时标识 + 真正落库的文件（相对 src 的 posix 路径）。 */
@@ -84,35 +78,9 @@ export type MemorySlotSpec = {
 
 export const MEMORY_AUTHORITY: Record<MemorySlotId, MemorySlotSpec> = {
   // ───────────────────────── 画像域 ─────────────────────────
-  structured_facts: {
-    domain: "profile",
-    authority: "sqlite:agentic-memory.db#structured_facts",
-    owner: "agentic-memory/structured-fact-store.ts",
-    producers: [
-      { id: "StructuredFactStore", file: "agentic-memory/structured-fact-store.ts" },
-      // 统一抽取写钩子（对话内实时）：判断与落库都在装配层。
-      { id: "UnifiedExtractionHook", file: "bootstrap/create-app-services.ts" },
-      // 夜间画像批抽取：决策在 profile-write-scheduler，落库同样走统一钩子。
-      { id: "ProfileBatchHook", file: "bootstrap/create-app-services.ts" },
-      { id: "UserProfileAggregator", file: "brain/user-profile-aggregator.ts" },
-      { id: "ProfileManageRoute", file: "routes/http/profile-manage.ts" },
-      // 手机端记忆中心：用户确认/纠正/遗忘事实的语义写入口（复用事实库事务）。
-      { id: "MemoryCenterRoute", file: "routes/http/memory-center.ts" },
-      { id: "OnboardingIntroService", file: "services/onboarding-intro-service.ts" },
-      // 夜间巩固抽到档案字段时也落这里（2026-11-13 词表统一）：
-      // 此前夜间把同样的事实另存一份到行式 JSON 库，两边字段名还不一样。
-      { id: "NightlyMemoryTaskService", file: "services/nightly-memory-task-service.ts" },
-    ],
-    readers: ["PromptContextBuilder", "ProfileFactAuthority", "NightlyMemoryTaskService"],
-    forbiddenWrites: [
-      "kv:agent-memory-sync.json#memory_facts",
-      "kv:agent-memory-sync.json#memory_preferences",
-      "json:user-facts/*.json",
-    ],
-    // 2026-11-13：knownViolations 清空。夜间巩固已改走权威库（词表统一），
-    // 行式 JSON 库里的档案字段副本在 UserFactStore.load 时自动清扫退场，
-    // 契约与现实不再有已知出入。
-  },
+  // 2026-12-27 完全统一：旧 structured_facts / user_understanding / life_models 已退出生产，
+  // 不再作为独立权威槽位；事实、理解、实体/关系全部收敛到 memory_primary。
+  // USER_PROFILE.md 仅在主库无内容时作为旧文件兼容回退；主库有事实后读写均走主库投影。
   user_profile: {
     domain: "profile",
     authority: "file:user_profiles/<actor>/USER_PROFILE.md",
@@ -133,50 +101,6 @@ export const MEMORY_AUTHORITY: Record<MemorySlotId, MemorySlotSpec> = {
     readers: ["PromptContextBuilder", "UserPersonalizationService"],
     // KV 全文副本已删除：画像以文件为唯一权威，读取时实时投影。
     forbiddenWrites: ["kv:agent-memory-sync.json#user_profile"],
-  },
-
-  // ───────────────────────── 叙事域 ─────────────────────────
-  memory_summary: {
-    domain: "narrative",
-    authority: "kv:agent-memory-sync.json#memory_summary",
-    owner: "services/agent-memory-sync-service.ts",
-    // 摘要槽已退役：白天只追加 L0，当前状态由 ContextCompiler 从权威库编译。
-    // 保留 owner 作为历史数据清理的唯一入口（healPollutedMemoryLines）。
-    producers: [
-      { id: "AgentMemorySyncService", file: "services/agent-memory-sync-service.ts" },
-    ],
-    readers: ["MemoryInventory"],
-    forbiddenWrites: [
-      "file:long-term-memory/*.json",
-      "kv:agent-memory-sync.json#memory_preferences",
-      "kv:agent-memory-sync.json#memory_facts",
-    ],
-  },
-
-  // ───────────────────────── 模型域 ─────────────────────────
-  user_understanding: {
-    domain: "model",
-    authority: "sqlite:agentic-memory.db#user_understanding",
-    owner: "agentic-memory/user-understanding-store.ts",
-    producers: [
-      { id: "UserUnderstandingStore", file: "agentic-memory/user-understanding-store.ts" },
-      { id: "UnifiedExtractionHook", file: "bootstrap/create-app-services.ts" },
-      { id: "ProfileBatchHook", file: "bootstrap/create-app-services.ts" },
-    ],
-    readers: ["PromptContextBuilder", "RecallGate"],
-  },
-  life_models: {
-    domain: "model",
-    authority: "sqlite:agentic-memory.db#life_*",
-    owner: "agentic-memory/life-model-store.ts",
-    producers: [
-      { id: "LifeModelStore", file: "agentic-memory/life-model-store.ts" },
-      // 事实写时顺带物化实体（同一 LLM 产物，零新增调用）
-      { id: "StructuredFactStore", file: "agentic-memory/structured-fact-store.ts" },
-      { id: "AppServices", file: "bootstrap/create-app-services.ts" },
-      { id: "ExperienceLearningLoop", file: "brain/memory-cognitive/memory-experience-learning-loop.ts" },
-    ],
-    readers: ["PromptContextBuilder", "MemoryCortex"],
   },
 
   // ───────────────────────── 账本域 ─────────────────────────
@@ -208,26 +132,8 @@ export const MEMORY_AUTHORITY: Record<MemorySlotId, MemorySlotSpec> = {
   },
 
   // ───────────────────────── 长期域 ─────────────────────────
-  // 长期语义索引（原 Mem0 OSS 已下线，2026-12-23 起为内置 SQLite 索引 native-index.db）：
-  // 只是读侧投影/兼容检索面，不是权威源。
-  memory_index: {
-    domain: "longterm",
-    authority: "sqlite:native-index.db#memory_index",
-    owner: "agentic-memory/ingest.ts",
-    producers: [
-      { id: "AgenticMemoryIngestService", file: "agentic-memory/ingest.ts" },
-      // 统一写入者 → 认知图 + 长期索引一次完成
-      { id: "MemoryBridgeService", file: "agentic-memory/memory-bridge-service.ts" },
-      // 叙事门面的直写入口（无 bridge 时的降级路径）
-      { id: "NarrativeMemoryFacade", file: "services/narrative-memory-port.ts" },
-      // 生命周期遗忘 / 溯源失效的删除
-      { id: "MemoryLifecycleService", file: "agentic-memory/memory-lifecycle.ts" },
-      { id: "ProvenanceService", file: "agentic-memory/provenance.ts" },
-    ],
-    readers: ["MemoryCortex", "MemoryBridgeService", "MemoryLifecycleService"],
-    forbiddenWrites: ["json:user-facts/*.json"],
-  },
   // 独立事实主库（memory-primary）：L0 证据 / L1 事实 / L2 情景 / L3 关系的唯一权威物理源。
+  // 2026-12-27：Mem0 时代长期语义索引槽（memory_index / native-index.db）已整体退役。
   memory_primary: {
     domain: "longterm",
     authority: "sqlite:memory-primary.db#memory_facts",
@@ -235,6 +141,9 @@ export const MEMORY_AUTHORITY: Record<MemorySlotId, MemorySlotSpec> = {
     producers: [
       { id: "MemoryPrimaryStore", file: "memory-primary/store.ts" },
       { id: "MemoryPrimaryService", file: "memory-primary/service.ts" },
+      // 旧记忆 API 的兼容门面：不是存储，读写全部经主库 service/gateway。
+      { id: "PrimaryFactFacade", file: "memory-primary/legacy-store-facades.ts" },
+      { id: "PrimaryUnderstandingFacade", file: "memory-primary/legacy-store-facades.ts" },
     ],
     readers: [
       "NarrativeMemoryPort",
@@ -245,24 +154,15 @@ export const MEMORY_AUTHORITY: Record<MemorySlotId, MemorySlotSpec> = {
       "PromptContextBuilder",
       "ProfileContextRecall",
       "BrainCenter",
+      "PrimaryFactFacade",
+      "PrimaryUnderstandingFacade",
+    ],
+    forbiddenWrites: [
+      "sqlite:agentic-memory.db#structured_facts",
+      "sqlite:agentic-memory.db#user_understanding",
+      "sqlite:agentic-memory.db#life_*",
     ],
   },
-  cognition_graph: {
-    domain: "longterm",
-    authority: "sqlite:human-memory.sqlite#hm_*",
-    owner: "services/human-like-memory-service.ts",
-    producers: [
-      { id: "HumanLikeMemoryService", file: "services/human-like-memory-service.ts" },
-      // 桥接：统一抽取产物落认知图
-      { id: "MemoryBridgeService", file: "agentic-memory/memory-bridge-service.ts" },
-      // 叙事门面的直写入口（无 bridge 时的降级路径）
-      { id: "NarrativeMemoryFacade", file: "services/narrative-memory-port.ts" },
-      // 联想记忆回灌：以「联想推测」身份写回认知图
-      { id: "MemoryCortex", file: "brain/memory-cortex.ts" },
-    ],
-    readers: ["MemoryCortex", "PromptContextBuilder"],
-  },
-
   // ───────────────────────── 身份域 ─────────────────────────
   agent_name: {
     domain: "identity",

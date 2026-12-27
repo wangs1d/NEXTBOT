@@ -5,8 +5,9 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { MemoryPrimaryStore } from "../src/memory-primary/store.js";
-import { MemoryPrimaryService, isPastQuery, parseAsOf } from "../src/memory-primary/service.js";
-import { buildPrimarySyncCandidates, searchSourceEventVerbatimCandidates } from "../src/agent/primary-memory-candidates.js";
+import { MemoryPrimaryService, parseAsOf } from "../src/memory-primary/service.js";
+import { recallResultToPromptCandidates, searchSourceEventVerbatimCandidates } from "../src/agent/primary-memory-candidates.js";
+import { getMemoryRecallKernel } from "../src/memory-primary/recall-kernel.js";
 import { compileMemoryContext } from "../src/agent/memory-context-compiler.js";
 import { extractProceduralDrafts } from "../src/memory-primary/procedural.js";
 
@@ -26,7 +27,7 @@ function setupHarness(tag: string) {
   };
 }
 
-test("双时态：validFrom/validTo 现实区间与 createdAt/supersededAt 系统事务快照彼此独立", () => {
+test("双时态：validFrom/validTo 现实区间与 createdAt/supersededAt 系统事务快照彼此独立", async () => {
   const h = setupHarness("bitemporal");
   try {
     const actor = "user-bitemporal-1";
@@ -75,11 +76,11 @@ test("双时态：validFrom/validTo 现实区间与 createdAt/supersededAt 系�
     // 相对/自然时间解析
     assert.ok(parseAsOf("2023年2月我住哪里"));
     assert.ok(parseAsOf("上个月我住哪", Date.parse("2024-05-20T00:00:00Z")));
-    assert.ok(isPastQuery("去年我住哪里"));
 
     // Prompt typed 候选：2023年6月 问居住地只出杭州、走 recall 段、带时点标签，不混当前北京
     h.setClock("2025-01-02T00:00:00.000Z");
-    const sync = buildPrimarySyncCandidates(p, actor, "2023年6月我住在哪里");
+    const res = await getMemoryRecallKernel(p).recall({ actorId: actor, query: "2023年6月我住在哪里", scene: "prompt", limit: 10 });
+    const sync = { candidates: recallResultToPromptCandidates(p, actor, res) };
     const stateCity = sync.candidates.filter((c) => c.section === "state" && /居住地|杭州|北京/.test(c.text));
     assert.equal(stateCity.length, 0, "asOf 历史问句不得混入当前居住地状态");
     const recallCity = sync.candidates.filter((c) => c.section === "recall" && c.text.includes("杭州"));
@@ -90,7 +91,7 @@ test("双时态：validFrom/validTo 现实区间与 createdAt/supersededAt 系�
   }
 });
 
-test("图谱多跳：3 跳链路 + 别名解析 + 真实证据 grounded + 读侧零写回 + 跨账号隔离", () => {
+test("图谱多跳：3 跳链路 + 别名解析 + 真实证据 grounded + 读侧零写回 + 跨账号隔离", async () => {
   const h = setupHarness("graph");
   try {
     const actor = "user-graph-1";
@@ -120,9 +121,10 @@ test("图谱多跳：3 跳链路 + 别名解析 + 真实证据 grounded + 读侧
     assert.ok(paths.some((x) => x.hops === 3 && x.text.includes("陈明")), `应命中3跳陈明，实际: ${JSON.stringify(paths.map((x) => x.text))}`);
 
     // Prompt 候选带完整 grounded 证据并过编译器 recall 段
-    const sync = buildPrimarySyncCandidates(p, actor, "我朋友公司的老板是谁");
-    const graphCand = sync.candidates.find((c) => c.reason === "primary_graph_multihop" && c.text.includes("陈明"));
-    assert.ok(graphCand, "buildPrimarySyncCandidates 应产出多跳图谱候选");
+    const res = await getMemoryRecallKernel(p).recall({ actorId: actor, query: "我朋友公司的老板是谁", scene: "prompt", limit: 10 });
+    const sync = { candidates: recallResultToPromptCandidates(p, actor, res) };
+    const graphCand = sync.candidates.find((c) => c.reason === "graph_multihop" && c.text.includes("陈明"));
+    assert.ok(graphCand, "统一召回内核应产出多跳图谱候选");
     assert.equal(graphCand!.metadata?.verification, "grounded");
     assert.ok((graphCand!.metadata?.evidence.length ?? 0) >= 3, "多跳候选应合并路径上各边证据");
     const compiled = compileMemoryContext({}, Date.now(), 1200, { candidates: sync.candidates });

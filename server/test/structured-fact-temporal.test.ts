@@ -78,7 +78,7 @@ test("真搬家仍按 latest-wins 覆盖（过去时态闸不挡住正常更新�
   });
 });
 
-test("渲染：现状一行 + 「此前」合并 superseded 与历史陈述，两件事不混淆", async () => {
+test("现状 + superseded 与历史陈述并存：现状不被历史值顶替", async () => {
   await withStore(async (store) => {
     store.applyFact({ actorId: "u1", field: "居住地", value: "杭州", confidence: 0.9 });
     store.applyFact({ actorId: "u1", field: "居住地", value: "上海", confidence: 0.9 });
@@ -91,20 +91,17 @@ test("渲染：现状一行 + 「此前」合并 superseded 与历史陈述，�
       confidence: 0.9,
     });
 
-    const block = store.renderForPrompt("u1");
-    assert.ok(block);
-    assert.ok(block!.includes("- 居住地：上海"));
-    assert.ok(block!.includes("（此前：杭州"));
-    assert.ok(block!.includes("浙江，2018"));
-    // 现状行不能被历史值顶替
-    assert.ok(!block!.includes("- 居住地：浙江"));
-    // 时间留在数据里；块头说明不会进入最终编译块，不能靠说明纠正时间。
-    assert.match(block!, /上海（\d{2}\/\d{2} 记录，(?:[^）]*)）/);
-    assert.ok(block!.includes("浙江，2018"));
+    assert.equal(store.getFact("u1", "居住地")?.value, "上海");
+    const past = store.getPastFacts("u1", "居住地");
+    assert.equal(past.length, 1);
+    assert.equal(past[0]!.value, "浙江");
+    assert.equal(past[0]!.eventTime, "2018");
+    const moved = store.getHistoryFor("u1", store.getFact("u1", "居住地")!.id, 1);
+    assert.equal(moved[0]?.value, "杭州");
   });
 });
 
-test("只有历史陈述的字段：不冒充现状，标〔历史〕并注明当前未知", async () => {
+test("只有历史陈述的字段：不冒充现状", async () => {
   await withStore(async (store) => {
     store.applyFact({
       actorId: "u1",
@@ -115,10 +112,10 @@ test("只有历史陈述的字段：不冒充现状，标〔历史〕并注明�
     });
 
     assert.equal(store.getFact("u1", "居住地"), null);
-    const block = store.renderForPrompt("u1");
-    assert.ok(block);
-    assert.ok(block!.includes("〔历史〕浙江"));
-    assert.ok(block!.includes("当前未知"));
+    const past = store.getPastFacts("u1", "居住地");
+    assert.equal(past.length, 1);
+    assert.equal(past[0]!.value, "浙江");
+    assert.equal(past[0]!.eventTime, "2019");
   });
 });
 

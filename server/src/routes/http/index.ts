@@ -8,7 +8,6 @@ import { registerFinanceIngestRoutes } from "./finance-ingest.js";
 import { registerIngestRoutes } from "./ingest.js";
 import { registerAgentCollaborationRoutes } from "./agent.js";
 import { registerBodyRoutes } from "./body.js";
-import { registerBrainRoutes } from "./brain.js";
 import { registerCatalogRoutes } from "./catalog.js";
 import { registerChatRoutes } from "./chat.js";
 import { registerClientManifestRoutes } from "./client-manifest.js";
@@ -449,8 +448,6 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
   });
   // 今日看板（常驻通知 + 桌面小组件共用；2026-12-12 起只出一句安心话）
   registerTodayBoardRoutes(app);
-  // Brain Center 路由（brainCenter 为 null 时端点返回 503 not enabled）
-  registerBrainRoutes(app, deps);
   // Body Center 路由（bodyCenter 为 null 时端点返回 503 not enabled）
   registerBodyRoutes(app, deps);
   // 购物建议能力（runtime 内置；商品图/商品库只读端点）

@@ -66,17 +66,17 @@ test("单值槽位：新值同事务 supersede 旧值；同值幂等；历史可
   assert.equal(old.supersededBy, (r as any).fact.id);
   assert.equal(old.validTo, "2025-06-01T00:00:00.000Z");
 
-  // 当前问题返回新值，不返回旧值
-  const cur = await service.search("u1", "我现在住哪里", { disableEmbedding: true });
+  // 当前问题返回新值，不返回旧值（无 embedding 的纯 BM25 路径按共享词面匹配）
+  const cur = await service.search("u1", "我现在居住地是什么", { disableEmbedding: true });
   assert.equal(cur[0]?.fact?.value, "贵州兴义");
   assert.ok(!cur.some((c) => c.fact?.value === "杭州"));
 
-  // 历史问题返回旧值
-  const past = await service.search("u1", "我以前住哪里", { disableEmbedding: true });
+  // 历史问题（显式包含历史版本）返回旧值
+  const past = await service.search("u1", "我以前居住地", { disableEmbedding: true, includeHistory: true });
   assert.ok(past.some((c) => c.fact?.value === "杭州"));
 
   // as-of 查询：2024 年时住杭州
-  const asOf = await service.search("u1", "我住哪里", { asOf: "2024-06-01T00:00:00.000Z", disableEmbedding: true });
+  const asOf = await service.search("u1", "我居住在哪里", { asOf: "2024-06-01T00:00:00.000Z", disableEmbedding: true });
   assert.equal(asOf[0]?.fact?.value, "杭州");
 
   // pinned 事实自动写入不得覆盖
@@ -282,10 +282,11 @@ test("统计与模型命名空间：向量按当前模型隔离存储", async ()
   service.recordFact("u1", { predicate: "称呼", value: "大哥", manual: true });
   const stats0 = service.getStats("u1");
   assert.equal(stats0.factsActive, 1);
-  assert.equal(stats0.vectorOutboxPending, 1);
+  // 三视图向量：规范文本 + 谓词 + 证据原话
+  assert.equal(stats0.vectorOutboxPending, 3);
   const flushed = await service.flushVectorOutbox(10);
-  assert.equal(flushed.embedded, 1);
-  assert.equal(service.getStats("u1").vectors, 1);
-  assert.equal(store.listVectors("u1", service.embeddingModel).length, 1);
+  assert.equal(flushed.embedded, 3);
+  assert.equal(service.getStats("u1").vectors, 3);
+  assert.equal(store.listVectors("u1", service.embeddingModel).length, 3);
   assert.equal(store.listVectors("u1", "some-other-model").length, 0);
 });

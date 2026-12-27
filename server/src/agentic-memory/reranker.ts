@@ -66,17 +66,39 @@ function warnThrottled(message: string): void {
 }
 
 const SYSTEM_PROMPT = [
-  "你是记忆召回相关性评判器。给定用户 Query 与若干编号候选记忆，",
+  "你是记忆召回相关性评判器。给定用户 Query 与若干按 1..N 编号的候选记忆，",
   "对每条候选独立打相关性分（0=完全无关，0.5=沾边，1=直接回答/强相关）。",
-  "只输出严格 JSON（不要任何其他文字）：",
-  '{"scores":[{"index":1,"score":0.0},{"index":2,"score":0.8},...]}',
-  "必须覆盖全部候选，index 与输入编号一致。",
+  "若多条候选表达同一事实，只给信息最规范、最完整的一条高分；重复/近义冗余条给低分（≤0.3）。",
+  "敏感信息（财务、健康等）只有与 Query 直接相关时才给高分。",
+  "只输出严格 JSON 数组（不要任何其他文字）：长度必须等于候选数 N，按编号顺序给分，",
+  "例如：[0.0,0.9,0.2,0.0]",
 ].join("\n");
 
 /** 从 LLM 输出剥 JSON（容忍 ``` 围栏与前后杂文） */
 function parseScoresOutput(output: string): Array<{ index: number; score: number }> | null {
   const fenced = output.match(/```(?:json)?\s*([\s\S]*?)```/);
   const body = fenced ? fenced[1]! : output;
+  // 紧凑数组格式（2026-12-27）：[0.0,0.9,0.2] —— 下标即候选编号顺序，输出 token 比
+  // 逐条 {"index":..,"score":..} 少一个数量级，直接压精排 LLM 的在途时间。
+  const arrStart = body.indexOf("[");
+  const arrEnd = body.lastIndexOf("]");
+  if (arrStart !== -1 && arrEnd > arrStart && !body.slice(0, arrStart).includes("{")) {
+    try {
+      const parsedArr: unknown = JSON.parse(body.slice(arrStart, arrEnd + 1));
+      if (
+        Array.isArray(parsedArr) &&
+        parsedArr.length > 0 &&
+        parsedArr.every((v) => typeof v === "number" && Number.isFinite(v))
+      ) {
+        return parsedArr.map((v, i) => ({
+          index: i + 1,
+          score: Math.max(0, Math.min(1, Number(v))),
+        }));
+      }
+    } catch {
+      // 回落到旧的对象格式解析
+    }
+  }
   const start = body.indexOf("{");
   const end = body.lastIndexOf("}");
   if (start === -1 || end === -1 || end <= start) return null;

@@ -1,22 +1,29 @@
+/**
+ * 叙事记忆端口（NarrativeMemoryPort）——记忆写入/召回的单一出口。
+ *
+ * 2026-12-27：海马体（HumanLikeMemoryService 认知图）、记忆桥接（MemoryBridgeService）
+ * 与 Mem0 旧双写链路已整体拆除。本端口只对接唯一权威源 memory-primary：
+ *   - 写入：ingest / writeDecided 经准入边界后直写主库（L0 证据 / L1 事实 / L2 情景 / L3 关系）；
+ *   - 召回：build*Recall 直接编译主库上下文块；
+ *   - 写入后钩子 onWrite 保留（偏好变更触发链路）。
+ */
 import { createHash } from "node:crypto";
-import type { AgenticMemoryIngestService } from "../agentic-memory/ingest.js";
-import type { AgenticMemoryRetrievalService } from "../agentic-memory/retrieval.js";
-import type { AgenticMemoryRecallCompressor } from "../agentic-memory/recall-compressor.js";
-import type { MemoryBridgeService } from "../agentic-memory/memory-bridge-service.js";
-import type {
-  HumanLikeMemoryRecallResult,
-  HumanLikeMemoryService,
-  MemoryContextKind,
-} from "./human-like-memory-service.js";
+import { isEphemeralActorId, isTestActorId } from "../agent/actor-id.js";
 import { resolveMemorySourceRole, type MemorySourceRole } from "./memory-source-role.js";
 import type { MemoryRecord } from "../agentic-memory/memory-record.js";
-import { createMemoryRecord, memoryRecordMetadata } from "../agentic-memory/memory-record.js";
-import { prepareMemoryWrite } from "../agentic-memory/write-policy.js";
-import { admissionMetadata, decideMemoryAdmission, type MemoryTier } from "../memory-hub/admission.js";
+import { createMemoryRecord } from "../agentic-memory/memory-record.js";
+import { decideMemoryAdmission, type MemoryTier } from "../memory-hub/admission.js";
 import type { MemoryPrimaryService, SpeakerRole } from "../memory-primary/index.js";
+import { getMemoryWriteGateway } from "../memory-primary/write-gateway.js";
 import { isJunkUtterance, isSyntheticActor } from "../memory-primary/service.js";
 import { extractDeterministicUserFacts } from "../agentic-memory/deterministic-facts.js";
-import { extractDeterministicRelationTriples, canonicalRelationPredicate, normalizeSubjectEntity, relationArity, type RelationTripleDraft } from "../agentic-memory/relation-triples.js";
+import {
+  extractDeterministicRelationTriples,
+  canonicalRelationPredicate,
+  normalizeSubjectEntity,
+  relationArity,
+  type RelationTripleDraft,
+} from "../agentic-memory/relation-triples.js";
 
 function predicateIsJunk(predicate: string): boolean {
   const p = (predicate ?? "").trim();
@@ -54,11 +61,11 @@ export type MemoryWriteProvenance = {
   expiresAt?: string;
   /** 合批前的逐条原始候选（主库 L0 逐字落这些，L1 证据从这些里选原话子串） */
   evidenceSources?: MemoryEvidenceSourceInput[];
-  /** 仅落带 TTL 的 L0 原始事件时间线，不写 L1/L2/旧长期图（LLM 判 reject 的普通用户输入也保留短期证据） */
+  /** 仅落带 TTL 的 L0 原始事件时间线，不写 L1/L2 */
   l0Only?: boolean;
 };
 
-/** persisted=false 表示至少一个必需落库侧未提交，调用方必须保留源流水重试。 */
+/** persisted=false 表示主库未提交，调用方必须保留源流水重试。 */
 export type WriteDecidedOutcome = { persisted: boolean; dropped?: boolean };
 
 export type NarrativeMemoryPort = {
@@ -77,12 +84,7 @@ export type NarrativeMemoryPort = {
   ): Promise<void>;
   /**
    * 统一写入者出口：候选已经过整合链路裁决（decideMemoryWrite / 回声过滤 /
-   * supersession），此处直接落库，不再二次决策。语义与 ingest 相同
-   * （海马体 + Mem0 [+ hybrid 索引]），只是免去重复 LLM 裁决。
-   *
-   * unified 传入时为统一抽取产物（extraction 已含 memories/facts/commitments/
-   * corrections）：Mem0 侧直存（infer:false）并经写入钩子驱动事实注册表等
-   * 下游，text 仅作为认知图/hybrid 索引侧的内容。
+   * supersession），此处直接落主库，不再二次决策。
    */
   writeDecided(
     actorId: string,
@@ -95,7 +97,7 @@ export type NarrativeMemoryPort = {
   buildCrossContextRecall(actorId: string, query: string): Promise<string>;
   buildDetailedRecall(actorId: string, query: string): Promise<string>;
   buildSourceRecall(actorId: string, query: string): Promise<string>;
-  /** 同 actor 近期是否已写过同一内容（写入回执；未接线返回 false） */
+  /** 同 actor 近期是否已写过同一内容（旧桥接已拆除，恒 false） */
   wasRecentlyWritten?(actorId: string, text: string): boolean;
   runSleepConsolidation(actorIds: string[]): Promise<
     Array<{
@@ -116,61 +118,24 @@ export type NarrativeMemoryPort = {
   getTelemetrySnapshot(): Record<string, unknown>;
 };
 
-/** 只保留有值的来源字段，避免把 undefined 写进 Mem0 metadata。 */
-function pickProvenance(provenance: MemoryWriteProvenance): MemoryWriteProvenance {
-  return {
-    ...(provenance.sourceEventId ? { sourceEventId: provenance.sourceEventId } : {}),
-    ...(provenance.sourceEventIds?.length ? { sourceEventIds: provenance.sourceEventIds } : {}),
-    ...(provenance.eventTime ? { eventTime: provenance.eventTime } : {}),
-    ...(provenance.sourceRole ? { sourceRole: provenance.sourceRole } : {}),
-    ...(provenance.record ? { record: provenance.record } : {}),
-    ...(provenance.memoryTier ? { memoryTier: provenance.memoryTier } : {}),
-    ...(provenance.hubReason ? { hubReason: provenance.hubReason } : {}),
-    ...(provenance.expiresAt ? { expiresAt: provenance.expiresAt } : {}),
-    ...(provenance.evidenceSources?.length ? { evidenceSources: provenance.evidenceSources } : {}),
-  };
-}
-
-async function unwrapRecall(
-  recall: Promise<HumanLikeMemoryRecallResult>,
-  compressor: AgenticMemoryRecallCompressor | null,
-): Promise<string> {
-  const result = await recall;
-  if (!result.text) return "";
-  return compressor ? compressor.compress(result.text) : result.text;
-}
-
 export class NarrativeMemoryFacade implements NarrativeMemoryPort {
   constructor(
-    private readonly agenticIngest: AgenticMemoryIngestService | null,
-    private readonly agenticRetrieval: AgenticMemoryRetrievalService | null,
-    private readonly compressor: AgenticMemoryRecallCompressor | null,
-    private readonly humanLikeMemory: HumanLikeMemoryService | null,
     /**
-     * 方案 A 记忆桥接（可选）。注入后写入走 bridge.writeUnified（认知图 + Mem0
-     * + 双向 linkage 一次完成），主召回走 buildFusedRecall（两路 RRF 融合）；
-     * 未注入（AGENT_MEMORY_BRIDGE_ENABLED=false / 单测）保持旧双写 + 短路召回。
+     * 独立事实主库（memory-primary，唯一权威源，2026-12-23）。写入：每轮记录 L0 证据事件；
+     * unified 抽取出的用户事实落 L1（证据必须逐字可回溯）；重要事件落 L2 情景。
+     * 召回：主库编译的【当前状态/计划中/相关回忆】上下文块。
      */
-    private readonly bridge: MemoryBridgeService | null = null,
+    private readonly primary: MemoryPrimaryService | null = null,
     /**
      * 记忆写入后钩子（方案 E 偏好变更触发链路）。fire-and-forget：
      * 写入成功后异步通知（如 PreferenceChangeTrigger.noteMemoryWrite），
      * 钩子失败不影响写入主链路。
      */
     private readonly onWrite?: (actorId: string, text: string, source: string) => void | Promise<void>,
-    /**
-     * 独立事实主库（memory-primary，唯一权威源，2026-12-23）。注入后：
-     *   - 写入：每轮记录 L0 证据事件；unified 抽取出的用户事实落 L1（证据必须逐字可回溯）；
-     *     重要事件落 L2 情景（低重要性带 14 天 TTL，高重要性永久）；
-     *   - 召回：在主链路召回文本前附上主库编译的【当前状态/计划中/相关回忆】上下文。
-     * 未注入（单测/未启用）时保持原行为。
-     */
-    private readonly primary: MemoryPrimaryService | null = null,
   ) {}
 
   /**
-   * 写入统一事实主库（返回是否成功提交主库写入；异常失败由 writeDecided 阻断旧库独写）。
-   * 原则：
+   * 写入统一事实主库（返回是否成功提交主库写入）。原则：
    *   1) L0 一律写原始候选原话（opts.evidenceSources），绝不把 `用户原话：“…”` 拼接摘要当用户原话；
    *   2) L1 事实证据 quote 必须逐字出现在某条真实 user L0 中，且值在该 quote 中，找不到就不落 L1；
    *   3) 显式遗忘/DELETE 先于新事实处理，新事实用新 L0 的 eventTime 触发重学；
@@ -194,6 +159,9 @@ export class NarrativeMemoryFacade implements NarrativeMemoryPort {
   ): boolean {
     const primary = this.primary;
     if (!primary || !actorId) return true;
+    // 写入侧身份契约（2026-12-27 收口）：匿名/占位身份与测试/压测前缀身份不写长期主库，
+    // 覆盖自原 write-policy（ingest 退役后由叙事端口统一兜底）。
+    if (isEphemeralActorId(actorId) || isTestActorId(actorId)) return true;
     const rawSources: MemoryEvidenceSourceInput[] = (opts?.evidenceSources?.length
       ? opts.evidenceSources
       : [{
@@ -293,7 +261,7 @@ export class NarrativeMemoryFacade implements NarrativeMemoryPort {
         if (!target) return false;
         const epistemicStatus = meta?.epistemicStatus === "inferred" ? "inferred"
           : meta?.epistemicStatus === "unverified" ? "unconfirmed" : "self_reported";
-        const outcome = primary.recordFact(actorId, {
+        const outcome = getMemoryWriteGateway(primary).writeFact(actorId, {
           entity: extra?.entity,
           predicate: field,
           value,
@@ -493,7 +461,6 @@ export class NarrativeMemoryFacade implements NarrativeMemoryPort {
     if (!base) return block;
     return `${block}\n\n${base}`;
   }
-
   async ingest(
     actorId: string,
     text: string,
@@ -507,7 +474,6 @@ export class NarrativeMemoryFacade implements NarrativeMemoryPort {
       record?: MemoryRecord;
     },
   ): Promise<void> {
-    const context = (opts?.context ?? "main") as MemoryContextKind;
     const record = opts?.record ?? createMemoryRecord({
       actorId,
       sourceRef: source,
@@ -530,49 +496,6 @@ export class NarrativeMemoryFacade implements NarrativeMemoryPort {
       record,
     });
     if (this.primary && !primaryOk) throw new Error("Primary memory write failed");
-    const tierMeta = admissionMetadata(admission);
-
-    if (this.bridge) {
-      const result = await this.bridge.writeUnified(actorId, source, text, {
-        context,
-        highSignal: opts?.highSignal === true,
-        sourceRole: record.sourceRole,
-        record,
-        memoryTier: admission.tier ?? undefined,
-        hubReason: admission.reason,
-        expiresAt: admission.expiresAt,
-      });
-      if (!result.ok) throw new Error(`Memory write incomplete: ${result.status ?? "failed"}`);
-      if (result.status !== "rejected") this.fireOnWrite(actorId, text, source);
-      return;
-    }
-
-    const prepared = prepareMemoryWrite(actorId, source, text);
-    if (prepared.rejected) return;
-    text = prepared.text;
-    if (!this.humanLikeMemory && !this.agenticIngest) throw new Error("No memory writer configured");
-
-    if (this.humanLikeMemory) {
-      await this.humanLikeMemory.ingest(actorId, text, source, {
-        context,
-        metadata: {
-          highSignal: opts?.highSignal === true,
-          ...memoryRecordMetadata(record),
-          ...tierMeta,
-        },
-        writer: opts?.writer ?? "NarrativeMemoryFacade",
-      });
-      await this.humanLikeMemory.flushPersistence();
-    }
-
-    if (this.agenticIngest) {
-      await this.agenticIngest.ingestText(actorId, source, text, {
-        highSignal: opts?.highSignal,
-        context,
-        sourceRole: record.sourceRole,
-        record,
-      });
-    }
     this.fireOnWrite(actorId, text, source);
   }
 
@@ -583,7 +506,6 @@ export class NarrativeMemoryFacade implements NarrativeMemoryPort {
     opts: { context: NarrativeMemoryContext; highSignal: boolean } & MemoryWriteProvenance,
     unified?: import("../agentic-memory/unified-extractor.js").UnifiedExtraction,
   ): Promise<WriteDecidedOutcome> {
-    const context = opts.context as MemoryContextKind;
     const record = opts.record ?? createMemoryRecord({
       actorId,
       sourceRef: opts.sourceEventId ? `event:${opts.sourceEventId}` : source,
@@ -601,94 +523,12 @@ export class NarrativeMemoryFacade implements NarrativeMemoryPort {
       highSignal: opts.highSignal,
     });
     if (admission.destination === "drop") return { persisted: true, dropped: true };
-    // 主库优先且失败关闭：主库写异常时不继续写旧库，避免主库空/旧而旧库单独前进的「双轨漂移」。
+    // 主库失败关闭：主库写异常时返回 persisted=false，调用方保留源流水重试。
     const primaryOk = this.writePrimary(actorId, text, source, opts, unified);
     if (this.primary && !primaryOk) return { persisted: false };
     if (opts.l0Only) return { persisted: true };
-    // 2026-12-23 修复：上游已裁决的 memoryTier 优先，重算准入不再覆盖它；
-    // 仅当上游未给 tier 时采用准入结果；long_term 一律不设过期时间。
-    const upstreamTier = opts.memoryTier === "timeline" || opts.memoryTier === "long_term" ? opts.memoryTier : null;
-    const effectiveTier = upstreamTier ?? admission.tier;
-    const effectiveExpiresAt = effectiveTier === "long_term" ? undefined : (opts.expiresAt ?? admission.expiresAt);
-    const tierMeta: Record<string, unknown> = effectiveTier
-      ? {
-          memoryTier: effectiveTier,
-          hubReason: admission.reason,
-          ...(effectiveExpiresAt ? { expiresAt: effectiveExpiresAt } : {}),
-        }
-      : admissionMetadata(admission);
-    const provenance = {
-      ...pickProvenance(opts),
-      record,
-      memoryTier: effectiveTier ?? undefined,
-      hubReason: admission.reason,
-      expiresAt: effectiveExpiresAt,
-    };
-    if (this.bridge) {
-      const result = await this.bridge.writeUnified(
-        actorId,
-        source,
-        text,
-        {
-          context,
-          highSignal: opts.highSignal,
-          ...provenance,
-        },
-        unified,
-      );
-      if (result.ok && result.status !== "rejected") this.fireOnWrite(actorId, text, source);
-      return { persisted: result.ok };
-    }
-    const prepared = prepareMemoryWrite(actorId, source, text, unified);
-    unified = prepared.extraction;
-    let attempted = 0;
-    let failed = 0;
-    if (this.humanLikeMemory && prepared.text) {
-      attempted++;
-      try {
-        const nodeId = await this.humanLikeMemory.ingest(actorId, prepared.text, source, {
-          context,
-          metadata: { highSignal: opts.highSignal, ...provenance, ...tierMeta },
-        });
-        // 无异常的 null 是图侧策略性拒绝，不是失败：跳过图侧、继续 Mem0 侧。
-        // 判成失败会进生命周期重试账本无限重放（哥帅吗毒丸事故，2026-12-13）。
-        if (nodeId) await this.humanLikeMemory.flushPersistence();
-      } catch (err) {
-        failed++;
-        console.error("[NarrativeMemoryFacade] 海马体写入失败:", err);
-      }
-    }
-    if (this.agenticIngest) {
-      attempted++;
-      try {
-        if (unified) {
-          await this.agenticIngest.persistUnifiedExtraction(
-            actorId,
-            source,
-            unified,
-            context,
-            opts.highSignal,
-            text,
-            provenance,
-          );
-        } else {
-          await this.agenticIngest.writeDecided(
-            actorId,
-            source,
-            text,
-            context,
-            opts.highSignal,
-            provenance,
-          );
-        }
-      } catch (err) {
-        failed++;
-        console.error("[NarrativeMemoryFacade] Mem0 写入失败:", err);
-      }
-    }
-    const persisted = failed === 0 && (attempted > 0 || prepared.rejected);
-    if (persisted && !prepared.rejected) this.fireOnWrite(actorId, text, source);
-    return { persisted };
+    this.fireOnWrite(actorId, text, source);
+    return { persisted: true };
   }
 
   /** 写入后钩子（fire-and-forget，异常只记日志不抛出） */
@@ -704,86 +544,26 @@ export class NarrativeMemoryFacade implements NarrativeMemoryPort {
   }
 
   async buildNarrativeRecall(actorId: string, query: string): Promise<string> {
-    const primaryBlock = await this.primaryRecallBlock(actorId, query);
-    if (this.bridge) {
-      const fused = await this.bridge.buildFusedRecall(actorId, query, { context: "main" });
-      const base = this.compressor && fused ? await this.compressor.compress(fused) : fused;
-      return this.joinRecall(base, primaryBlock);
-    }
-
-    if (this.humanLikeMemory) {
-      const base = await unwrapRecall(
-        this.humanLikeMemory.buildRecall(actorId, query, {
-          context: "main",
-          crossDomain: false,
-          detailLevel: "summary",
-        }),
-        this.compressor,
-      );
-      return this.joinRecall(base, primaryBlock);
-    }
-
-    if (!this.agenticRetrieval) return primaryBlock;
-    const recall = await this.agenticRetrieval.buildRecall(actorId, query);
-    const base = this.compressor && recall ? await this.compressor.compress(recall) : recall;
-    return this.joinRecall(base, primaryBlock);
+    return this.primaryRecallBlock(actorId, query);
   }
 
   async buildCrossContextRecall(actorId: string, query: string): Promise<string> {
-    const primaryBlock = await this.primaryRecallBlock(actorId, query);
-    if (this.bridge) {
-      const fused = await this.bridge.buildFusedRecall(actorId, query, { context: "any" });
-      const base = this.compressor && fused ? await this.compressor.compress(fused) : fused;
-      return this.joinRecall(base, primaryBlock);
-    }
-
-    if (this.humanLikeMemory) {
-      const base = await unwrapRecall(
-        this.humanLikeMemory.buildRecall(actorId, query, {
-          context: "main",
-          crossDomain: true,
-          detailLevel: "summary",
-        }),
-        this.compressor,
-      );
-      return this.joinRecall(base, primaryBlock);
-    }
-
-    if (!this.agenticRetrieval) return primaryBlock;
-    const recall = await this.agenticRetrieval.buildCrossContextRecall(actorId, query);
-    const base = this.compressor && recall ? await this.compressor.compress(recall) : recall;
-    return this.joinRecall(base, primaryBlock);
+    return this.primaryRecallBlock(actorId, query);
   }
 
   async buildDetailedRecall(actorId: string, query: string): Promise<string> {
-    if (!this.humanLikeMemory) return this.buildNarrativeRecall(actorId, query);
-    return unwrapRecall(
-      this.humanLikeMemory.buildRecall(actorId, query, {
-        context: "main",
-        crossDomain: true,
-        detailLevel: "detail",
-      }),
-      this.compressor,
-    );
+    return this.primaryRecallBlock(actorId, query);
   }
 
   async buildSourceRecall(actorId: string, query: string): Promise<string> {
-    if (!this.humanLikeMemory) return this.buildNarrativeRecall(actorId, query);
-    return unwrapRecall(
-      this.humanLikeMemory.buildRecall(actorId, query, {
-        context: "main",
-        crossDomain: true,
-        detailLevel: "source",
-      }),
-      this.compressor,
-    );
+    return this.primaryRecallBlock(actorId, query);
   }
 
-  wasRecentlyWritten(actorId: string, text: string): boolean {
-    return this.bridge?.hasRecentWrite(actorId, text) ?? false;
+  wasRecentlyWritten(_actorId: string, _text: string): boolean {
+    return false;
   }
 
-  async runSleepConsolidation(actorIds: string[]): Promise<
+  async runSleepConsolidation(_actorIds: string[]): Promise<
     Array<{
       actorId: string;
       dailyCleanupCount: number;
@@ -798,52 +578,29 @@ export class NarrativeMemoryFacade implements NarrativeMemoryPort {
       stageReports: Array<{ stage: string; changed: number; notes: string[] }>;
     }>
   > {
-    if (!this.humanLikeMemory || actorIds.length === 0) return [];
-    return this.humanLikeMemory.runSleepCycleForActors(actorIds);
+    return [];
   }
 
   async selfCheck(actorId: string, query: string): Promise<{ exists: boolean; domainId: string | null; confidence: number }> {
-    if (!this.humanLikeMemory) return { exists: false, domainId: null, confidence: 0 };
-    const recall = await this.humanLikeMemory.buildRecall(actorId, query, {
-      context: "main",
-      crossDomain: false,
-      detailLevel: "summary",
-      limit: 1,
-    });
+    const block = await this.primaryRecallBlock(actorId, query);
     return {
-      exists: recall.recalledNodeIds.length > 0,
-      domainId: recall.recalledNodeIds.length > 0 ? recall.domainId : null,
-      confidence: recall.confidence,
+      exists: block.length > 0,
+      domainId: null,
+      confidence: block.length > 0 ? 0.6 : 0,
     };
   }
 
   getTelemetrySnapshot(): Record<string, unknown> {
-    return this.humanLikeMemory?.getTelemetrySnapshot() ?? {};
+    return { primary: Boolean(this.primary) };
   }
 }
 
 export function createNarrativeMemoryPort(opts: {
-  agenticIngest: AgenticMemoryIngestService | null;
-  agenticRetrieval: AgenticMemoryRetrievalService | null;
-  compressor: AgenticMemoryRecallCompressor | null;
-  humanLikeMemory: HumanLikeMemoryService | null;
-  bridge?: MemoryBridgeService | null;
+  /** 独立事实主库（唯一权威源；未注入时端口不可用返回 null） */
+  primary?: MemoryPrimaryService | null;
   /** 写入后钩子（方案 E 偏好变更触发链路；fire-and-forget） */
   onWrite?: (actorId: string, text: string, source: string) => void | Promise<void>;
-  /** 独立事实主库（可选；注入后自动 L0/L1/L2 写入与主库上下文召回） */
-  primary?: MemoryPrimaryService | null;
 }): NarrativeMemoryPort | null {
-  if (!opts.agenticIngest && !opts.agenticRetrieval && !opts.humanLikeMemory && !opts.bridge && !opts.primary) {
-    return null;
-  }
-  return new NarrativeMemoryFacade(
-    opts.agenticIngest,
-    opts.agenticRetrieval,
-    opts.compressor,
-    opts.humanLikeMemory,
-    opts.bridge ?? null,
-    opts.onWrite,
-    opts.primary ?? null,
-  );
+  if (!opts.primary) return null;
+  return new NarrativeMemoryFacade(opts.primary, opts.onWrite);
 }
-

@@ -8,6 +8,8 @@ import Fastify from "fastify";
 import { registerMemoryCenterRoutes } from "../src/routes/http/memory-center.js";
 import { registerMemoryComponents } from "../src/agentic-memory/index.js";
 import { installTestIdentity } from "./support/test-identity.js";
+import { MemoryPrimaryStore } from "../src/memory-primary/store.js";
+import { MemoryPrimaryService } from "../src/memory-primary/service.js";
 
 test("导入记忆：预览标出已记过 → 确认写入长期记忆（幂等 / 去重 / 跳敏感）", async () => {
   const dir = await mkdtemp(join(tmpdir(), "memory-import-route-"));
@@ -21,7 +23,10 @@ test("导入记忆：预览标出已记过 → 确认写入长期记忆（幂等
   process.env.AGENT_AGENTIC_MEMORY_ENABLED = "1";
   process.env.AGENT_MEMORY_INDEX_PROVIDER = "sqlite";
   process.env.AGENT_AGENTIC_MEMORY_DIR = join(dir, "agentic-memory");
-  registerMemoryComponents({ factStore: undefined, understandingStore: undefined });
+  // 2026-12-27：长期记忆唯一权威 = memory-primary；导入直写主库（事务内不依赖 native-index）
+  const primaryStore = new MemoryPrimaryStore(":memory:");
+  const primaryService = new MemoryPrimaryService(primaryStore, { embed: async () => null });
+  registerMemoryComponents({ primary: primaryService, factStore: null, understandingStore: null });
 
   const app = Fastify();
   registerMemoryCenterRoutes(app);
@@ -92,6 +97,7 @@ test("导入记忆：预览标出已记过 → 确认写入长期记忆（幂等
     );
   } finally {
     await app.close();
+    primaryStore.close();
     if (prevProfileDir === undefined) delete process.env.AGENT_USER_PROFILE_DIR;
     else process.env.AGENT_USER_PROFILE_DIR = prevProfileDir;
     if (prevEvent === undefined) delete process.env.AGENT_EVENT_MEMORY;

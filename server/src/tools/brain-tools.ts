@@ -16,8 +16,6 @@ import { empathyGuidanceLine } from "../services/emotion-memory.js";
 import { sanitizeMemoryLinesForPrompt } from "../agent/memory-line-hygiene.js";
 import { redactSensitiveText } from "../utils/redact.js";
 import type {
-  AudioBufferRef,
-  CapabilityDescriptor,
   MemoryDomainKind,
   MemoryItem,
   MemoryItemKind,
@@ -37,26 +35,6 @@ export const BRAIN_OBSERVE_USER_TOOL: ChatCompletionTool = {
     parameters: {
       type: "object",
       properties: {},
-      additionalProperties: false,
-    },
-  },
-};
-
-/** brain.speak —— 语音合成 */
-export const BRAIN_SPEAK_TOOL: ChatCompletionTool = {
-  type: "function",
-  function: {
-    name: "brain.speak",
-    description:
-      "语音合成：将文本转为语音并推送给用户。当需要用语音回复用户、或进行端到端语音对话时调用。",
-    parameters: {
-      type: "object",
-      properties: {
-        text: { type: "string", description: "要合成语音的文本内容。" },
-        voiceId: { type: "string", description: "发音人 ID，不传则使用默认音色。" },
-        channel: { type: "string", description: "投递通道（如 ws / phone），不传则使用默认通道。" },
-      },
-      required: ["text"],
       additionalProperties: false,
     },
   },
@@ -121,8 +99,8 @@ export const BRAIN_RECALL_TOOL: ChatCompletionTool = {
   function: {
     name: "brain.recall",
     description:
-      "记忆召回：从用户长期记忆中检索与查询相关的历史信息（偏好、事实、承诺、经历）。" +
-      "何时用：用户让你回忆「我之前说过/提过/喜欢过什么」、或回答需要用户个人历史信息而当前对话里没有时调用。" +
+      "长期记忆主召回：从用户长期记忆中检索与查询相关的历史信息（个人信息、偏好、持仓/财务、经历、亲友、承诺、过往对话）。" +
+      "何时用：凡是回答涉及用户本人、而当前对话和常驻画像里没有的信息时，必须先调用本工具检索；包括「我之前说过/提过/喜欢过什么」以及「还记得吗/我有什么/我叫什么/我持仓什么」这类回忆或个人信息问句。" +
       "何时不用：当前对话上下文里刚说过的内容不用召回（直接看对话）；公开世界的实时事实用 search_web 而不是本工具。" +
       "检索为空时照实说没找到相关记忆，禁止编造。",
     parameters: {
@@ -157,72 +135,6 @@ export const BRAIN_CHECK_SAFETY_TOOL: ChatCompletionTool = {
         ctx: { type: "object", description: "上下文信息（可选），用于辅助安全判断。" },
       },
       required: ["tool", "args"],
-      additionalProperties: false,
-    },
-  },
-};
-
-/** brain.plan —— 任务规划 */
-export const BRAIN_PLAN_TOOL: ChatCompletionTool = {
-  type: "function",
-  function: {
-    name: "brain.plan",
-    description:
-      "任务规划：将复杂目标拆解为可执行的子步骤序列。当用户提出复杂需求（如规划旅行、安排日程）、或需要多步骤任务分解时调用。",
-    parameters: {
-      type: "object",
-      properties: {
-        goal: { type: "string", description: "目标描述，自然语言。" },
-        maxSteps: { type: "number", description: "最大步骤数上限。" },
-      },
-      required: ["goal"],
-      additionalProperties: false,
-    },
-  },
-};
-
-/** brain.route_system —— 系统路由 */
-export const BRAIN_ROUTE_SYSTEM_TOOL: ChatCompletionTool = {
-  type: "function",
-  function: {
-    name: "brain.route_system",
-    description:
-      "系统路由：根据用户消息决定走快思考（即时响应）还是慢思考（深度推理）。当需要判断消息复杂度、选择处理路径时调用。",
-    parameters: {
-      type: "object",
-      properties: {
-        userMessage: { type: "string", description: "用户消息原文。" },
-      },
-      required: ["userMessage"],
-      additionalProperties: false,
-    },
-  },
-};
-
-/** brain.delegate —— 委派子 Agent 执行专项任务 */
-export const BRAIN_DELEGATE_TOOL: ChatCompletionTool = {
-  type: "function",
-  function: {
-    name: "brain.delegate",
-    description:
-      "把专项任务委派给子 Agent 执行。当你判断任务超出自己直接处理范围、或需要专项能力（如深度搜索、技术开发、生活操作）时调用。可委派的子 Agent 类型包括：life（生活全能：钱包写+视觉操控）、tech（技术开发与运维）、info（信息检索与调研）。",
-    parameters: {
-      type: "object",
-      properties: {
-        subAgentType: {
-          type: "string",
-          description: "子 Agent 类型：life（生活全能）、tech（技术开发）、info（信息检索）。",
-        },
-        goal: {
-          type: "string",
-          description: "委派给子 Agent 的任务目标描述。",
-        },
-        input: {
-          type: "string",
-          description: "可选的前置上下文或输入数据，传给子 Agent 作为先验信息。",
-        },
-      },
-      required: ["subAgentType", "goal"],
       additionalProperties: false,
     },
   },
@@ -307,13 +219,9 @@ export const BRAIN_RUNTIME_KERNEL_UPDATE_TOOL: ChatCompletionTool = {
 
 export const BRAIN_TOOLS: ChatCompletionTool[] = [
   BRAIN_OBSERVE_USER_TOOL,
-  BRAIN_SPEAK_TOOL,
   BRAIN_REMEMBER_TOOL,
   BRAIN_RECALL_TOOL,
   BRAIN_CHECK_SAFETY_TOOL,
-  BRAIN_PLAN_TOOL,
-  BRAIN_ROUTE_SYSTEM_TOOL,
-  BRAIN_DELEGATE_TOOL,
   BRAIN_RUNTIME_KERNEL_GET_TOOL,
   BRAIN_RUNTIME_KERNEL_UPDATE_TOOL,
 ];
@@ -443,32 +351,6 @@ export function registerBrainTools(
       return {
         ok: false,
         error: `brain.observe_user 失败：${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-  });
-
-  // ---- brain.speak ----
-  registry.register("brain.speak", async (input) => {
-    try {
-      const text = String(input.text ?? "").trim();
-      if (!text) {
-        return { ok: false, error: "缺少必填字段：text（要合成的文本）" };
-      }
-      const voiceId = typeof input.voiceId === "string" ? input.voiceId.trim() : undefined;
-      const channel = typeof input.channel === "string" ? input.channel.trim() : undefined;
-
-      const result = await brainCenter.speak(text, { voiceId, channel });
-      return {
-        ok: true,
-        delivered: result.delivered,
-        channel: result.channel,
-        audio: result.audio,
-        processedAt: result.processedAt,
-      };
-    } catch (err) {
-      return {
-        ok: false,
-        error: `brain.speak 失败：${err instanceof Error ? err.message : String(err)}`,
       };
     }
   });
@@ -626,91 +508,6 @@ export function registerBrainTools(
       return {
         ok: false,
         error: `brain.check_safety 失败：${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-  });
-
-  // ---- brain.plan ----
-  registry.register("brain.plan", async (input, context) => {
-    try {
-      const goal = String(input.goal ?? "").trim();
-      if (!goal) {
-        return { ok: false, error: "缺少必填字段：goal（目标描述）" };
-      }
-      const actorId = resolveActorId(context);
-      const maxSteps = typeof input.maxSteps === "number" ? input.maxSteps : undefined;
-
-      const result = await brainCenter.plan(goal, { actorId, maxSteps });
-      return {
-        ok: true,
-        goal: result.goal,
-        steps: result.steps,
-        rationale: result.rationale,
-        createdAt: result.createdAt,
-      };
-    } catch (err) {
-      return {
-        ok: false,
-        error: `brain.plan 失败：${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-  });
-
-  // ---- brain.route_system ----
-  registry.register("brain.route_system", async (input, context) => {
-    try {
-      const userMessage = String(input.userMessage ?? "").trim();
-      if (!userMessage) {
-        return { ok: false, error: "缺少必填字段：userMessage（用户消息）" };
-      }
-      const actorId = resolveActorId(context);
-
-      const result = brainCenter.routeSystem(userMessage, { actorId });
-      return {
-        ok: true,
-        userMessage: result.userMessage,
-        system: result.system,
-        mode: result.mode,
-        rationale: result.rationale,
-        decidedAt: result.decidedAt,
-      };
-    } catch (err) {
-      return {
-        ok: false,
-        error: `brain.route_system 失败：${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-  });
-
-  // ---- brain.delegate ----
-  registry.register("brain.delegate", async (input, context) => {
-    try {
-      const subAgentType = String(input.subAgentType ?? "").trim();
-      const goal = String(input.goal ?? "").trim();
-      if (!subAgentType) {
-        return { ok: false, error: "缺少必填字段：subAgentType（子 Agent 类型）" };
-      }
-      if (!goal) {
-        return { ok: false, error: "缺少必填字段：goal（任务目标）" };
-      }
-      const actorId = resolveActorId(context);
-      const taskInput = input.input != null ? String(input.input) : undefined;
-
-      const result = await brainCenter.delegate(
-        subAgentType,
-        { goal, input: taskInput },
-        { actorId },
-      );
-      return {
-        ok: true,
-        subAgentType,
-        goal,
-        result,
-      };
-    } catch (err) {
-      return {
-        ok: false,
-        error: `brain.delegate 失败：${err instanceof Error ? err.message : String(err)}`,
       };
     }
   });

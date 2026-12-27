@@ -23,7 +23,7 @@ test("profile management: evidence-bearing edit/correction and actor-scoped pend
   const understandings = new UserUnderstandingStore(db);
   registerMemoryComponents({ factStore: facts, understandingStore: understandings });
   setMemoryLifecycleOpStoreForTests(new MemoryLifecycleOpStore(db));
-  registerMemoryLifecycleExecutor("supersede:vector", async () => ({ persisted: true }));
+  registerMemoryLifecycleExecutor("supersede:primary", async () => ({ persisted: true }));
   const app = Fastify();
   registerProfileManageRoutes(app);
   // 身份（2026-12-12）：路由不再读 body.actorId，改为按请求切换裁决身份。

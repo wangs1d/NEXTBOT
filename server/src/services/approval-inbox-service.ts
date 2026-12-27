@@ -17,8 +17,19 @@
 import type { PendingActionConfirmation, ProactivityHub } from "../proactivity/proactivity-hub.js";
 import type { AgentActivity } from "../proactivity/activity-store.js";
 import type { AgentTask, AgentTaskStatus } from "./agent-task-types.js";
+import type { PendingEgressApproval } from "../security/egress-policy.js";
 
-export type ApprovalSource = "proactivity" | "task" | "delegation";
+export type ApprovalSource = "proactivity" | "task" | "delegation" | "egress";
+
+/** 出口策略待确认面（挂起的花钱/不可逆动作，批准后一次性放行并执行） */
+export interface EgressApprovalPlaneLike {
+  listPending: (actorId: string) => PendingEgressApproval[];
+  approvePending: (
+    approvalId: string,
+    actorId: string,
+  ) => { ok: boolean; pending?: PendingEgressApproval; detail?: string };
+  denyPending: (approvalId: string, actorId: string) => { ok: boolean; detail?: string };
+}
 
 /** 委派编排面（专家子 Agent 待确认工单）的最小面（2026-12-23 Phase 2 审批流接线） */
 export interface DelegationPendingApprovalItem {
@@ -115,6 +126,13 @@ export class ApprovalInboxService {
       reachRouter?: { resolveByConfirmId: (confirmId: string, note?: string) => unknown } | null;
       /** 专家子 Agent 待确认工单（confirm_required；批准/拒绝 → 面内签发 token + 续跑） */
       delegationPlane?: DelegationApprovalPlaneLike | null;
+      /** 出口策略待确认面（聊天里被 ask 的花钱/不可逆动作） */
+      egressPlane?: EgressApprovalPlaneLike | null;
+      /** 出口确认卡批准后的续跑执行器（批准即执行一次，返回结果摘要） */
+      egressExecutor?: (
+        actorId: string,
+        pending: PendingEgressApproval,
+      ) => Promise<{ ok: boolean; detail?: string }>;
     } = {},
   ) {}
 
@@ -156,6 +174,25 @@ export class ApprovalInboxService {
         });
       }
     }
+    // 出口策略挂起确认（2026-12-25）：聊天里被 ask 的花钱/不可逆动作 → 手机/桌面
+    // 确认卡（批准执行 / 拒绝），批准后一次性放行并续跑该工具。
+    const egress = this.deps.egressPlane;
+    if (egress) {
+      for (const p of egress.listPending(actorId)) {
+        items.push({
+          id: p.approvalId,
+          source: "egress",
+          kind: "egress_approval",
+          title: `需要确认：${p.label}`,
+          summary: `动作 ${p.label}（${riskLabel(p.risk)}）需要你确认后执行，仅本次有效。`,
+          actorId,
+          createdAt: new Date(p.createdAt).toISOString(),
+          expiresAt: new Date(p.expiresAt).toISOString(),
+          spend: true,
+          payload: { tool: p.tool, action: p.action ?? null, risk: p.risk, label: p.label },
+        });
+      }
+    }
     items.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
     const activity = this.deps.activityStore?.list(actorId, this.deps.activityLimit ?? 20) ?? [];
     return { items, activity };
@@ -193,6 +230,36 @@ export class ApprovalInboxService {
       if (!plane) return { ok: false, detail: "专家委派编排面未装配" };
       const result = await plane.resolvePendingApproval(actorId, id, decision);
       return result.ok ? { ok: true, detail: result.detail } : { ok: false, detail: result.detail ?? "确认解析失败" };
+    }
+    const egressIdMatch =
+      source === "egress" ||
+      (source === "proactivity" &&
+        !!this.deps.egressPlane?.listPending(actorId).some((p) => p.approvalId === id));
+    if (egressIdMatch) {
+      const plane = this.deps.egressPlane;
+      if (!plane) return { ok: false, detail: "出口确认通道未装配" };
+      if (decision === "decline") {
+        const denied = plane.denyPending(id, actorId);
+        this.deps.reachRouter?.resolveByConfirmId(id, "已拒绝");
+        return denied.ok ? { ok: true, detail: "已拒绝，该动作不会执行" } : { ok: false, detail: denied.detail ?? "确认已失效" };
+      }
+      const approved = plane.approvePending(id, actorId);
+      if (!approved.ok || !approved.pending) {
+        return { ok: false, detail: approved.detail ?? "确认请求不存在或已过期" };
+      }
+      let detail = "已批准（本次有效），可继续执行";
+      if (this.deps.egressExecutor) {
+        try {
+          const out = await this.deps.egressExecutor(actorId, approved.pending);
+          detail = out.ok
+            ? `已批准并执行${out.detail ? `：${out.detail}` : ""}`
+            : `已批准，但执行未成功：${out.detail ?? "执行失败"}`;
+        } catch (err) {
+          detail = `已批准，但执行异常：${err instanceof Error ? err.message : String(err)}`;
+        }
+      }
+      this.deps.reachRouter?.resolveByConfirmId(id, detail);
+      return { ok: true, detail };
     }
     if (source !== "proactivity") {
       return { ok: false, detail: `未知来源：${source}` };
@@ -233,6 +300,19 @@ export function isSpendConfirmation(
     entry.steps.some((s) => isSpendTool(s.tool, catalog)) ||
     SPEND_TEXT_RE.test(entry.rationale)
   );
+}
+
+function riskLabel(risk: string): string {
+  switch (risk) {
+    case "money":
+      return "涉及资金";
+    case "irreversible":
+      return "不可逆动作";
+    case "read_only":
+      return "只读";
+    default:
+      return "写操作";
+  }
 }
 
 function toItemFromAgentTask(t: AgentTask): ApprovalInboxItem {

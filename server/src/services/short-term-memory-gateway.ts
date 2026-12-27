@@ -9,7 +9,6 @@ import { USER_FACT_RE, USER_PREFERENCE_RE, classifyMemorySentence } from "./memo
 import {
   emotionalSalience,
   emotionMatchScore,
-  formatEmotionBadge,
   inferEmotionFromText,
   mergeEmotionSignals,
   type EmotionSignal,
@@ -122,10 +121,8 @@ const EPISODIC_MAX_TURNS = 600;
 const EPISODIC_MAX_TURN_CHARS = 1200;
 /** 实体/事实台账上限（原句去重保留，前缀优先） */
 const EPISODIC_MAX_FACTS = 240;
-/** 会话内即时检索返回的命中轮次上限（直接对应注入 prompt 的 token 费用） */
+/** 会话内即时检索返回的命中轮次上限 */
 const EPISODIC_SEARCH_K = 4;
-/** 会话内即时检索返回的命中原文总字符预算（控制 token 消耗） */
-const EPISODIC_SEARCH_CHAR_BUDGET = 900;
 /**
  * 助手承诺话术（2026-09-06 P2 收紧）。
  *
@@ -637,7 +634,7 @@ export class ShortTermMemoryGatewayService {
           );
         } else {
           lines.push(
-            "重要 pending-question-settled: [Agent 自己上一轮的话，不是用户说的] 这个问题已经改述过一次仍没得到回答，本轮起不再追问；也禁止借今日摘要/会话回顾把它翻出来复述。",
+            "重要 pending-question-settled: [Agent 自己上一轮的话，不是用户说的] 这个问题已经改述过一次仍没得到回答，本轮起不再追问；也禁止借会话回顾把它翻出来复述。",
           );
         }
       }
@@ -663,26 +660,9 @@ export class ShortTermMemoryGatewayService {
     if (topicSignal) {
       lines.push(`important ${topicSignal}`);
     }
-    // 延续话题时强制注入最近对话原文（recent-context）：
-    // #5 场景「我这次出差要去见哪家公司」被 shouldInjectTaskScopedMemory 判定为不相关，
-    // 导致 carryForward 被拦掉、LLM 看不到上一轮用户原文 → 答「没存过」。
-    const isTopicFollowUp = topicSignal?.startsWith("topic-followup") === true;
-    const recentContext = this.selectRecentContextForFocus(memory?.carryForward ?? [], currentInput, focus);
-    if (recentContext.length && (includeTaskScopedMemory || isTopicFollowUp || focus.preserveRecentContext)) {
-      lines.push(`recent-context: ${recentContext.join(" || ")}`);
-    }
-    // 偏好/事实/未闭环/承诺/mission 槽不再注入：当前状态由 ContextCompiler 统一
-    // 从权威库编译，STM 只承担原文窗口、当前任务与未答问句。
-
-    // ---- 会话情景记忆注入（去硬截断）----
-    // 仅在「延续/指代/回忆/短追问」轮次按需灌回命中的原文（episodic-context）：
-    // 滚动上下文对中早期对话做了硬截断，但保真台账里留有原文。
-    // 这里把命中的完整轮次灌回 prompt，让 LLM 能"看到"之前聊过的细节，
-    // 从而回答"好想他→(刘浩存)"这类指代反查。命中即收费，未命中零开销。
-    const episodicLines = this.buildEpisodicContextForInput(sessionId, currentInput, focus, isTopicFollowUp, memory, understanding);
-    if (episodicLines.length) {
-      lines.push(...episodicLines);
-    }
+    // 近期原文与情景原文不由 STM 二次注入：近期内容由线程窗口提供，窗口外
+    // 内容通过显式 searchEpisodic / 统一事件检索回查。这里只保留会话工作状态。
+    // 偏好/事实/未闭环/承诺/mission 槽仍由 ContextCompiler 从权威库统一编译。
 
     // incoming-turn 行已删除：当前用户消息本身就以 user 消息角色进入 messages 数组，
     // 在 STM 上下文块里再抄一份 ≤180 字符属纯重复注入。
@@ -1052,138 +1032,6 @@ export class ShortTermMemoryGatewayService {
     return out;
   }
 
-  /**
-   * 指代/反查锚点解析：query 为指代/短追问（"好想他""那家公司"）时，
-   * 先从事实台账精确反查最近匹配原句，再从最近原文轮次补齐上下文。
-   */
-  resolveEpisodicAnchors(sessionId: string, query: string): EpisodicTurn[] {
-    const epi = this.data.episodic?.[sessionId];
-    if (!epi) return [];
-    const q = normalizeInput(query);
-    if (!q) return [];
-
-    // 1) 优先从事实台账反查：指代多半落在最近几个实体/事实原句上
-    const anchorTimes: number[] = [];
-    for (const f of epi.facts.slice(0, 40)) {
-      if (this.factRelevance(f.sentence, q)) anchorTimes.push(f.ts);
-    }
-    // 2) 命中台账原句的 ts → 找到最近的完整轮次
-    const anchorIdxs = new Set<number>();
-    for (const t of epi.turns) {
-      for (const at of anchorTimes) {
-        if (Math.abs(t.ts - at) < 6 * 60 * 1000) anchorIdxs.add(t.idx);
-      }
-    }
-    // 3) 兜底：最近 2 轮原文直接作上下文锚点（短追问默认指代最近内容）
-    for (const recentIdx of epi.turns.slice(-2).map((t) => t.idx)) {
-      anchorIdxs.add(recentIdx);
-    }
-
-    const out = epi.turns.filter((t) => anchorIdxs.has(t.idx)).slice(-EPISODIC_SEARCH_K);
-    return out;
-  }
-
-  /**
-   * 决定是否注入情景记忆并渲染为 prompt 行（命中即收 token，未命中零开销）。
-   * 仅「延续/指代/回忆」轮次触发；话题切换（topic_switch）不注入，避免串台 + 省 token。
-   */
-  private buildEpisodicContextForInput(
-    sessionId: string,
-    currentInput: string | undefined,
-    focus: TurnFocusResolution,
-    isTopicFollowUp: boolean,
-    memory?: SessionConversationMemory,
-    understanding?: import("../agent/task-router.js").TurnUnderstanding,
-  ): string[] {
-    const input = normalizeInput(currentInput ?? "");
-    if (!input) return [];
-
-    // 指代/回忆判定（2026-10-10 词表判定退役）：优先读模型判定（追问轮/锚定
-    // 上文/想回忆更早内容）；understanding 缺省（路由失败）退化为本地延续/回忆
-    // 启发。纯指代短句（"好想他""那家公司"）即使被 resolveTurnFocus 视为
-    // topic_switch（无任务锚点），仍是此前内容的延续，必须允许反查。
-    const isReferent =
-      (understanding
-        ? understanding.isFollowUp ||
-          understanding.reference !== "none" ||
-          understanding.recallIntent
-        : isContinuityTurn(input) || this.isRecallOrFollowUp(input)) ||
-      /(他|她|他们|她们|它|这个|那个|这儿|那儿)/.test(input);
-    // 真正干净的无关话题切换（无指代/回忆信号）才抑制注入，避免串台 + 省 token
-    const isCleanSwitch = focus.kind === "topic_switch" && !focus.preserveRecentContext && !isTopicFollowUp;
-    if (!isReferent && isCleanSwitch) return [];
-
-    let turns: EpisodicTurn[] = [];
-    if (isReferent) {
-      // 指代：锚点反查最近原文 + 当前话题扩展后的会话检索，union 去重
-      const anchors = this.resolveEpisodicAnchors(sessionId, input);
-      const topicExpanded = memory?.activeTopic
-        ? this.searchEpisodic(sessionId, normalizeInput(`${input} ${memory.activeTopic}`))
-        : [];
-      const seen = new Set<number>();
-      for (const t of [...anchors, ...topicExpanded]) {
-        if (seen.has(t.idx)) continue;
-        seen.add(t.idx);
-        turns.push(t);
-      }
-    } else {
-      turns = this.searchEpisodic(sessionId, input);
-    }
-    if (turns.length === 0) return [];
-
-    const parts: string[] = [];
-    let budget = EPISODIC_SEARCH_CHAR_BUDGET;
-    let hasStrongEmotion = false;
-    // 助手侧原文只在「需要指代锚点」时回灌（2026-11-18 根修）。
-    // 事故：明确问句（"记得我叫什么吗"）命中历史同款提问后，把上一轮助手的
-    // 整段回答原样喂回上下文，模型直接复述——答案越滚越长，最后变成
-    // 「姓名+称呼+年龄+住址」全量清单。指代/短追问（他/她/那个/上次…）仍
-    // 需要助手侧原文来消解指向，这部分保留；明确问句只回灌用户原话，
-    // 答案由本轮档案/事实块给出。
-    const needsAssistantAnchor =
-      /(他|她|它|这个|那个|那家|那次|那件|那位|那回|这儿|那儿|上次|刚才|前面|上面)/.test(input);
-    for (const t of turns) {
-      // 情绪徽标（P0）：历史轮次的情绪是"用户当时的感受"，用程序标签防止被当成本轮语境。
-      const badge = formatEmotionBadge(t.emotion);
-      if (badge) hasStrongEmotion = true;
-      const prefix = badge ? `[${badge}] ` : "";
-      let frag: string;
-      if (t.user && t.assistant) {
-        frag = needsAssistantAnchor
-          ? `${prefix}U:${t.user.slice(0, 90)} / A:${t.assistant.slice(0, 60)}`
-          : `${prefix}U:${t.user.slice(0, 120)}`;
-      } else if (t.user) {
-        frag = `${prefix}U:${t.user.slice(0, 120)}`;
-      } else {
-        frag = `${prefix}A:${t.assistant.slice(0, 120)}`;
-      }
-      if (budget - frag.length <= 0) break;
-      parts.push(frag);
-      budget -= frag.length;
-    }
-    if (parts.length === 0) return [];
-    const empathyHint = hasStrongEmotion
-      ? "；其中[情绪:…]是程序对用户当时感受的标注（非本轮语境），回应时先共情一句、不说教、不主动翻旧伤"
-      : "";
-    return [
-      `important episodic-memory: ${parts.join(" || ")}（以上为本会话此前若干轮的原文，非本轮新指令；` +
-        `仅作话题/指代线索，不要整段复述历史回复；本轮回答以当前对话与档案为准，无关可忽略${empathyHint}）`,
-    ];
-  }
-
-  /** 事实台账单句相关度：query 实体词命中原句得分的轻量近似。 */
-  private factRelevance(factSentence: string, query: string): number {
-    let hit = 0;
-    const factTokens = new Set(tokenize(factSentence));
-    const qTokens = new Set(tokenize(query));
-    // 中文场景：zhGrams 覆盖无空格分词
-    const qGrams = this.zhGrams(query);
-    const fGrams = this.zhGrams(factSentence);
-    for (const g of qGrams) if (fGrams.has(g)) hit++;
-    for (const t of qTokens) if (factTokens.has(t)) hit++;
-    return hit > 0 ? 1 : 0;
-  }
-
   /** 词法相关度（分数>0 即视为命中）：英文 token 集合命中率 与 中文 2-gram 命中率 取最大值。
  *  中文无空格分词，整句会被 tokenize 切成单个 token 导致精确 include 失效，
  *  因此中文场景依赖 zhGrams 二元组命中率，英文/实体词用 token 集合。 */
@@ -1342,30 +1190,6 @@ export class ShortTermMemoryGatewayService {
       preserveRecentContext: false,
       reason: "no_task_anchor",
     };
-  }
-
-  private selectRecentContextForFocus(
-    carryForward: string[],
-    currentInput: string | undefined,
-    focus: TurnFocusResolution,
-  ): string[] {
-    if (carryForward.length === 0) return [];
-    if (focus.includeTaskScopedMemory) return carryForward;
-
-    const input = normalizeInput(currentInput ?? "");
-    if (focus.kind === "meta_debug") {
-      const selected = carryForward.filter(
-        (line) => hasMetaAgentDebugSignal(line) || (input && overlapScore(line, input) >= 0.18),
-      );
-      return (selected.length > 0 ? selected : carryForward.slice(0, 2)).slice(0, 4);
-    }
-
-    if (focus.kind === "emotion_pause") {
-      const metaContext = carryForward.filter((line) => hasMetaAgentDebugSignal(line));
-      return (metaContext.length > 0 ? metaContext : carryForward.slice(0, 2)).slice(0, 4);
-    }
-
-    return [];
   }
 
   private inferMissionFromTurn(

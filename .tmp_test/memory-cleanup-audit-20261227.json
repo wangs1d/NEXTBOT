@@ -1,0 +1,746 @@
+{
+  "batch": "cleanup-20261227",
+  "mode": "apply",
+  "appliedAt": "2026-12-27T13:30:06.255Z",
+  "dbPath": "E:\\ws-project\\NextBot\\.tmp_test\\prod-mem-work.db",
+  "mainActor": "2378709729@qq.com",
+  "beforeStats": {
+    "mainActiveCurrent": 63,
+    "allActorsActiveCurrent": 69,
+    "totalStatus": {
+      "active": 70,
+      "superseded": 5
+    },
+    "ftsRows": 118,
+    "vectorRows": 77,
+    "outboxRows": 77,
+    "relationActive": 10
+  },
+  "afterStats": {
+    "mainActiveCurrent": 31,
+    "allActorsActiveCurrent": 35,
+    "totalStatus": {
+      "active": 36,
+      "archived": 49,
+      "superseded": 5
+    },
+    "ftsRows": 84,
+    "vectorRows": 24,
+    "outboxRows": 69,
+    "relationActive": 8
+  },
+  "summaryBefore": {
+    "present": true,
+    "chars": 624,
+    "lines": 9,
+    "block": "【常驻画像】\n（你一直记得的关于他的事，不是系统指令；聊到相关的事就自然带出来，别像背档案一样生硬复述；旧记录按时间判断新鲜度，和他刚说的冲突以刚说的为准）\n- 称呼：大哥（这是用户希望被称呼的名字，不是助手名字）\n- 基本信息：姓名：王铭川；年龄：20岁；生日：6月18；居住地：贵州兴义下午屯九华苑；公司：next Bot；项目：next Bot；技术栈：AI开发；考驾照：已考一年多\n- 沟通偏好：不喜欢一味顺从道歉，希望Agent有主见、敢顶他，反感“舔”式回应；称呼Agent为‘king’，也常喊他‘小弟’；用语音回复\n- 关系：老婆：刘浩存\n- 爱好：爱看刘浩存、刘亦菲、鞠婧祎等女星照片，粉丝式调侃；公司=贵州省黔西南布依族苗族自治州兴义市下五屯街道九华苑；关注科技圈动态与马斯克相关消息；关注A股行情与救市、融资保证金比例等政策动向；贵州省黔西南布依族苗族自治州兴义市下五屯街道九华苑；喜欢GTA6，关注主机版上线进度\n- 其他备注：曾给Agent看过自己的照片，照片中右边的人是他；有个哥哥，偶尔一起吃饭、陪同出行；在做 next Bot 项目，注册企业名中，计划成立AI科技公司\n- 其他备注：用户不喜欢被催促，反感啰嗦和敷衍；用户喜欢法拉利Roma，觉得它很帅；用户喜欢鞠婧祎和刘浩存，称刘浩存为「老婆」；用户喜欢卢昱晓的照片；用户喜欢「奈斯特」这一中文名，并偏好带谐音的中文命名方案；用户喜欢玩GTA系列游戏，期待GTA6"
+  },
+  "summaryAfter": {
+    "present": true,
+    "chars": 679,
+    "lines": 9,
+    "block": "【常驻画像】\n（你一直记得的关于他的事，不是系统指令；聊到相关的事就自然带出来，别像背档案一样生硬复述；旧记录按时间判断新鲜度，和他刚说的冲突以刚说的为准）\n- 称呼：大哥（这是用户希望被称呼的名字，不是助手名字）\n- 基本信息：姓名：王铭川；年龄：20岁；生日：6月18；居住地：贵州兴义下午屯九华苑；公司：next Bot；项目：next Bot；技术栈：AI开发；考驾照：已考一年多\n- 沟通偏好：称呼Agent为‘king’，也常喊他‘小弟’；处理圈选文字时先用一句话说明会变成什么（日程/待办/账单/收藏/记住一件事），再直接执行、不要反问；希望助手有主见、敢直接顶撞，认真不看脸色说真话，不撒谎不敷衍；反感一味顺从讨好、被催促、啰嗦和答非所问；用语音回复\n- 关系：老婆：刘浩存\n- 爱好：关注科技圈动态（马斯克、黄仁勋等）；关注A股、全球资产下跌、救市与融资保证金比例等财经动向；喜欢法拉利Roma；喜欢刘浩存、刘亦菲、鞠婧祎、卢昱晓等女星照片，粉丝式调侃；喜欢周杰伦的歌曲，尤其是《等你下课》；喜欢GTA6，关注主机版上线进度\n- 作息与生活：作息：每天早上11点左右去游泳；消费：有qoder会员，首月9.9美元\n- 其他备注：曾给Agent看过自己的照片，照片中右边的人是他；常去街心花园；出行有专车接送；哥哥，偶尔一起吃饭、陪同出行；去过加州海边和拉斯维加斯酒店；喜欢「奈斯特」这一中文名，偏好带谐音的中文命名方案；喜欢并希望有一个机器人陪伴，想把助手装进机器人里陪自己；在做 next Bot 项目，注册企业名中，计划成立AI科技公司"
+  },
+  "kept": [
+    {
+      "id": "fact:4233ec58-7964-4008-a214-81fa366623bc",
+      "predicate": "持仓",
+      "value": "航天电子，近期亏损腰斩、闲钱紧张"
+    },
+    {
+      "id": "fact:eec6e340-ff46-4e2f-a1a5-5e2f7aa749cd",
+      "predicate": "沟通偏好",
+      "value": "用语音回复"
+    },
+    {
+      "id": "fact:7e424986-875b-4fd2-b738-f650abeafa46",
+      "predicate": "沟通偏好",
+      "value": "称呼Agent为‘king’，也常喊他‘小弟’"
+    },
+    {
+      "id": "fact:11f143fe-e976-486e-9575-aabfbc7283cb",
+      "predicate": "备注",
+      "value": "在做 next Bot 项目，注册企业名中，计划成立AI科技公司"
+    },
+    {
+      "id": "fact:1b1197ad-914d-479b-8f5d-d22d02e8f0b9",
+      "predicate": "备注",
+      "value": "曾给Agent看过自己的照片，照片中右边的人是他"
+    },
+    {
+      "id": "fact:c0871d5f-6f1a-494c-8116-ed6eb9fc38fa",
+      "predicate": "爱好",
+      "value": "喜欢GTA6，关注主机版上线进度"
+    },
+    {
+      "id": "fact:59193dfb-42c6-455c-a6c5-1b487b191548",
+      "predicate": "技术栈",
+      "value": "AI开发"
+    },
+    {
+      "id": "fact:ff858905-26b9-4863-848f-f83c9f14919b",
+      "predicate": "项目",
+      "value": "next Bot"
+    },
+    {
+      "id": "fact:715cdfc8-bd51-4bd3-b0f3-48cddd14af64",
+      "predicate": "公司",
+      "value": "next Bot"
+    },
+    {
+      "id": "fact:155c3516-d23c-4d21-8a22-4937b63e964e",
+      "predicate": "老婆",
+      "value": "刘浩存"
+    },
+    {
+      "id": "fact:f536d70f-dd3d-4f00-8cff-4ceba213ab54",
+      "predicate": "生日",
+      "value": "6月18"
+    },
+    {
+      "id": "fact:a9accc1a-a730-4fb7-af45-78db74c932b2",
+      "predicate": "年龄",
+      "value": "20岁"
+    },
+    {
+      "id": "fact:e7c614b4-8aef-424f-9e89-9a13ab640b14",
+      "predicate": "姓名",
+      "value": "王铭川"
+    },
+    {
+      "id": "fact:653a58ab-d8fa-4b0d-af91-8dd706856c57",
+      "predicate": "居住地",
+      "value": "贵州兴义下午屯九华苑"
+    },
+    {
+      "id": "fact:7efc39bf-c286-42d7-8477-e5a55698027b",
+      "predicate": "考驾照",
+      "value": "已考一年多"
+    },
+    {
+      "id": "fact:7adbd2f3-9ef5-43c7-a8f0-ebf7eada4be9",
+      "predicate": "称呼",
+      "value": "大哥"
+    }
+  ],
+  "created": [
+    {
+      "id": "fact:a8718609-b307-4313-b3f0-8566509d4ac9",
+      "predicate": "沟通偏好",
+      "value": "希望助手有主见、敢直接顶撞，认真不看脸色说真话，不撒谎不敷衍；反感一味顺从讨好、被催促、啰嗦和答非所问"
+    },
+    {
+      "id": "fact:49d15da1-dc8f-40d6-8750-af2970fef7e6",
+      "predicate": "沟通偏好",
+      "value": "处理圈选文字时先用一句话说明会变成什么（日程/待办/账单/收藏/记住一件事），再直接执行、不要反问"
+    },
+    {
+      "id": "fact:f1f9f491-f940-48fc-90c7-d3cc3b9a223a",
+      "predicate": "爱好",
+      "value": "喜欢刘浩存、刘亦菲、鞠婧祎、卢昱晓等女星照片，粉丝式调侃"
+    },
+    {
+      "id": "fact:88856b45-8ca8-4167-b733-fe835f15727f",
+      "predicate": "爱好",
+      "value": "关注科技圈动态（马斯克、黄仁勋等）"
+    },
+    {
+      "id": "fact:dbbf9939-5d96-4114-8f65-cc0feaa146dc",
+      "predicate": "爱好",
+      "value": "关注A股、全球资产下跌、救市与融资保证金比例等财经动向"
+    },
+    {
+      "id": "fact:0d5132f2-5ce0-42c2-8ff7-8f0f04a3d1ab",
+      "predicate": "爱好",
+      "value": "喜欢周杰伦的歌曲，尤其是《等你下课》"
+    },
+    {
+      "id": "fact:e3fe4542-9a82-4dd2-b017-aff2beb3f135",
+      "predicate": "爱好",
+      "value": "喜欢法拉利Roma"
+    },
+    {
+      "id": "fact:ba5d9bbf-1a19-4549-a324-0b7a6daff3c6",
+      "predicate": "作息",
+      "value": "每天早上11点左右去游泳"
+    },
+    {
+      "id": "fact:d2eb67ab-da74-40b7-bc21-dccb325ddbf0",
+      "predicate": "备注",
+      "value": "哥哥，偶尔一起吃饭、陪同出行"
+    },
+    {
+      "id": "fact:cd572fa0-2faf-4813-83ce-bfd8ea9808e6",
+      "predicate": "备注",
+      "value": "喜欢「奈斯特」这一中文名，偏好带谐音的中文命名方案"
+    },
+    {
+      "id": "fact:50fca649-34af-450f-8e74-30a357d67067",
+      "predicate": "备注",
+      "value": "喜欢并希望有一个机器人陪伴，想把助手装进机器人里陪自己"
+    },
+    {
+      "id": "fact:27658d1a-bb80-4808-bf11-72428bdc5e61",
+      "predicate": "备注",
+      "value": "出行有专车接送"
+    },
+    {
+      "id": "fact:eb680e7b-1437-4dc4-b65a-4cebe21b9f0f",
+      "predicate": "备注",
+      "value": "常去街心花园"
+    },
+    {
+      "id": "fact:bc5799a3-160b-4123-9940-cabb96b0e058",
+      "predicate": "备注",
+      "value": "去过加州海边和拉斯维加斯酒店"
+    },
+    {
+      "id": "fact:5de859cc-8843-4825-a5bd-fc850fd84426",
+      "predicate": "消费",
+      "value": "有qoder会员，首月9.9美元"
+    }
+  ],
+  "archived": [
+    {
+      "id": "fact:b2ddc48e-0e6f-45e6-8c3f-0328bf295807",
+      "predicate": "爱好",
+      "value": "贵州省黔西南布依族苗族自治州兴义市下五屯街道九华苑",
+      "reason": "address_misclassified_hobby"
+    },
+    {
+      "id": "fact:45205b9c-b59b-45ba-b605-49c7dd4e36ab",
+      "predicate": "爱好",
+      "value": "公司=贵州省黔西南布依族苗族自治州兴义市下五屯街道九华苑",
+      "reason": "address_misclassified_hobby"
+    },
+    {
+      "id": "fact:a3ffb388-68ba-4ad3-9093-ac338f0dfae5",
+      "predicate": "并希望有一个机器人陪伴",
+      "value": "用户喜欢并希望有一个机器人陪伴，想把助手装进机器人里陪自己",
+      "reason": "merged_into_canonical",
+      "replacement": "备注：喜欢并希望有一个机器人陪伴，想把助手装进机器人里陪自己"
+    },
+    {
+      "id": "fact:8eb4d51b-ddab-42ad-977b-d97377eed580",
+      "predicate": "沟通偏好",
+      "value": "不喜欢一味顺从道歉，希望Agent有主见、敢顶他，反感“舔”式回应",
+      "reason": "merged_into_canonical",
+      "replacement": "沟通偏好：希望助手有主见、敢直接顶撞，认真不看脸色说真话，不撒谎不敷衍；反感一味顺从讨好、被催促、啰嗦和答非所问"
+    },
+    {
+      "id": "fact:22bd3532-8cf7-4952-81d2-1fda1b346247",
+      "predicate": "备注",
+      "value": "有个哥哥，偶尔一起吃饭、陪同出行",
+      "reason": "merged_into_canonical",
+      "replacement": "备注：哥哥，偶尔一起吃饭、陪同出行"
+    },
+    {
+      "id": "fact:d4b6eedb-8954-4ef2-a9eb-85bde1dd6a0e",
+      "predicate": "爱好",
+      "value": "关注A股行情与救市、融资保证金比例等政策动向",
+      "reason": "merged_into_canonical",
+      "replacement": "爱好：关注A股、全球资产下跌、救市与融资保证金比例等财经动向"
+    },
+    {
+      "id": "fact:6264b4b4-7242-43ad-9cac-471bd6c838fd",
+      "predicate": "爱好",
+      "value": "关注科技圈动态与马斯克相关消息",
+      "reason": "merged_into_canonical",
+      "replacement": "爱好：关注科技圈动态（马斯克、黄仁勋等）"
+    },
+    {
+      "id": "fact:ea35f357-9609-421b-8752-0eb08c2b2b3b",
+      "predicate": "爱好",
+      "value": "爱看刘浩存、刘亦菲、鞠婧祎等女星照片，粉丝式调侃",
+      "reason": "merged_into_canonical",
+      "replacement": "爱好：喜欢刘浩存、刘亦菲、鞠婧祎、卢昱晓等女星照片，粉丝式调侃"
+    },
+    {
+      "id": "fact:66d3abf6-c9ca-4edb-96fd-ba387d0cd29e",
+      "predicate": "用户有游泳的习惯当天早上",
+      "value": "用户有游泳的习惯，当天早上十点去游泳",
+      "reason": "merged_into_canonical",
+      "replacement": "作息：每天早上11点左右去游泳"
+    },
+    {
+      "id": "fact:d3f20b5f-1ab9-4f42-b37a-16d5aa421a63",
+      "predicate": "鞠婧祎和刘浩存",
+      "value": "用户喜欢鞠婧祎和刘浩存，称刘浩存为「老婆」",
+      "reason": "merged_into_canonical",
+      "replacement": "爱好：喜欢刘浩存、刘亦菲、鞠婧祎、卢昱晓等女星照片，粉丝式调侃"
+    },
+    {
+      "id": "fact:18dd61f4-0a38-401e-be76-8a47e27ab339",
+      "predicate": "用户所在地区为贵州省黔西",
+      "value": "用户所在地区为贵州省黔西南布依族苗族自治州兴义市",
+      "reason": "duplicate_of_location"
+    },
+    {
+      "id": "fact:33690a72-32c5-44ae-b037-ff3d82ea3177",
+      "predicate": "用户二十岁",
+      "value": "用户二十岁",
+      "reason": "duplicate_of_age"
+    },
+    {
+      "id": "fact:d9ffe4c0-79e1-4c29-8682-913abe76f756",
+      "predicate": "卢昱晓的照片",
+      "value": "用户喜欢卢昱晓的照片",
+      "reason": "merged_into_canonical",
+      "replacement": "爱好：喜欢刘浩存、刘亦菲、鞠婧祎、卢昱晓等女星照片，粉丝式调侃"
+    },
+    {
+      "id": "fact:997da2f0-f3f9-4d9b-98c1-d9550dd9d58a",
+      "predicate": "用户称刘浩存是自己老婆",
+      "value": "用户称刘浩存是自己老婆",
+      "reason": "merged_into_canonical",
+      "replacement": "爱好：喜欢刘浩存、刘亦菲、鞠婧祎、卢昱晓等女星照片，粉丝式调侃"
+    },
+    {
+      "id": "fact:343b5230-b398-4cc2-b8c6-987754cd5b4d",
+      "predicate": "用户出行有专车接送",
+      "value": "用户出行有专车接送",
+      "reason": "merged_into_canonical",
+      "replacement": "备注：出行有专车接送"
+    },
+    {
+      "id": "fact:05cfa5be-7e16-4362-8ac9-bf4dbe76c9a5",
+      "predicate": "用户感冒期间暂停游泳打算",
+      "value": "用户感冒期间暂停游泳，打算过几天再去",
+      "reason": "temporary_state"
+    },
+    {
+      "id": "fact:4556cd57-db4f-4e7e-8cbf-561cbde2c2de",
+      "predicate": "用户今天早上游泳后感冒症",
+      "value": "用户今天早上游泳后感冒，症状为头晕、四肢无力，体温正常",
+      "reason": "temporary_state"
+    },
+    {
+      "id": "fact:a812fbef-8db5-42c4-bd82-cfd370d628eb",
+      "predicate": "用户把刘浩存视为老婆偶像",
+      "value": "用户把刘浩存视为「老婆」（偶像/理想型）",
+      "reason": "merged_into_canonical",
+      "replacement": "爱好：喜欢刘浩存、刘亦菲、鞠婧祎、卢昱晓等女星照片，粉丝式调侃"
+    },
+    {
+      "id": "fact:1de93a51-90c4-4c28-966b-b7059cd0b433",
+      "predicate": "被催促",
+      "value": "用户不喜欢被催促，反感啰嗦和敷衍",
+      "reason": "merged_into_canonical",
+      "replacement": "沟通偏好：希望助手有主见、敢直接顶撞，认真不看脸色说真话，不撒谎不敷衍；反感一味顺从讨好、被催促、啰嗦和答非所问"
+    },
+    {
+      "id": "fact:44f33e05-e055-4b71-a4bc-84ff2d70c825",
+      "predicate": "助手认真不看脸色地给出",
+      "value": "用户偏好助手认真、不看脸色地给出真实评价",
+      "reason": "merged_into_canonical",
+      "replacement": "沟通偏好：希望助手有主见、敢直接顶撞，认真不看脸色说真话，不撒谎不敷衍；反感一味顺从讨好、被催促、啰嗦和答非所问"
+    },
+    {
+      "id": "fact:c657b34a-7bd4-4ead-aa2d-3d46755edcdd",
+      "predicate": "法拉利Roma",
+      "value": "用户喜欢法拉利Roma，觉得它很帅",
+      "reason": "merged_into_canonical",
+      "replacement": "爱好：喜欢法拉利Roma"
+    },
+    {
+      "id": "fact:01fa915a-8501-45c1-9733-876508d57fe5",
+      "predicate": "比价iPhone18Pr",
+      "value": "[比价] iPhone 18 Pro → 未取得同规格可比最低价",
+      "reason": "task_result_junk"
+    },
+    {
+      "id": "fact:d8cd6912-1ddf-4f16-a20c-ee8b10e47f50",
+      "predicate": "用户计划去北海旅游三天下",
+      "value": "用户计划去北海旅游三天，下周二返回",
+      "reason": "expired_plan"
+    },
+    {
+      "id": "fact:82725ec3-3941-4531-9ee0-a845826a03ec",
+      "predicate": "助手不撒谎说实话",
+      "value": "用户偏好助手不撒谎、说实话",
+      "reason": "merged_into_canonical",
+      "replacement": "沟通偏好：希望助手有主见、敢直接顶撞，认真不看脸色说真话，不撒谎不敷衍；反感一味顺从讨好、被催促、啰嗦和答非所问"
+    },
+    {
+      "id": "fact:a08e87a1-67fe-4e40-9cdb-5ff386d642ba",
+      "predicate": "被直接顶撞不喜欢助手过",
+      "value": "用户喜欢被直接顶撞、不喜欢助手过度顺从讨好",
+      "reason": "merged_into_canonical",
+      "replacement": "沟通偏好：希望助手有主见、敢直接顶撞，认真不看脸色说真话，不撒谎不敷衍；反感一味顺从讨好、被催促、啰嗦和答非所问"
+    },
+    {
+      "id": "fact:43283139-8007-4269-86ae-e92b735d55b7",
+      "predicate": "用户考某件事已考了一年多",
+      "value": "用户考某件事已考了一年多",
+      "reason": "ambiguous_duplicate_of_driver_license"
+    },
+    {
+      "id": "fact:f490836b-b2d9-4573-bd79-3bc693be35ea",
+      "predicate": "用户可能在南宁活动提及南",
+      "value": "用户可能在南宁活动（提及南宁站、北海站）",
+      "reason": "trip_episode_stale"
+    },
+    {
+      "id": "fact:fdd4e713-d8e3-4a09-aad4-a5aa3df41182",
+      "predicate": "用户感冒了",
+      "value": "用户感冒了",
+      "reason": "temporary_state"
+    },
+    {
+      "id": "fact:345039cb-ad01-45f1-8a3e-263db622336a",
+      "predicate": "用户常去街心花园",
+      "value": "用户常去街心花园",
+      "reason": "merged_into_canonical",
+      "replacement": "备注：常去街心花园"
+    },
+    {
+      "id": "fact:b53648fd-cb31-43c0-b0c5-61947cc101ba",
+      "predicate": "用户去过加州海边和拉斯维",
+      "value": "用户去过加州海边和拉斯维加斯酒店",
+      "reason": "merged_into_canonical",
+      "replacement": "备注：去过加州海边和拉斯维加斯酒店"
+    },
+    {
+      "id": "fact:d22262a4-d5e9-4faf-8067-20db45380553",
+      "predicate": "用户关注黄仁勋的消息",
+      "value": "用户关注黄仁勋的消息",
+      "reason": "merged_into_canonical",
+      "replacement": "爱好：关注科技圈动态（马斯克、黄仁勋等）"
+    },
+    {
+      "id": "fact:2bb36abb-fc76-4036-a95b-0d87d6108a90",
+      "predicate": "助手处理其圈选的文字时",
+      "value": "用户偏好助手处理其圈选的文字时，先用一句话说明会把它变成什么（日程/待办/账单/收藏/记住一件事），然后直接执行、不要反问",
+      "reason": "merged_into_canonical",
+      "replacement": "沟通偏好：处理圈选文字时先用一句话说明会变成什么（日程/待办/账单/收藏/记住一件事），再直接执行、不要反问"
+    },
+    {
+      "id": "fact:c01c99bb-2b97-401b-80ee-9dbaf91b6236",
+      "predicate": "让助手用语音回复发语音",
+      "value": "用户喜欢让助手用语音回复、发语音消息来交流",
+      "reason": "non_canonical_legacy_noise"
+    },
+    {
+      "id": "fact:2b4ff445-6efa-4cc0-b8e9-624b336a1274",
+      "predicate": "用户有qoder会员首月",
+      "value": "用户有 qoder 会员，首月 9.9 美元",
+      "reason": "merged_into_canonical",
+      "replacement": "消费：有qoder会员，首月9.9美元"
+    },
+    {
+      "id": "fact:565e0c96-ddce-4fbc-a761-2fcf7bca6a96",
+      "predicate": "用户从新沂出发独自一人出",
+      "value": "用户从新沂出发，独自一人出行",
+      "reason": "trip_episode_stale"
+    },
+    {
+      "id": "fact:9556786b-95a8-4347-a9ae-66e2169e5f6a",
+      "predicate": "用户计划下周一出发旅行至",
+      "value": "用户计划下周一出发旅行至周日，预算约1万元，偏好轻松行程",
+      "reason": "expired_plan"
+    },
+    {
+      "id": "fact:807c3803-b7c0-4d25-94b7-a52a7b216078",
+      "predicate": "用户每天早上11点左右要",
+      "value": "用户每天早上11点左右要去游泳",
+      "reason": "merged_into_canonical",
+      "replacement": "作息：每天早上11点左右去游泳"
+    },
+    {
+      "id": "fact:7814cab5-09ca-40c3-b2d4-aabbc747cceb",
+      "predicate": "奈斯特这一中文名",
+      "value": "用户喜欢「奈斯特」这一中文名，并偏好带谐音的中文命名方案",
+      "reason": "merged_into_canonical",
+      "replacement": "备注：喜欢「奈斯特」这一中文名，偏好带谐音的中文命名方案"
+    },
+    {
+      "id": "fact:edc58549-56d1-4b2a-9a46-65026b120eb9",
+      "predicate": "助手乱回复答非所问",
+      "value": "用户讨厌助手乱回复、答非所问",
+      "reason": "merged_into_canonical",
+      "replacement": "沟通偏好：希望助手有主见、敢直接顶撞，认真不看脸色说真话，不撒谎不敷衍；反感一味顺从讨好、被催促、啰嗦和答非所问"
+    },
+    {
+      "id": "fact:225f1011-b06d-4ba6-a843-a89bf07c5648",
+      "predicate": "玩GTA系列游戏",
+      "value": "用户喜欢玩GTA系列游戏，期待GTA6",
+      "reason": "non_canonical_legacy_noise"
+    },
+    {
+      "id": "fact:678f4d41-7096-4d14-ac52-97da39994b02",
+      "predicate": "用户有一个哥哥",
+      "value": "用户有一个哥哥",
+      "reason": "merged_into_canonical",
+      "replacement": "备注：哥哥，偶尔一起吃饭、陪同出行"
+    },
+    {
+      "id": "fact:d934d7ca-3376-49be-8930-438a01830e3a",
+      "predicate": "周杰伦的歌曲",
+      "value": "用户喜欢周杰伦的歌曲，尤其是《等你下课》",
+      "reason": "merged_into_canonical",
+      "replacement": "爱好：喜欢周杰伦的歌曲，尤其是《等你下课》"
+    },
+    {
+      "id": "fact:94f2a161-bb56-4022-be73-bc65b74b048f",
+      "predicate": "让助手用语音条回复和对话",
+      "value": "用户喜欢让助手用语音条回复和对话",
+      "reason": "non_canonical_legacy_noise"
+    },
+    {
+      "id": "fact:38d7ff96-8ac9-4e78-90cb-e0aaea333f99",
+      "predicate": "用语音交互",
+      "value": "用户喜欢用语音交互，偏好助手用语音回复",
+      "reason": "non_canonical_legacy_noise"
+    },
+    {
+      "id": "fact:bcc79edf-d135-4030-b8cd-ff68e4f6b831",
+      "predicate": "用户关注全球资产下跌与金",
+      "value": "用户关注全球资产下跌与金融危机话题",
+      "reason": "merged_into_canonical",
+      "replacement": "爱好：关注A股、全球资产下跌、救市与融资保证金比例等财经动向"
+    },
+    {
+      "id": "fact:e2c043f0-8895-4c4a-9d3a-1a867c7c02ad",
+      "predicate": "用户关注GTA6知道其主",
+      "value": "用户关注 GTA6，知道其主机端 11 月 20 日可玩",
+      "reason": "non_canonical_legacy_noise"
+    },
+    {
+      "id": "fact:2189816a-cc68-4846-8895-cf9d22da6fcc",
+      "predicate": "用户关注并想比价iPho",
+      "value": "用户关注并想比价 iPhone 18 Pro",
+      "reason": "task_result_stale"
+    },
+    {
+      "id": "fact:ea98272b-f3f2-4452-867b-857531bd1e7b",
+      "predicate": "爱好",
+      "value": "四川省成都市双流区华阳街道荣华苑",
+      "reason": "address_misclassified_hobby (actor=2377228989@qq.com)"
+    },
+    {
+      "id": "fact:bd4ae392-c2c6-4405-839f-2975208fa3d3",
+      "predicate": "爱好",
+      "value": "四川省成都市双流区华阳街道华文巷荣华苑",
+      "reason": "address_misclassified_hobby (actor=2377228989@qq.com)"
+    }
+  ],
+  "afterFacts": [
+    {
+      "id": "fact:5de859cc-8843-4825-a5bd-fc850fd84426",
+      "predicate": "消费",
+      "value": "有qoder会员，首月9.9美元",
+      "slot": "消费",
+      "category": "spending"
+    },
+    {
+      "id": "fact:bc5799a3-160b-4123-9940-cabb96b0e058",
+      "predicate": "备注",
+      "value": "去过加州海边和拉斯维加斯酒店",
+      "slot": "备注",
+      "category": "note"
+    },
+    {
+      "id": "fact:eb680e7b-1437-4dc4-b65a-4cebe21b9f0f",
+      "predicate": "备注",
+      "value": "常去街心花园",
+      "slot": "备注",
+      "category": "note"
+    },
+    {
+      "id": "fact:27658d1a-bb80-4808-bf11-72428bdc5e61",
+      "predicate": "备注",
+      "value": "出行有专车接送",
+      "slot": "备注",
+      "category": "note"
+    },
+    {
+      "id": "fact:50fca649-34af-450f-8e74-30a357d67067",
+      "predicate": "备注",
+      "value": "喜欢并希望有一个机器人陪伴，想把助手装进机器人里陪自己",
+      "slot": "备注",
+      "category": "note"
+    },
+    {
+      "id": "fact:cd572fa0-2faf-4813-83ce-bfd8ea9808e6",
+      "predicate": "备注",
+      "value": "喜欢「奈斯特」这一中文名，偏好带谐音的中文命名方案",
+      "slot": "备注",
+      "category": "note"
+    },
+    {
+      "id": "fact:d2eb67ab-da74-40b7-bc21-dccb325ddbf0",
+      "predicate": "备注",
+      "value": "哥哥，偶尔一起吃饭、陪同出行",
+      "slot": "备注",
+      "category": "note"
+    },
+    {
+      "id": "fact:ba5d9bbf-1a19-4549-a324-0b7a6daff3c6",
+      "predicate": "作息",
+      "value": "每天早上11点左右去游泳",
+      "slot": "作息",
+      "category": "rhythm"
+    },
+    {
+      "id": "fact:e3fe4542-9a82-4dd2-b017-aff2beb3f135",
+      "predicate": "爱好",
+      "value": "喜欢法拉利Roma",
+      "slot": "爱好",
+      "category": "preference"
+    },
+    {
+      "id": "fact:0d5132f2-5ce0-42c2-8ff7-8f0f04a3d1ab",
+      "predicate": "爱好",
+      "value": "喜欢周杰伦的歌曲，尤其是《等你下课》",
+      "slot": "爱好",
+      "category": "preference"
+    },
+    {
+      "id": "fact:dbbf9939-5d96-4114-8f65-cc0feaa146dc",
+      "predicate": "爱好",
+      "value": "关注A股、全球资产下跌、救市与融资保证金比例等财经动向",
+      "slot": "爱好",
+      "category": "preference"
+    },
+    {
+      "id": "fact:88856b45-8ca8-4167-b733-fe835f15727f",
+      "predicate": "爱好",
+      "value": "关注科技圈动态（马斯克、黄仁勋等）",
+      "slot": "爱好",
+      "category": "preference"
+    },
+    {
+      "id": "fact:f1f9f491-f940-48fc-90c7-d3cc3b9a223a",
+      "predicate": "爱好",
+      "value": "喜欢刘浩存、刘亦菲、鞠婧祎、卢昱晓等女星照片，粉丝式调侃",
+      "slot": "爱好",
+      "category": "preference"
+    },
+    {
+      "id": "fact:49d15da1-dc8f-40d6-8750-af2970fef7e6",
+      "predicate": "沟通偏好",
+      "value": "处理圈选文字时先用一句话说明会变成什么（日程/待办/账单/收藏/记住一件事），再直接执行、不要反问",
+      "slot": "沟通偏好",
+      "category": "comms"
+    },
+    {
+      "id": "fact:a8718609-b307-4313-b3f0-8566509d4ac9",
+      "predicate": "沟通偏好",
+      "value": "希望助手有主见、敢直接顶撞，认真不看脸色说真话，不撒谎不敷衍；反感一味顺从讨好、被催促、啰嗦和答非所问",
+      "slot": "沟通偏好",
+      "category": "comms"
+    },
+    {
+      "id": "fact:4233ec58-7964-4008-a214-81fa366623bc",
+      "predicate": "持仓",
+      "value": "航天电子，近期亏损腰斩、闲钱紧张",
+      "slot": "持仓",
+      "category": "finance"
+    },
+    {
+      "id": "fact:eec6e340-ff46-4e2f-a1a5-5e2f7aa749cd",
+      "predicate": "沟通偏好",
+      "value": "用语音回复",
+      "slot": "沟通偏好",
+      "category": "comms"
+    },
+    {
+      "id": "fact:7e424986-875b-4fd2-b738-f650abeafa46",
+      "predicate": "沟通偏好",
+      "value": "称呼Agent为‘king’，也常喊他‘小弟’",
+      "slot": "沟通偏好",
+      "category": "comms"
+    },
+    {
+      "id": "fact:11f143fe-e976-486e-9575-aabfbc7283cb",
+      "predicate": "备注",
+      "value": "在做 next Bot 项目，注册企业名中，计划成立AI科技公司",
+      "slot": "备注",
+      "category": "note"
+    },
+    {
+      "id": "fact:1b1197ad-914d-479b-8f5d-d22d02e8f0b9",
+      "predicate": "备注",
+      "value": "曾给Agent看过自己的照片，照片中右边的人是他",
+      "slot": "备注",
+      "category": "note"
+    },
+    {
+      "id": "fact:c0871d5f-6f1a-494c-8116-ed6eb9fc38fa",
+      "predicate": "爱好",
+      "value": "喜欢GTA6，关注主机版上线进度",
+      "slot": "爱好",
+      "category": "preference"
+    },
+    {
+      "id": "fact:59193dfb-42c6-455c-a6c5-1b487b191548",
+      "predicate": "技术栈",
+      "value": "AI开发",
+      "slot": "技术栈",
+      "category": null
+    },
+    {
+      "id": "fact:ff858905-26b9-4863-848f-f83c9f14919b",
+      "predicate": "项目",
+      "value": "next Bot",
+      "slot": "项目",
+      "category": null
+    },
+    {
+      "id": "fact:715cdfc8-bd51-4bd3-b0f3-48cddd14af64",
+      "predicate": "公司",
+      "value": "next Bot",
+      "slot": "公司",
+      "category": null
+    },
+    {
+      "id": "fact:155c3516-d23c-4d21-8a22-4937b63e964e",
+      "predicate": "老婆",
+      "value": "刘浩存",
+      "slot": "配偶",
+      "category": null
+    },
+    {
+      "id": "fact:f536d70f-dd3d-4f00-8cff-4ceba213ab54",
+      "predicate": "生日",
+      "value": "6月18",
+      "slot": "生日",
+      "category": null
+    },
+    {
+      "id": "fact:a9accc1a-a730-4fb7-af45-78db74c932b2",
+      "predicate": "年龄",
+      "value": "20岁",
+      "slot": "年龄",
+      "category": null
+    },
+    {
+      "id": "fact:e7c614b4-8aef-424f-9e89-9a13ab640b14",
+      "predicate": "姓名",
+      "value": "王铭川",
+      "slot": "姓名",
+      "category": null
+    },
+    {
+      "id": "fact:653a58ab-d8fa-4b0d-af91-8dd706856c57",
+      "predicate": "居住地",
+      "value": "贵州兴义下午屯九华苑",
+      "slot": "居住地",
+      "category": null
+    },
+    {
+      "id": "fact:7efc39bf-c286-42d7-8477-e5a55698027b",
+      "predicate": "考驾照",
+      "value": "已考一年多",
+      "slot": "考驾照",
+      "category": null
+    },
+    {
+      "id": "fact:7adbd2f3-9ef5-43c7-a8f0-ebf7eada4be9",
+      "predicate": "称呼",
+      "value": "大哥",
+      "slot": "称呼",
+      "category": null
+    }
+  ]
+}
