@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>圣诞树</title>
+<style>
+  html,body{margin:0;height:100%;background:#050b14;overflow:hidden}
+  canvas{display:block;margin:0 auto}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const W = cv.width = 800, H = cv.height = 1000;
+
+// 夜空背景
+const bg = ctx.createLinearGradient(0, 0, 0, H);
+bg.addColorStop(0, '#06101f');
+bg.addColorStop(0.7, '#0b1a2b');
+bg.addColorStop(1, '#122c3a');
+ctx.fillStyle = bg;
+ctx.fillRect(0, 0, W, H);
+
+// 星星
+for (let i = 0; i < 220; i++) {
+  const x = Math.random() * W, y = Math.random() * H * 0.8;
+  const r = Math.random() * 1.6 + 0.3;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fillStyle = `rgba(255,255,255,${Math.random() * 0.7 + 0.2})`;
+  ctx.fill();
+}
+
+// 雪地
+ctx.beginPath();
+ctx.moveTo(0, H);
+ctx.lineTo(0, H - 70);
+ctx.quadraticCurveTo(W * 0.5, H - 130, W, H - 70);
+ctx.lineTo(W, H);
+ctx.closePath();
+ctx.fillStyle = '#e9f4ff';
+ctx.fill();
+
+// 树干
+ctx.fillStyle = '#5a3a22';
+ctx.fillRect(W / 2 - 22, H - 220, 44, 150);
+
+// 树冠：三层
+const layers = [
+  {y: 760, w: 330, h: 300},
+  {y: 560, w: 270, h: 260},
+  {y: 380, w: 200, h: 230},
+];
+for (const L of layers) {
+  ctx.beginPath();
+  ctx.moveTo(W / 2, L.y - L.h);
+  ctx.lineTo(W / 2 - L.w / 2, L.y);
+  ctx.quadraticCurveTo(W / 2, L.y + 26, W / 2 + L.w / 2, L.y);
+  ctx.closePath();
+  const g = ctx.createLinearGradient(W / 2 - L.w / 2, 0, W / 2 + L.w / 2, 0);
+  g.addColorStop(0, '#16603a');
+  g.addColorStop(0.5, '#1f8a52');
+  g.addColorStop(1, '#0f4a2c');
+  ctx.fillStyle = g;
+  ctx.fill();
+}
+
+// 装饰球
+const colors = ['#e63946', '#ffd166', '#4cc9f0', '#f77f00', '#b5179e', '#ffffff'];
+for (let i = 0; i < 46; i++) {
+  const y = 420 + Math.random() * 400;
+  const spread = (y - 380) * 0.42 + 30;
+  const x = W / 2 + (Math.random() - 0.5) * spread * 2;
+  const r = Math.random() * 6 + 5;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fillStyle = colors[Math.floor(Math.random() * colors.length)];
+  ctx.shadowBlur = 12;
+  ctx.shadowColor = ctx.fillStyle;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+}
+
+// 顶部星星
+ctx.save();
+ctx.translate(W / 2, 350);
+ctx.beginPath();
+for (let i = 0; i < 10; i++) {
+  const ang = (Math.PI / 5) * i - Math.PI / 2;
+  const rad = i % 2 === 0 ? 46 : 19;
+  ctx.lineTo(Math.cos(ang) * rad, Math.sin(ang) * rad);
+}
+ctx.closePath();
+ctx.fillStyle = '#ffd93d';
+ctx.shadowBlur = 30;
+ctx.shadowColor = '#ffe066';
+ctx.fill();
+ctx.restore();
+
+// 飘雪
+for (let i = 0; i < 140; i++) {
+  const x = Math.random() * W, y = Math.random() * H;
+  const r = Math.random() * 2.4 + 0.6;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fillStyle = `rgba(255,255,255,${Math.random() * 0.6 + 0.25})`;
+  ctx.fill();
+}
+
+// 祝福语
+ctx.font = 'bold 40px "PingFang SC", "Microsoft YaHei", sans-serif';
+ctx.textAlign = 'center';
+ctx.fillStyle = '#ffe9a8';
+ctx.shadowBlur = 18;
+ctx.shadowColor = '#ffb703';
+ctx.fillText('Merry Christmas', W / 2, 120);
+ctx.shadowBlur = 0;
+</script>
+</body>
+</html>

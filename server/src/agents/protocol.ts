@@ -478,25 +478,34 @@ export function hashArgs(args: Record<string, unknown>): string {
   return sha256Hex(canonicalizeJson(args)).slice(0, 32);
 }
 
-/** 主上下文回执（≤ digest + facts），子 Agent 成稿/原始数据不进主上下文。 */
+/**
+ * 主上下文回执（≤ digest + facts），子 Agent 成稿/原始数据不进主上下文。
+ *
+ * 2026-12-29 文案去内部化：旧版 `[子任务回执] jobId=…｜agent=…｜status=…` 的
+ * 方括号/等号/工单编号形态会被模型当成引用编号复述进用户可见正文（线上实测
+ * 回出 `[1] 酒店结果已经交给机酒专家去查了…`）。这里改成自然语言的「结果说明」：
+ * 无方括号前缀、无工单/角色英文键，模型没有可照抄的内部壳；同时明确不要提任何
+ * 内部角色/流程。
+ */
 export function formatDelegationReceipt(envelope: ResultEnvelope): string {
-  const parts = [
-    `[子任务回执] jobId=${envelope.jobId}`,
-    `agent=${envelope.agent}`,
-    `status=${envelope.status}`,
-    `delivery=${envelope.delivery}`,
-  ];
-  const lines = [parts.join("｜")];
-  if (envelope.digest) lines.push(`digest=${envelope.digest}`);
+  const statusLabel: Record<string, string> = {
+    completed: "已完成",
+    partial: "部分完成",
+    failed: "未完成",
+    cancelled: "已取消",
+    needs_input: "待补充信息",
+    needs_confirm: "待确认",
+  };
+  const deliveryLabel =
+    envelope.delivery === "card" ? "卡片" : envelope.delivery === "final" ? "正文" : "数据";
+  const lines = [`查询结果：${statusLabel[envelope.status] ?? envelope.status}（以${deliveryLabel}形式交付）`];
+  if (envelope.digest) lines.push(`摘要：${envelope.digest}`);
   if (envelope.facts.length) {
-    lines.push(`facts=${envelope.facts.map((f) => `${f.key}=${f.value}${f.source ? `(${f.source})` : ""}`).join("；")}`);
+    lines.push(`要点：${envelope.facts.map((f) => `${f.key}=${f.value}${f.source ? `(${f.source})` : ""}`).join("；")}`);
   }
-  if (envelope.artifacts.length) {
-    lines.push(`artifacts=${envelope.artifacts.map((a) => `${a.type}#${a.ref}@${a.render}`).join(",")}`);
-  }
-  if (envelope.error) lines.push(`error=${envelope.error.code}:${envelope.error.message}`);
+  if (envelope.error) lines.push(`失败原因：${envelope.error.message}`);
   if (envelope.delivery === "final" || envelope.delivery === "card") {
-    lines.push("说明：成稿/卡片已由渲染器直出，主 Agent 不要改写正文，不要复述原始数据。");
+    lines.push("说明：成稿/卡片会由系统直接展示给用户，你不需要改写正文，也不要复述原始数据；不要向用户提及任何内部角色或流程。");
   }
   return lines.join("\n");
 }

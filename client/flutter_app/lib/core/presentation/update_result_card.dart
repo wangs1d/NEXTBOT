@@ -584,9 +584,8 @@ class _UpdateResultCardState extends State<_UpdateResultCard>
           minimumSize: const Size(0, 32),
           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
           shape: const StadiumBorder(),
-          textStyle: textStyle,
         ),
-        child: Text(spec.label),
+        child: Text(spec.label, style: textStyle),
       );
     }
     return OutlinedButton(
@@ -598,9 +597,8 @@ class _UpdateResultCardState extends State<_UpdateResultCard>
         minimumSize: const Size(0, 32),
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         shape: const StadiumBorder(),
-        textStyle: textStyle,
       ),
-      child: Text(spec.label),
+      child: Text(spec.label, style: textStyle),
     );
   }
 }

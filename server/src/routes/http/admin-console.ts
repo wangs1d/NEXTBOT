@@ -435,7 +435,7 @@ export function registerAdminConsoleRoutes(app: FastifyInstance, deps: HttpRoute
     const decided = await deps.betaWaitlistService.decide(approved, "approved");
     // 邮件通知（申请人多半还没装客户端，站内信收不到；这是唯一通知通道）。
     // 未配置 OUTBOUND_SMTP_* 时静默跳过，审批本身不受影响。
-    // 不附安装包下载链接：安装包在内测微信群内分发（官网首页扫码进群）。
+    // 不附安装包直链：对方凭本邮箱去官网右上角「下载」验证内测资格后直接下载，或扫码进微信群领取。
     let emailSent = 0;
     const emailFailed: Array<{ email: string; error: string }> = [];
     if (deps.emailSmsService?.isEmailEnabled() && decided.length > 0) {
@@ -447,7 +447,7 @@ export function registerAdminConsoleRoutes(app: FastifyInstance, deps: HttpRoute
             subject: "NEXTBOT 内测申请已通过",
             body: [
               "您的 NEXTBOT 内测申请已通过，开始使用：",
-              "提示：安装包（APK）通过微信群发放，官网首页扫码加微信（备注「内测」）进群领取。",
+              "提示：安装包（APK）可去官网点右上角「下载」，用本邮箱验证内测资格后直接下载；或官网首页扫码加微信（备注「内测」）进群领取。",
               "1. 安装 NEXTBOT 应用",
               "2. 打开应用，点「立即登录」",
               `3. 用本邮箱（${email}）登录即可开始使用`,
@@ -465,7 +465,7 @@ export function registerAdminConsoleRoutes(app: FastifyInstance, deps: HttpRoute
               `</td></tr>` +
               `<tr><td style="padding:28px 34px 10px;">` +
               `<h2 style="margin:0 0 10px;font-size:20px;color:#111111;">您的内测申请已通过</h2>` +
-              `<p style="margin:0 0 12px;padding:10px 14px;background:#fff7ed;border:1px solid #fed7aa;border-radius:10px;font-size:13px;line-height:1.7;color:#9a3412;">📌 内测安装包（APK）加微信领取：官网首页扫码备注「内测」进群。</p>` +
+              `<p style="margin:0 0 12px;padding:10px 14px;background:#fff7ed;border:1px solid #fed7aa;border-radius:10px;font-size:13px;line-height:1.7;color:#9a3412;">📌 获取安装包（APK）：去官网点右上角「下载」，用本邮箱验证内测资格后直接下载；或官网首页扫码加微信（备注「内测」）进群领取。</p>` +
               `<p style="margin:0;font-size:14px;line-height:1.8;color:#555555;">开始使用：</p>` +
               `<p style="margin:6px 0 0;font-size:14px;line-height:1.9;color:#555555;">` +
               `<b>1</b>. 安装 NEXTBOT 应用<br>` +
@@ -711,9 +711,12 @@ export function registerAdminConsoleRoutes(app: FastifyInstance, deps: HttpRoute
       if (la >= now - 7 * DAY_MS) active7d++;
       if (la >= now - 30 * DAY_MS) active30d++;
     }
-    // 在线口径与在场服务一致：WS 有连接，或原生后台心跳仍在有效期内即算在线。
-    // 未装配在场服务（单测/精简启动）时统一按离线展示，不影响其余字段。
+    // 管理后台「当前在线」只认活跃 WS 连接（App/桌面端此刻真的连着）。
+    // 原生后台心跳只代表「手机设备还活着」，不能当作人在线——否则装过 App
+    // 的用户哪怕退出登录或不再打开，只要常驻服务还在上报就会一直显示在线。
+    // 未装配连接注册表（单测/精简启动）时才回落在场服务口径。
     const presence = deps.proactivityPresence;
+    const wsRegistry = deps.wsConnectionRegistry;
     const users = accounts
       .map((a) => ({
         userId: a.userId,
@@ -723,7 +726,9 @@ export function registerAdminConsoleRoutes(app: FastifyInstance, deps: HttpRoute
         disabled: Boolean(a.disabled),
         createdAt: a.createdAt,
         lastActiveAt: a.lastActiveAt ?? null,
-        online: presence?.isOnline(a.userId, now) ?? false,
+        online: wsRegistry
+          ? wsRegistry.getOnlineDeviceClasses(a.userId).length > 0
+          : (presence?.isOnline(a.userId, now) ?? false),
       }))
       .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
     return {

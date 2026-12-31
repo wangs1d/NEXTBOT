@@ -14,7 +14,7 @@
     android:minResizeHeight="72dp"
     android:minResizeWidth="72dp"
     android:minWidth="142dp"
-    android:previewLayout="@layout/widget_today_2x2"
+    android:previewImage="@drawable/widget_preview_2x2"
     android:resizeMode="horizontal|vertical"
     android:targetCellHeight="2"
     android:targetCellWidth="2"

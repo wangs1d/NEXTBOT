@@ -20,8 +20,8 @@ import { recordPromptInjection } from "./prompt-ledger.js";
  * 家族合并（块数 40+ → 10 组）：
  *  - 【短期上下文】：工作记忆与会话工作状态（近期原文只由线程消息窗口提供）
  *  - 【用户档案】：画像/偏好/事实（3→1）
- *  - 【待办与承诺】：承诺/未完成事项（2→1）
  *  - [Turn Task Context]：任务/追问锚点/建议工具链（3→1）
+ * 注：2026-12-31 起待办/承诺/日程/提醒回执类块已从每轮上下文整体移除。
  */
 
 /**
@@ -73,9 +73,7 @@ const RENDERED_MEMORY_FIELDS: ReadonlyArray<keyof AgentPromptMemoryContext> = [
   "semanticIntent",
   "turnAddressing",
   "temporalAddressing",
-  "activeGoals",
   "taskPlan",
-  "scheduleSnapshot",
   "travelState",
   "webEvidence",
   "taskContext",
@@ -88,12 +86,8 @@ const RENDERED_MEMORY_FIELDS: ReadonlyArray<keyof AgentPromptMemoryContext> = [
   "narrativeRecall",
   "eventRecall",
   "memoryCurrentState",
-  "memoryPending",
   "memoryRecall",
   "workingMemorySummary",
-  "memoryCommitments",
-  "memoryOpenLoops",
-  "reminderDeliveryReceipt",
   "interruptedContext",
   "currentTime",
   "conversationTimeline",
@@ -210,9 +204,8 @@ export function assembleLayeredSections(memory?: AgentPromptMemoryContext): Laye
 
   // ── 动态层 ──
   const dynamicContext: string[] = [];
-  // 记忆三块（编译器唯一产出，总量 ≤1200）：当前状态 / 在办 / 按需回忆。
+  // 记忆两块（编译器唯一产出）：当前状态 / 按需回忆。
   if (m.memoryCurrentState) dynamicContext.push(m.memoryCurrentState);
-  if (m.memoryPending) dynamicContext.push(m.memoryPending);
   if (m.memoryRecall) dynamicContext.push(m.memoryRecall);
   const personaMoodBlock = m.personaMood;
   if (personaMoodBlock) dynamicContext.push(personaMoodBlock);
@@ -230,13 +223,8 @@ export function assembleLayeredSections(memory?: AgentPromptMemoryContext): Laye
   if (m.turnAddressing) dynamicContext.push(m.turnAddressing);
   // 时间问句定位：用户问"2024年6月我住哪"时给区间查询的确定答案
   if (m.temporalAddressing) dynamicContext.push(m.temporalAddressing);
-  // 在办目标（2026-10-19 三层尺度架构）：跨会话的意图主键，置于日程之前——
-  // 目标决定要不要看日程。必须留在动态层：进度随步骤推进而变，放稳定层
-  // 会逐轮打断前缀缓存（代价 3-4K/轮）。
-  if (m.activeGoals) dynamicContext.push(m.activeGoals);
   // 会话级任务步骤（TaskPlanStore）：本会话的执行路径，完成即归档。
   if (m.taskPlan) dynamicContext.push(m.taskPlan);
-  if (m.scheduleSnapshot) dynamicContext.push(m.scheduleSnapshot);
   if (m.travelState) dynamicContext.push(m.travelState);
   // 前置检索证据：realtime_lookup 轮的程序化搜索结果，块内自带以证据为准的强约束
   if (m.webEvidence) dynamicContext.push(m.webEvidence);
@@ -269,18 +257,9 @@ export function assembleLayeredSections(memory?: AgentPromptMemoryContext): Laye
     { label: "今日日志", content: m.journalRecall },
   ]);
   if (shortTermBlock) dynamicContext.push(shortTermBlock);
-  // 待办与承诺家族（2→1）
-  const todoBlock = buildFamilyBlock("【待办与承诺】", undefined, [
-    { label: "待兑现承诺", content: m.memoryCommitments },
-    { label: "未完成事项", content: m.memoryOpenLoops },
-  ]);
-  if (todoBlock) dynamicContext.push(todoBlock);
-  // 提醒触达回执（统一回执层，2026-11-30）：紧贴待办块——待办说"还有什么没办"，
-  // 回执说"哪些已经送达过"，两块对照模型才不会把已触达提醒重提一遍
-  const deliveryReceiptBlock = buildFamilyBlock("【提醒触达回执】", undefined, [
-    { label: "已触达", content: m.reminderDeliveryReceipt },
-  ]);
-  if (deliveryReceiptBlock) dynamicContext.push(deliveryReceiptBlock);
+  // 2026-12-31：待办/承诺/未完成事项、在办目标、待触发日程快照、提醒触达回执
+  // 不再以任何形式注入每轮 prompt/上下文；相应数据只留在各自服务里，由工具按需查询，
+  // 历史事项由 memory.recall 回忆。
   // 顺嘴机会（P1 主动性搭车）：块内自带织入形态指令（括号旁注、不搭不提）
   if (m.turnAside) dynamicContext.push(m.turnAside);
   if (m.onboardingHint) dynamicContext.push(m.onboardingHint);

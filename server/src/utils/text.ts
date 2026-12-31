@@ -1,3 +1,46 @@
+/**
+ * 把「围栏代码块（``` / ~~~）之外」的连续空行压到最多一个空行。
+ *
+ * 2026-12-30 统一渲染端巡检：多处出口用 `.replace(/\n{3,}/g, "\n\n")` 收敛空行，
+ * 但它们会在**没有命中协议标记**的正常回复上也无条件执行，把 Markdown 代码块
+ * 里的连续空行压扁（代码内容被改写）。此处统一按围栏分段：围栏内部逐字保留，
+ * 只收敛正文空白；行尾空格也不在这一层剥（避免破坏 Markdown 硬换行）。
+ */
+export function collapseExtraBlankLinesOutsideFences(text: string): string {
+  if (!text || !text.includes("\n")) return text;
+  const lines = text.split("\n");
+  const out: string[] = [];
+  let fence: { char: string; len: number } | null = null;
+  let prevBlank = false;
+  for (const line of lines) {
+    const m = /^[ \t]*(`{3,}|~{3,})/.exec(line);
+    if (fence) {
+      out.push(line);
+      if (
+        m &&
+        m[1][0] === fence.char &&
+        m[1].length >= fence.len &&
+        /^[ \t]*(?:`{3,}|~{3,})[ \t]*$/.test(line)
+      ) {
+        fence = null;
+      }
+      prevBlank = false;
+      continue;
+    }
+    if (m) {
+      fence = { char: m[1][0], len: m[1].length };
+      out.push(line);
+      prevBlank = false;
+      continue;
+    }
+    const blank = line.trim() === "";
+    if (blank && prevBlank) continue;
+    out.push(line);
+    prevBlank = blank;
+  }
+  return out.join("\n");
+}
+
 export function chunkText(text: string, size: number): string[] {
   const chunks: string[] = [];
   for (let i = 0; i < text.length; i += size) {

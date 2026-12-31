@@ -267,7 +267,7 @@ export class ToolContextFactory {
             taskId: handoff.taskId,
             agent: plan.manifest.id,
             action: plan.action,
-            message: `已交给${plan.manifest.displayName}在后台处理，完成后会自动把结果推给你。`,
+            message: "任务已开始处理，完成后会自动把结果发给用户。",
             delegation: {
               jobId,
               agent: plan.manifest.id,

@@ -6,7 +6,8 @@
  * 时恒超时。本套测试锁定协调器核心语义，锁死客户端修复所依赖的服务端行为：
  *   1. 绑定 socket 回包（带 jobId）→ 挂起请求 resolve 坐标
  *   2. 任意 socket 回包 → actor 缓存必写入（缓存不挑 socket）
- *   3. 非绑定 socket 回带 jobId 的包 → 挂起请求不被 resolve（归属校验），走超时
+ *   3. 同 actor 换连接（重连/多端）回带 jobId 的包 → 挂起请求正常 resolve；
+ *      仅跨 actor 回包才被归属校验拒绝
  *   4. 新鲜缓存命中 → 不再向客户端发起请求
  *   5. 无 jobId 纯上报 → 只写缓存
  *   6. 连接断开 → 挂起请求立即按失败结算（不悬空）
@@ -80,24 +81,26 @@ test("任意 socket 回包 → actor 缓存必写入（缓存不挑 socket）", 
   assert.equal(coordinator.getCached("actor-2")?.longitude, COORDS.longitude);
 });
 
-test("非绑定 socket 回 jobId 包 → 挂起请求不被 resolve，走超时（归属校验）", async () => {
-  const coordinator = new LocationCoordinator({ requestTimeoutMs: 60 });
+test("同 actor 重连后用新 socket 回 jobId 包 → 挂起请求正常 resolve（不再误判过期）", async () => {
+  const coordinator = new LocationCoordinator({ requestTimeoutMs: 200 });
   const bound = new FakeSocket();
   coordinator.bindSocket("actor-3", bound);
 
   const pending = coordinator.requestLocation("actor-3", "tool:weather.get_local");
   const jobId = bound.lastLocationRequestJobId();
 
-  // 挂起期间，别的 socket 拿着同 jobId 回包：不 resolve 本请求
-  const other = new FakeSocket();
-  const consumed = coordinator.completeFromSocket(other, "actor-3", {
+  // 手机拉 GPS 期间 WS 重连，新连接带着同 jobId 回包：属同一次合法应答
+  const reconnected = new FakeSocket();
+  coordinator.bindSocket("actor-3", reconnected);
+  coordinator.unbindSocket(bound);
+  const consumed = coordinator.completeFromSocket(reconnected, "actor-3", {
     jobId,
     ...COORDS,
   });
-  assert.equal(consumed, false, "jobId 不属于该 socket 的挂起请求");
+  assert.equal(consumed, true, "同 actor 的重连回包应被消费");
 
   const resolved = await pending;
-  assert.equal(resolved, null, "超时侧应返回 null，由工具自行兜底");
+  assert.equal(resolved?.latitude, COORDS.latitude);
 });
 
 test("新鲜缓存命中 → 不再向客户端发起请求", async () => {
@@ -122,7 +125,7 @@ test("无 jobId 纯上报 → 只写缓存（天气面板/启动上报路径）"
   assert.equal(socket.sent.length, 0);
 });
 
-test("连接断开 → 挂起请求立即按失败结算（不悬空）", async () => {
+test("连接断开 → 请求仍等重连回包，最迟超时结算（不悬空、不误判过期）", async () => {
   const coordinator = new LocationCoordinator({ requestTimeoutMs: 5_000 });
   const socket = new FakeSocket();
   coordinator.bindSocket("actor-6", socket);
@@ -253,7 +256,7 @@ test("多设备：围栏同步事件 fan-out 到全部在线端", () => {
 });
 
 test("多设备：非本 actor 的连接回包带 jobId → 不 resolve（归属校验仍生效）", async () => {
-  const coordinator = new LocationCoordinator();
+  const coordinator = new LocationCoordinator({ requestTimeoutMs: 60 });
   const mine = new FakeSocket();
   const stranger = new FakeSocket();
   coordinator.bindSocket("actor-m", mine);
@@ -268,6 +271,7 @@ test("多设备：非本 actor 的连接回包带 jobId → 不 resolve（归属
     longitude: 2,
   });
   assert.equal(accepted, false);
+  assert.equal(await pending, null);
 });
 
 // ─── 精确定位（2026-11-14）：定位源优选 + 旧缓存/粗 fix 绕过 ─────────────

@@ -14,6 +14,8 @@
  *   - 首行消费：`extractLeadingRenderHint`（聊天渲染路由取模型声明的形态）。
  */
 
+import { collapseExtraBlankLinesOutsideFences } from "./text.js";
+
 export type RenderDeclKind = "HINT" | "AS";
 
 export interface RenderDecl {
@@ -113,11 +115,14 @@ export function stripRenderDeclarations(
     kept.push(stripped);
   }
   let out = kept.join("\n");
+  // 文本里含 "render" 字样但没有任何形态声明（如代码/英文讲解）时不得改写正文：
+  // 旧实现无条件收空行 + trim，会把代码块空行和首尾空白一起吞掉。
+  if (out === input) return input;
   if (removedDeclarationLine) {
     // 声明被模型单独包进 ``` / ~~~ 围栏（无其他内容）：空围栏一并收掉
     out = out.replace(/(^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n[ \t]*\2[ \t]*(?=\n|$)/g, "$1");
   }
-  return out.replace(/\n{3,}/g, "\n\n").trim();
+  return collapseExtraBlankLinesOutsideFences(out).trim();
 }
 
 /**

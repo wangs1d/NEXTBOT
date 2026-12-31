@@ -22,11 +22,11 @@ if (getRuntimeTopologyConfig().mode === "remote") {
 // 从根源上减少 undici Parser 在 socket 异常关闭时抛出 AssertionError 的频率。
 setupGlobalHttpAgent();
 
-// ─── 数字人服务随后端进程拉起（2026-11-28 下沉到进程自身） ───
-// 之前钩子只挂在 dev-all / start-with-gateway 两条启动链，tsx watch 直跑
-// 后端时绕过了它们。现在任何启动路径都会带起 8765；detached + 幂等，
-// 8765 已占用时复用，无 GPU Python 时静默跳过，绝不阻断 :3000。
-startDigitalHumanAutostart();
+// ─── 数字人服务按需生命周期（2026-12-29） ───
+// 不在后端启动时常驻拉起 uvicorn：只在客户端使用数字人时经
+// POST /api/digital-human/ensure 按需拉起，关闭时 release 立即释放 8765 端口；
+// 这里只初始化退出清理（后端关闭 → 杀掉自己拉起的数字人进程）与租约到期回收。
+initDigitalHumanLifecycle();
 import {
   createExternalChatProviderFromEnv,
   resolvePrimaryExternalModelBinding,
@@ -48,7 +48,7 @@ import { initClusterRouter } from "./services/cluster-router.js";
 import { resolveEmbeddingEndpoint } from "./services/openai-embedding-client.js";
 import { stopClientUpdatePusher } from "./services/client-update-pusher.js";
 import { backgroundScheduler } from "./services/background-scheduler.js";
-import { startDigitalHumanAutostart } from "./services/digital-human-autostart.js";
+import { initDigitalHumanLifecycle } from "./services/digital-human-autostart.js";
 
 // server/.env + server/.env.local 已在 load-server-env.ts 模块加载时自动执行
 

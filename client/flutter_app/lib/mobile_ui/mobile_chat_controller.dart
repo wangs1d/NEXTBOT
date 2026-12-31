@@ -155,7 +155,7 @@ class MobileChatController extends ChangeNotifier {
   static bool get _isFlutterTest =>
       !kIsWeb && Platform.environment["FLUTTER_TEST"] == "true";
 
-  /// 外部入口（资料库空态示例指令 / 全屏看图「改图」）往对话输入区预填：
+  /// 外部入口（资料库空态示例指令等）往对话输入区预填：
   /// 主壳只写这两个 notifier，[MobileChatPage] 监听后搬进输入框与待发图片
   /// 列表并立即清空（一次性信号）。不直接调 send()，发出与否仍由用户点发送。
   final ValueNotifier<String> composerPrefill = ValueNotifier<String>("");
@@ -3466,10 +3466,10 @@ class MobileChatController extends ChangeNotifier {
         // messageId 重投，所以这里只提示、不复位轮次——重投成功会照常由
         // turn_started/chunk/done 接手。
         final String errCode = payload["code"]?.toString() ?? "";
-        if (errCode == "UNKNOWN_EVENT") {
-          // 向前兼容：旧服务端不认识新客户端的事件（如 client.presence_state）
-          // 会回这条。它不是用户可行动的故障，展示出来只会刷一条红色提示。
-          debugPrint("[chat] ignore UNKNOWN_EVENT: ${payload["message"]}");
+        if (!isUserVisibleWsError(errCode)) {
+          // 内部协议校验 / 桥接噪声（BAD_LOCATION_REPORT、UNKNOWN_EVENT 等）：
+          // 不弹气泡、不重置轮次状态，仅留调试日志。
+          debugPrint("[chat] ignore internal error.event: $errCode ${payload["message"]}");
           return;
         }
         if (errCode == "FORBIDDEN" || errCode == "SESSION_REQUIRED") {

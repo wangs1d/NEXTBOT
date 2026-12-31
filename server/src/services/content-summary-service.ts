@@ -1,4 +1,5 @@
 import { stripRenderDeclarations } from "../utils/render-declaration.js";
+import { collapseExtraBlankLinesOutsideFences } from "../utils/text.js";
 
 export type ContentCategory =
   | "news"
@@ -677,9 +678,8 @@ export function stripContentSummaryBlock(text: string): string {
   // 孤儿 details_card 占位行无条件清（历史数据可能单独残留——占位符本身
   // 没有独立消费者，留着的唯一归宿就是裸文本泄漏）
   out = out.replace(/^[ \t]*<details_card\s+ref="[^"]*"\s*\/>[ \t]*$/gm, "");
-  return out
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  if (out === text) return text;
+  return collapseExtraBlankLinesOutsideFences(out).trim();
 }
 
 /**

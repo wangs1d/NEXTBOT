@@ -39,10 +39,10 @@ export type LocationTrackingConfig = {
 };
 
 type PendingRequest = {
+  /** 请求归属 actor：回包只需同一已认证身份，不要求与下发时是同一条 WS 连接 */
+  actorId: string;
   resolve: (loc: ClientLocationWire | null) => void;
   timer: NodeJS.Timeout;
-  /** 本次请求下发给的全部连接（多设备 fan-out；任一端回包即完成） */
-  sockets: Set<WsSendLike>;
   /** 请求原因（turn:chat / turn:proactive / 工具名等），回包日志用它区分场景 */
   reason?: string;
 };
@@ -199,19 +199,15 @@ export class LocationCoordinator {
    * 摘除一条连接（断线时调用）。
    *
    * 逐 actor 精确移除**这一条** socket——不影响同一账号的其它设备（手机/桌面）。
-   * 该连接挂起的请求全部按失败处理，避免 Promise 悬空。
+   * 不再取消该连接挂起的按需定位请求：手机拉 GPS 常需数秒，网络抖动/切网导致
+   * WS 重连很常见，旧连接断开就 resolve(null) 会让同一次合法回包在重连后被判
+   * 「jobId 与当前连接不匹配或已过期」。现在等同一 actor 的重连回包结算，
+   * 最迟由 requestTimeoutMs 超时兜底，Promise 不会悬空。
    */
   unbindSocket(socket: WsSendLike): void {
     for (const [actorId, set] of [...this.sockets]) {
       if (!set.delete(socket)) continue;
       if (set.size === 0) this.sockets.delete(actorId);
-    }
-    for (const [jobId, p] of this.pending) {
-      if (p.sockets.has(socket)) {
-        clearTimeout(p.timer);
-        this.pending.delete(jobId);
-        p.resolve(null);
-      }
     }
   }
 
@@ -335,9 +331,8 @@ export class LocationCoordinator {
         );
         resolve(null);
       }, this.requestTimeoutMs);
-      const targetSockets = new Set(sockets);
       this.pending.set(jobId, {
-        sockets: targetSockets,
+        actorId,
         timer,
         resolve,
         ...(reason ? { reason } : {}),
@@ -358,9 +353,10 @@ export class LocationCoordinator {
 
   /**
    * 处理客户端 `client.location_report`：
-   *  - 携带 jobId：resolve 对应挂起请求（须校验 socket 归属）
+   *  - 携带 jobId：resolve 对应挂起请求（按 actorId 归属校验，不要求同一条 socket：
+   *    手机拉 GPS 期间 WS 重连、或多端先来后到都会产生合法的同 actor 回包）
    *  - 无 jobId：仅写缓存（天气面板等主动上报）
-   * 返回 true 表示已消费。
+   * 返回 true 表示已消费；false 表示 jobId 无主/已超时/跨 actor（调用方静默忽略）。
    */
   completeFromSocket(
     socket: WsSendLike,
@@ -394,7 +390,7 @@ export class LocationCoordinator {
     const jobId = String(payload.jobId ?? "").trim();
     if (!jobId) return true; // 纯上报：已写缓存
     const p = this.pending.get(jobId);
-    if (!p || !p.sockets.has(socket)) return false;
+    if (!p || p.actorId !== actorId) return false;
     clearTimeout(p.timer);
     this.pending.delete(jobId);
     p.resolve(loc ?? null);

@@ -100,7 +100,8 @@ function buildStaticSections(): CapabilitySection[] {
     {
       domain: "sub_agent",
       lines: [
-        "5️⃣ 任务执行：复杂任务由后台 plan-and-execute 流程统一执行（全量工具 + 多步收敛），无需委派子 Agent。",
+        "5️⃣ 任务执行：按工具说明直接调用对应工具即可；复杂任务由后台统一执行（全量工具 + 多步收敛）。",
+        "5️⃣½ 跨域并行：一件事涉及多个域时，在同一波并行调用各自的入口（如同时查酒店/机票、叫车、比价），各入口独立返回后由你汇总成一段回答；不要串行等待，也不要把一个域的结果套到另一个域上。对用户只呈现最终结果，不要提内部角色、分工或流程。",
       ],
     },
     {
@@ -155,7 +156,8 @@ function buildStaticSections(): CapabilitySection[] {
         "     · 参数以数组传入，不经 shell 解析，避免注入",
         "     · 适用：pip install 装包、grep 搜索文件、ffmpeg 转码、git log 查历史、zip 压缩等",
         "   - code.list_files / code.read_file / code.write_file：工作目录文件管理",
-        "   - 适用场景：复杂计算（矩阵/统计）、数据清洗/格式转换、算法验证、批量文件操作、数据可视化、装包/文件操作/格式转换",
+        "   - code.preview：把作品发布成聊天作品卡（统一 artifact 卡）：HTML/SVG → 真实运行预览卡（截图 + 点开看真实效果 + 可下载源码）；工作区任意文件（pdf/pptx/docx/xlsx/图片/zip…）→ 下载卡；HTML + format=pdf|pptx（slides=true 幻灯片）→ 导出 PDF/PPTX 下载卡",
+        "   - 适用场景：复杂计算（矩阵/统计）、数据清洗/格式转换、算法验证、批量文件操作、数据可视化、装包/文件操作/格式转换、用代码画图给用户看效果、生成/导出 PDF、PPT/幻灯片、报告/表格等文档并让用户下载",
       ],
     },
     {

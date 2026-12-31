@@ -14,7 +14,7 @@ import {
   type VisionWireInput,
 } from "../../vision/sanitize-vision-frames.js";
 import { normalizeVisionFramesForModel } from "../../vision/image-normalize.js";
-import { formatStatusForDisplay, normalizeDashTypos } from "../../utils/text.js";
+import { collapseExtraBlankLinesOutsideFences, formatStatusForDisplay, normalizeDashTypos } from "../../utils/text.js";
 import { createStreamMarkerGuard } from "../../utils/stream-marker-guard.js";
 import { wireToolExecuted, wireToolExecuteStart } from "../chat-tool-wire.js";
 import { sendDroppable } from "../backpressure.js";
@@ -88,16 +88,18 @@ import { buildHotelSelectCard } from "../../skills/travel-planning/travel-hotel-
 import { buildRestaurantRecommendationText } from "../../skills/travel-planning/travel-restaurant-lookup.js";
 import { looksLikeTravelPlanRequest } from "../../skills/travel-planning/intent-parser.js";
 import { captionMediaCards, isImageCaptionEnabled } from "../../services/image-caption-service.js";
-import {
-  detectToolProtocolResidue,
-  sanitizeAssistantVisibleText,
-} from "../../external-model/stream-chat-helpers.js";
+import { finalizeAssistantVisibleOutput } from "../../external-model/stream-chat-helpers.js";
 import { isTravelPlanTool } from "../../services/travel-plan-tool-match.js";
 import {
   buildReplyBlocks,
   extractNextUpSuggestions,
   normalizeReplyCardLayout,
 } from "../../services/reply-envelope.js";
+import {
+  ARTIFACT_CARD_TYPE,
+  CODE_PREVIEW_CARD_TYPE,
+  materializeCodePreviewsFromText,
+} from "../../services/code-artifact-service.js";
 import { buildRenderEnvelope } from "../../render/protocol.js";
 import { buildChunkFrame, buildDoneFrame } from "../../agent/assistant-turn-publisher.js";
 import {
@@ -137,13 +139,90 @@ export function enforceChatWeatherGrounding(text: string, userText: string): str
   if (!text.trim()) return text;
   const evidence: EvidenceItem[] = [{ id: "chat:user", kind: "user", text: userText }];
   if (checkWeatherFacts(text, evidence).ok) return text;
-  const sentences = text.split(/(?<=[。！？!?；;\n])/);
-  const kept = sentences.filter((sentence) => checkWeatherFacts(sentence, evidence).ok);
-  const rest = kept.join("").trim();
+
+  // 代码块/行内代码不参与天气事实判定（2026-12-29 圣诞树事故根修）：
+  // 用户让 Agent 用代码画圣诞树时，HTML 注释里的「飘雪」、正文里的「下雪动画」
+  // 被当成了天气断言并整句删除——代码围栏被截断、正文末尾句子消失，done 对账
+  // 还会因定稿≠流式再追加一整条重复气泡。天气闸只应约束自然语言里的天气断言。
+  const maskInlineCode = (s: string): string =>
+    s
+      .replace(/`[^`\n]*`/g, (m) => "`".padEnd(m.length - 1, "x") + "`")
+      // 美术/动画语境里的天气词（「下雪动画」「飘雪效果」「雪景壁纸」）不是天气
+      // 断言：按同长度占位遮掉，既不误删句子也不放行真实的天气判断。
+      .replace(
+        /(?:飘雪|下雪|降雪|下雨|降雨|雨水|阵雨|暴雨|大雨|小雨|晴天|阴天|多云|降温|升温|寒潮|冷空气)(?=(?:动画|动效|特效|效果|场景|贴图|装饰|图案|滤镜|壁纸|背景|画面|样式))/g,
+        (m) => "x".repeat(m.length),
+      );
+  const lineHasFence = (line: string): { char: string; len: number } | null => {
+    const m = /^[ \t]*(`{3,}|~{3,})/.exec(line);
+    return m ? { char: m[1][0], len: m[1].length } : null;
+  };
+  const proseChunks: string[] = [];
+  const segments: Array<{ kind: "prose" | "code"; text: string }> = [];
+  {
+    let buf: string[] = [];
+    let fence: { char: string; len: number } | null = null;
+    let kind: "prose" | "code" = "prose";
+    const push = (line: string, as: "prose" | "code") => {
+      if (kind !== as && buf.length > 0) {
+        segments.push({ kind, text: buf.join("") });
+        buf = [];
+        kind = as;
+      }
+      buf.push(line);
+    };
+    for (const line of text.match(/[^\n]*\n|[^\n]+$/g) ?? [text]) {
+      const mark = lineHasFence(line);
+      if (fence) {
+        const closes =
+          !!mark && mark.char === fence.char && mark.len >= fence.len && /^[ \t]*(`{3,}|~{3,})[ \t]*\r?\n?$/.test(line);
+        push(line, "code");
+        if (closes) fence = null;
+      } else if (mark) {
+        fence = { char: mark.char, len: mark.len };
+        push(line, "code");
+      } else {
+        push(line, "prose");
+      }
+    }
+    if (buf.length > 0) segments.push({ kind, text: buf.join("") });
+  }
+
+  let removed = false;
+  const keptParts: string[] = [];
+  for (const seg of segments) {
+    if (seg.kind === "code") {
+      keptParts.push(seg.text);
+      continue;
+    }
+    const masked = maskInlineCode(seg.text);
+    if (checkWeatherFacts(masked, evidence).ok) {
+      keptParts.push(seg.text);
+      proseChunks.push(seg.text);
+      continue;
+    }
+    const sentences = seg.text.split(/(?<=[。！？!?；;\n])/);
+    const maskedSentences = masked.split(/(?<=[。！？!?；;\n])/);
+    for (let i = 0; i < sentences.length; i++) {
+      const sentence = sentences[i];
+      const maskedSentence = maskedSentences[i] ?? maskInlineCode(sentence);
+      if (!maskedSentence.trim() || checkWeatherFacts(maskedSentence, evidence).ok) {
+        keptParts.push(sentence);
+        if (maskedSentence.trim()) proseChunks.push(sentence);
+      } else {
+        removed = true;
+      }
+    }
+  }
+  if (!removed) return text;
+  const rest = keptParts.join("").trim();
   console.log(
     `[chat] 天气回执不足，移除未核实断言 ${describeGroundingViolation(checkWeatherFacts(text, evidence))}`,
   );
-  return rest || CHAT_WEATHER_FALLBACK;
+  // 正文全是代码/没有自然语言正文时保留代码原样，不拿天气兜底句覆盖作品。
+  if (rest) return rest;
+  if (proseChunks.length === 0 && segments.some((s) => s.kind === "code")) return text;
+  return CHAT_WEATHER_FALLBACK;
 }
 
 /**
@@ -357,13 +436,14 @@ function stripMediaEchoText(text: string): string {
   // 图片地址：代理路径 /agent/images/... 或 http(s) 常见图片扩展名
   const MEDIA_LINE_RE =
     /(\/agent\/images\/[^\s)\]"']+)|(https?:\/\/[^\s)\]"']+\.(?:png|jpe?g|gif|webp|avif)(?::\d+)?(?:\?[^\s)\]"']*)?)/i;
-  return text
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => !MEDIA_LINE_RE.test(line))
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  let changed = false;
+  const kept = text.split("\n").filter((line) => {
+    if (!MEDIA_LINE_RE.test(line)) return true;
+    changed = true;
+    return false;
+  });
+  if (!changed) return text;
+  return collapseExtraBlankLinesOutsideFences(kept.join("\n")).trim();
 }
 
 export type ChatUserMessageHandlerDeps = {
@@ -697,7 +777,7 @@ export async function handleChatUserMessageEvent(
   // 不动，模型先照常办事、再顺带补问一句。
   if (deps.onboardingIntroService) {
     try {
-      await deps.onboardingIntroService.onUserText(msgActor, effectiveText);
+      await deps.onboardingIntroService.onUserText(msgActor, effectiveText, ctx.deviceClass);
     } catch (err) {
       console.log(`[ChatUserMessage] 首启引导落库失败（忽略）: ${err}`);
     }
@@ -975,7 +1055,9 @@ async function processBatchedMessage(
     let cleanedChunk = stripLeadingTimestampFrames(chunk);
     if (chunkSeq === 1) cleanedChunk = stripAllTimestampFrameLines(cleanedChunk);
     if (isOnlyTimestampFrames(cleanedChunk)) cleanedChunk = "";
-    cleanedChunk = stripInternalFrames(cleanedChunk);
+    cleanedChunk = stripInternalFrames(cleanedChunk, {
+      preserveWhitespaceOnly: true,
+    });
     if (!suppressStreamForCards && cleanedChunk && isRecapEchoText(cleanedChunk)) {
       retractAndSuppressStream();
     }
@@ -2605,14 +2687,10 @@ async function processBatchedMessage(
     // 兜底剥离 [ts:] 时间戳帧（chunk 出口已逐块剥，这里对 finalText 再整行兜底一次，
     // 容忍残缺帧，防路径绕过 sendAssistantChunk）
     finalText = stripAllTimestampFrameLines(finalText).trim();
-    // 统一协议残渣闸门：任何文本形态的工具调用标记（DSML/XML/方括号 kv·JSON）
-    // 都不能透出到气泡、落库文本、done 载荷与后续历史；命中时记告警便于追新格式。
-    if (detectToolProtocolResidue(finalText)) {
-      console.warn(
-        `[chat] stripped residual tool protocol markup before delivery (actor=${msgActor}, chars=${finalText.length})`,
-      );
-    }
-    finalText = sanitizeAssistantVisibleText(finalText);
+    // 统一协议残渣闸门（单一判定核 · fail-closed）：任何文本形态的工具调用标记
+    // / 坏 JSON 残渣都不透出到气泡、落库文本、done 载荷与后续历史；违规统一进
+    // protocol_violation 埋点（三处出口同一把尺）。
+    finalText = finalizeAssistantVisibleOutput(finalText, { site: "chat-handler" }).text;
 
     // 卡片版式归一化：旅游规划回复固定三段式——模型总览卡置首、正文居中、
     // 行程卡独立收尾在最后（无行程卡的回复不重排，卡保持在模型落笔位置）。
@@ -2662,6 +2740,36 @@ async function processBatchedMessage(
     // （回写调用在下方气泡 seal 判定之后执行——2026-11-13 分泡对账
     // 数组随行落盘，需要等 bubbleLaneLive 就绪。）
     updateEventAnswerSafely(msgActor, batched.originalMessageId, finalText);
+
+    // 代码作品自动成卡（2026-12-29）：模型按用户要求「用代码画 XX」时，回复里
+    // 往往直接贴一段完整的 ```html / ```svg 源码——用户要的是看效果，不是抄代码。
+    // 这里确定性识别回复里的可渲染作品，落盘 + 无头截图 + 挂 artifact 作品卡
+    // （真实效果在客户端 WebView 打开；截图作为缩略图/可保存照片）。卡片写进
+    // pushedCards → 信封 card 块 + WAL + 线程快照，换端重开历史仍可点开。
+    // 工具 code.preview 已推过作品卡（artifact / 历史 code_preview）时不再重复成卡。
+    if (
+      finalText &&
+      !pushedCards.some((c) => {
+        const t = (c as { cardType?: unknown }).cardType;
+        return t === ARTIFACT_CARD_TYPE || t === CODE_PREVIEW_CARD_TYPE;
+      })
+    ) {
+      try {
+        const previews = await materializeCodePreviewsFromText({
+          actorId: msgActor,
+          text: finalText,
+          sessionId: typeof batched.sessionId === "string" ? batched.sessionId : undefined,
+          imageService: deps.imageGenerationService ?? null,
+        });
+        for (const p of previews) pushedCards.push(p.card);
+      } catch (err) {
+        console.warn(
+          `[chat] code artifact auto-card failed: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    }
 
     // 交错渲染块（renderBlocks）：把「清洗后的正文段落」与「媒体分组」按正文顺序交错，
     // 前端按块顺序渲染 → 「一段文字介绍后放一组照片，再一段文字，再一组照片」，

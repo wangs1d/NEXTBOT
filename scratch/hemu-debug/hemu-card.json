@@ -1,0 +1,216 @@
+{
+  "title": "住哪 · 阿勒泰 禾木",
+  "items": [
+    {
+      "type": "num",
+      "text": "¥554 起 新疆喀纳斯禾木山庄 · 舒适型",
+      "thumbnailUrl": "https://img.alicdn.com/imgextra/i3/6000000000610/O1CN01lekNPy1GNQObscAk2_!!6000000000610-0-fliggyimage.jpg"
+    },
+    {
+      "type": "num",
+      "text": "¥1041 起 禾木斯涵小院 · 4 分 · 经济型",
+      "thumbnailUrl": "https://img.alicdn.com/imgextra/i1/6000000004453/O1CN01bdZVqR1ilWmFhQrLZ_!!6000000004453-2-hotel.png"
+    },
+    {
+      "type": "num",
+      "text": "¥2688 起 阿勒泰禾木希尔顿酒店 · 4 分 · 豪华型",
+      "thumbnailUrl": "https://img.alicdn.com/imgextra/i4/6000000004299/O1CN011HyefC1hcznJEqqji_!!6000000004299-0-hotel.jpg"
+    },
+    {
+      "type": "num",
+      "text": "¥2541 起 阿勒泰布尔津禾木游客中心亚朵见野酒店 · 4 分 · 高档型",
+      "thumbnailUrl": "https://img.alicdn.com/imgextra/i3/6000000000693/O1CN01V2QHzw1GzRaxCiUf9_!!6000000000693-0-hotel.jpg"
+    },
+    {
+      "type": "num",
+      "text": "¥2112 起 全季禾木吉克普林滑雪场酒店 · 高档型",
+      "thumbnailUrl": "https://img.alicdn.com/imgextra/i1/6000000001576/O1CN01FJzlPH1NVrJp3IKoi_!!6000000001576-0-hotel.jpg"
+    },
+    {
+      "type": "num",
+      "text": "¥3218 起 喀纳斯禾木假日度假酒店 · 豪华型",
+      "thumbnailUrl": "https://img.alicdn.com/imgextra/i3/6000000004097/O1CN018xJVH21g8TpC7WxIy_!!6000000004097-2-hotel.png"
+    },
+    {
+      "type": "num",
+      "text": "¥5236 起 阿勒泰禾木康莱德酒店 · 4 分 · 豪华型",
+      "thumbnailUrl": "https://img.alicdn.com/imgextra/i3/6000000005429/O1CN01a7Zn8p1pyXLtLYttm_!!6000000005429-0-hotel.jpg"
+    },
+    {
+      "type": "num",
+      "text": "¥2398 起 禾木舒泊瑞斯酒店 · 高档型",
+      "thumbnailUrl": "https://img.alicdn.com/imgextra/i2/6000000005358/O1CN01J7zrNY1pS1FpN2MOC_!!6000000005358-2-hotel.png"
+    },
+    {
+      "type": "num",
+      "text": "¥2024 起 禾木吉克普林桔子水晶酒店",
+      "thumbnailUrl": "https://img.alicdn.com/imgextra/i4/6000000006389/O1CN01sdEXGo4AiiGCBIxA_!!6000000006389-0-hotel.jpg"
+    },
+    {
+      "type": "num",
+      "text": "¥2070 起 禾木吉克普林城际酒店",
+      "thumbnailUrl": "https://img.alicdn.com/imgextra/i2/6000000003482/O1CN01GPoNgER75yIA9Q7y_!!6000000003482-0-hotel.jpg"
+    }
+  ],
+  "footer": "房型与含税价来自飞猪，以下单页实价为准",
+  "cardType": "travel_hotel_select",
+  "extra": {
+    "hotelSelect": {
+      "destination": "阿勒泰 禾木",
+      "checkIn": "2026-12-30",
+      "checkOut": "2026-12-31",
+      "nights": 1,
+      "dateLabel": "12月30日入住 · 12月31日退房 · 1 晚",
+      "pricePending": false,
+      "note": "房型与含税价来自飞猪，以下单页实价为准",
+      "selectable": false,
+      "hotels": [
+        {
+          "name": "新疆喀纳斯禾木山庄",
+          "image": "https://img.alicdn.com/imgextra/i3/6000000000610/O1CN01lekNPy1GNQObscAk2_!!6000000000610-0-fliggyimage.jpg",
+          "star": "舒适型",
+          "address": "布尔津--喀纳斯禾木景区内（区间车---禾木山庄站）-，近也禾段。",
+          "decorationTime": "2009-01-01",
+          "interestsPoi": "近喀纳斯禾木山庄",
+          "category": "homestay",
+          "categoryLabel": "民宿/客栈",
+          "latitude": 48.57691,
+          "longitude": 87.464214,
+          "nightly": 554,
+          "total": 554,
+          "bookingUrl": "https://router.feizhu.com/multi/webview?url=https%3A%2F%2Frouter.feizhu.com%2Fws%2F04ij4Y"
+        },
+        {
+          "name": "禾木斯涵小院",
+          "image": "https://img.alicdn.com/imgextra/i1/6000000004453/O1CN01bdZVqR1ilWmFhQrLZ_!!6000000004453-2-hotel.png",
+          "rating": 4,
+          "star": "经济型",
+          "address": "禾木乡禾木村236号",
+          "decorationTime": "2021",
+          "interestsPoi": "近禾木村",
+          "category": "homestay",
+          "categoryLabel": "民宿/客栈",
+          "latitude": 48.574255,
+          "longitude": 87.444871,
+          "nightly": 1041,
+          "total": 1041,
+          "bookingUrl": "https://router.feizhu.com/multi/webview?url=https%3A%2F%2Frouter.feizhu.com%2Fws%2F138YDS"
+        },
+        {
+          "name": "阿勒泰禾木希尔顿酒店",
+          "image": "https://img.alicdn.com/imgextra/i4/6000000004299/O1CN011HyefC1hcznJEqqji_!!6000000004299-0-hotel.jpg",
+          "rating": 4,
+          "star": "豪华型",
+          "address": "新疆维吾尔族自治区阿勒泰地区布尔津县禾木喀纳斯蒙古族乡吉克普林国际滑雪度假区西区大厅南200米",
+          "brandName": "希尔顿",
+          "decorationTime": "2025-11-12",
+          "category": "hotel",
+          "categoryLabel": "酒店",
+          "latitude": 48.582479,
+          "longitude": 87.534238,
+          "nightly": 2688,
+          "total": 2688,
+          "bookingUrl": "https://router.feizhu.com/multi/webview?url=https%3A%2F%2Frouter.feizhu.com%2Fws%2F48Y9tJ"
+        },
+        {
+          "name": "阿勒泰布尔津禾木游客中心亚朵见野酒店",
+          "image": "https://img.alicdn.com/imgextra/i3/6000000000693/O1CN01V2QHzw1GzRaxCiUf9_!!6000000000693-0-hotel.jpg",
+          "rating": 4,
+          "star": "高档型",
+          "address": "新疆阿勒泰地区布尔津县禾木吉克普林滑雪场西区亚朵酒店",
+          "decorationTime": "2026-02-01",
+          "category": "hotel",
+          "categoryLabel": "酒店",
+          "latitude": 48.583198,
+          "longitude": 87.539762,
+          "nightly": 2541,
+          "total": 2541,
+          "bookingUrl": "https://router.feizhu.com/multi/webview?url=https%3A%2F%2Frouter.feizhu.com%2Fws%2F4fvOnp"
+        },
+        {
+          "name": "全季禾木吉克普林滑雪场酒店",
+          "image": "https://img.alicdn.com/imgextra/i1/6000000001576/O1CN01FJzlPH1NVrJp3IKoi_!!6000000001576-0-hotel.jpg",
+          "star": "高档型",
+          "address": "禾木哈纳斯蒙古族乡禾木村禾木路200号1-4层部分（东侧）",
+          "decorationTime": "2025-11-01",
+          "category": "hotel",
+          "categoryLabel": "酒店",
+          "latitude": 48.583116,
+          "longitude": 87.540254,
+          "nightly": 2112,
+          "total": 2112,
+          "bookingUrl": "https://router.feizhu.com/multi/webview?url=https%3A%2F%2Frouter.feizhu.com%2Fws%2F31kB5W"
+        },
+        {
+          "name": "喀纳斯禾木假日度假酒店",
+          "image": "https://img.alicdn.com/imgextra/i3/6000000004097/O1CN018xJVH21g8TpC7WxIy_!!6000000004097-2-hotel.png",
+          "star": "豪华型",
+          "address": "中国新疆维吾尔自治区布尔津县禾木景区吉克普林雪场东区服务大厅东北侧",
+          "decorationTime": "2023-11-01",
+          "category": "hotel",
+          "categoryLabel": "酒店",
+          "latitude": 48.588693,
+          "longitude": 87.563557,
+          "nightly": 3218,
+          "total": 3218,
+          "bookingUrl": "https://router.feizhu.com/multi/webview?url=https%3A%2F%2Frouter.feizhu.com%2Fws%2F07g7AU"
+        },
+        {
+          "name": "阿勒泰禾木康莱德酒店",
+          "image": "https://img.alicdn.com/imgextra/i3/6000000005429/O1CN01a7Zn8p1pyXLtLYttm_!!6000000005429-0-hotel.jpg",
+          "rating": 4,
+          "star": "豪华型",
+          "address": "新疆维吾尔族自治区阿勒泰地区布尔津县禾木喀纳斯蒙古族乡吉克普林国际滑雪度假区西区大厅南150米",
+          "brandName": "希尔顿",
+          "decorationTime": "2025-11-12",
+          "category": "hotel",
+          "categoryLabel": "酒店",
+          "latitude": 48.582479,
+          "longitude": 87.534238,
+          "nightly": 5236,
+          "total": 5236,
+          "bookingUrl": "https://router.feizhu.com/multi/webview?url=https%3A%2F%2Frouter.feizhu.com%2Fws%2F4LVbj7"
+        },
+        {
+          "name": "禾木舒泊瑞斯酒店",
+          "image": "https://img.alicdn.com/imgextra/i2/6000000005358/O1CN01J7zrNY1pS1FpN2MOC_!!6000000005358-2-hotel.png",
+          "star": "高档型",
+          "address": "阿勒泰地区布尔津县禾木村入口服务区下车点出口向东100米处",
+          "decorationTime": "2023-01-01",
+          "interestsPoi": "近喀纳斯禾木山庄",
+          "category": "hotel",
+          "categoryLabel": "酒店",
+          "latitude": 48.576712,
+          "longitude": 87.464546,
+          "nightly": 2398,
+          "total": 2398,
+          "bookingUrl": "https://router.feizhu.com/multi/webview?url=https%3A%2F%2Frouter.feizhu.com%2Fws%2F1po9WL"
+        },
+        {
+          "name": "禾木吉克普林桔子水晶酒店",
+          "image": "https://img.alicdn.com/imgextra/i4/6000000006389/O1CN01sdEXGo4AiiGCBIxA_!!6000000006389-0-hotel.jpg",
+          "address": "吉克普林国际滑雪度假区东区服务大厅西南500米处",
+          "category": "hotel",
+          "categoryLabel": "酒店",
+          "latitude": 48.581169,
+          "longitude": 87.55209,
+          "nightly": 2024,
+          "total": 2024,
+          "bookingUrl": "https://router.feizhu.com/multi/webview?url=https%3A%2F%2Frouter.feizhu.com%2Fws%2F0rnqRy"
+        },
+        {
+          "name": "禾木吉克普林城际酒店",
+          "image": "https://img.alicdn.com/imgextra/i2/6000000003482/O1CN01GPoNgER75yIA9Q7y_!!6000000003482-0-hotel.jpg",
+          "address": "新疆阿勒泰地区布尔津县禾木喀纳斯蒙古族乡吉克普林区域黑湖巷北、净泉巷西(城际酒店)",
+          "category": "hotel",
+          "categoryLabel": "酒店",
+          "latitude": 48.581804,
+          "longitude": 87.551186,
+          "nightly": 2070,
+          "total": 2070,
+          "bookingUrl": "https://router.feizhu.com/multi/webview?url=https%3A%2F%2Frouter.feizhu.com%2Fws%2F2ewPiM"
+        }
+      ]
+    }
+  }
+}

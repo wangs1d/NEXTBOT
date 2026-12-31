@@ -11,6 +11,9 @@ import {
 import { ChatThreadStore, buildMessageTimestampPrefix } from "../src/external-model/chat-thread-store.js";
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
 
+// 本文件覆盖旧的增量摘要路径（现为回滚模式 CHAT_CONTEXT_MODE=recap）。
+process.env.CHAT_CONTEXT_MODE = "recap";
+
 // ── LLM 输出解析 ─────────────────────────────────────────────
 
 test("parseRecapLinesFromLlmOutput: 兼容 `- 内容` 格式并去重限长限条数", () => {

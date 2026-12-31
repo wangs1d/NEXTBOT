@@ -156,6 +156,34 @@ export const CODE_SANDBOX_INTENT_RULES: ToolIntentRule[] = [
       ],
     },
   },
+  {
+    exact: "code.preview",
+    metadata: {
+      aliases: [
+        "preview", "render html", "render svg", "show effect", "html preview",
+        "svg preview", "screenshot", "draw with code", "canvas", "animation",
+        "pdf", "export pdf", "slides", "pptx", "presentation", "powerpoint",
+        "export document", "download file", "document",
+        "预览", "看效果", "真实效果", "渲染", "截图", "网页预览", "HTML 卡片",
+        "用代码画", "代码画图", "画一个", "画个", "做个网页", "动画", "圣诞树",
+        "PDF", "导出 PDF", "幻灯片", "PPT", "PPTX", "演示文稿", "导出文档",
+        "生成报告", "生成文档", "下载文件", "下载卡片", "文件卡片",
+      ],
+      examples: [
+        "用代码画一个圣诞树，然后给我看效果",
+        "写个 HTML 动画并截图给我",
+        "把这段 SVG 渲染出来看看",
+        "做一份 PDF 报告给我下载",
+        "做一套幻灯片，导出 PDF / PPTX 给我",
+        "把生成的表格导出成文件下载",
+        "render this HTML and show me a preview",
+      ],
+      negativeExamples: [
+        "画一张猫的图片",
+        "运行这段 python 算个数",
+      ],
+    },
+  },
 ];
 
 export const CODE_SANDBOX_CATEGORY_MAPPING: { name: string; keywords: string[] } = {
@@ -167,6 +195,7 @@ export const CODE_SANDBOX_CATEGORY_MAPPING: { name: string; keywords: string[] }
     "plot", "matplotlib", "pandas", "numpy", "jupyter",
     "代码", "运行", "执行", "跑", "脚本", "沙箱", "沙盒",
     "公式", "方程", "矩阵", "统计", "算法", "数据",
-    "可视化", "计算",
+    "可视化", "计算", "预览", "渲染", "截图", "效果", "HTML", "SVG", "代码画",
+    "PDF", "PPT", "PPTX", "幻灯片", "演示文稿", "导出", "下载", "文档", "报告",
   ],
 };

@@ -6,7 +6,8 @@
  *   node scripts/release/make-apk-blockmap.mjs <新包.apk> [--out <file>] [--version x.y.z] [--base <旧包.apk>]
  *
  * 产出：
- *   - `<版本>-<随机8位>.blockmap`（默认写到新包同目录）：只依赖「新包」本身，
+ *   - `<版本>-<随机8位>.blockmap`（默认写到系统临时目录 `nextbot-apk-blockmap/`，
+ *     不落桌面/仓库；上传云端后即可删除，--out 可显式指定）：只依赖「新包」本身，
  *     不需要任何旧版基线包，每发一版生成一次即可，任意旧版本都能拿它对上。
  *   - stdout 打印可直接粘进 client-manifest.android.json 的 JSON 片段
  *     （sha256 + blockmap），含目标包 sha256、blockmap 地址/大小/sha256。
@@ -26,8 +27,9 @@
  *   恢复到可复用 ~40MB）。
  */
 import { createHash, randomBytes } from "node:crypto";
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
 
 const MAGIC = Buffer.from("NBAPKBM2", "ascii");
 const CHUNKING = "cdc-gear1";
@@ -232,12 +234,11 @@ const blockmap = Buffer.concat([MAGIC, u32(headerBuf.length), headerBuf, records
 
 const versionMatch = basename(targetPath).match(/(\d+\.\d+\.\d+)/);
 const toVersion = versionOverride ?? (versionMatch ? versionMatch[1] : "apk");
+const outDir = join(tmpdir(), "nextbot-apk-blockmap");
+mkdirSync(outDir, { recursive: true });
 const outPath = resolve(
   outOverride ??
-    join(
-      dirname(targetPath),
-      `${toVersion}-${randomBytes(4).toString("hex")}.blockmap`,
-    ),
+    join(outDir, `${toVersion}-${randomBytes(4).toString("hex")}.blockmap`),
 );
 writeFileSync(outPath, blockmap);
 

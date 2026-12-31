@@ -291,8 +291,6 @@ class _CornerToastState extends State<_CornerToast>
           _progressChip(flow!, ink),
           ink,
         ),
-      // 合成阶段静默：延续下载尾段的进度条，不让「合成/即将完成」作为独立
-      // 状态跳出来。补丁已下完，progress 为满格，观感就是下载刚走满。
       ClientUpdatePhase.applying => _row(
           "新版本 ${widget.spec.latestVersion}",
           _progressChip(flow!, ink),
@@ -308,19 +306,20 @@ class _CornerToastState extends State<_CornerToast>
           ),
           ink,
         ),
+      // 等待授权：无按钮，自动续装
       ClientUpdatePhase.awaitingPermission => _row(
-          "等待安装授权",
-          _actionButton(
-            "继续安装",
-            btnBg,
-            btnFg,
-            onTap: () => unawaited(flow!.restartToUpdate()),
-          ),
+          "等待安装授权…",
+          _movingChip("返回后自动继续", ink),
           ink,
         ),
       ClientUpdatePhase.launching => _row(
           "新版本 ${widget.spec.latestVersion}",
-          _actionButton("正在更新…", btnBg, btnFg, onTap: null),
+          _movingChip("正在安装", ink),
+          ink,
+        ),
+      ClientUpdatePhase.completed => _row(
+          "更新完成",
+          Icon(Icons.check_circle_rounded, size: 18, color: ink),
           ink,
         ),
       ClientUpdatePhase.failed => _row(
@@ -386,12 +385,17 @@ class _CornerToastState extends State<_CornerToast>
     );
   }
 
-  /// 下载中：按钮位置换成窄进度条 + 百分比（不改变胶囊高度节奏）
+  /// 下载中：窄进度条 + 百分比（不改变胶囊高度节奏）。
+  /// 无字节进度走不定格流动条。
   Widget _progressChip(ClientUpdateFlowController flow, Color ink) {
     final double? value = flow.progress;
     final String caption = value == null
-        ? formatMb(flow.received)
+        ? "…"
         : "${(value * 100).round().clamp(0, 100)}%";
+    final bool indeterminate = value == null;
+    if (indeterminate) {
+      return _movingChip(caption, ink);
+    }
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
@@ -401,6 +405,37 @@ class _CornerToastState extends State<_CornerToast>
             borderRadius: BorderRadius.circular(999),
             child: LinearProgressIndicator(
               value: value,
+              minHeight: 3,
+              backgroundColor: ink.withValues(alpha: 0.22),
+              valueColor: AlwaysStoppedAnimation<Color>(ink),
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Text(
+          caption,
+          style: TextStyle(
+            fontSize: 11.5,
+            height: 1.2,
+            fontWeight: FontWeight.w600,
+            color: ink.withValues(alpha: 0.8),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 不定格等待（授权/安装）：流动条 + 文案
+  Widget _movingChip(String caption, Color ink) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        SizedBox(
+          width: 56,
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(999),
+            child: LinearProgressIndicator(
+              value: null,
               minHeight: 3,
               backgroundColor: ink.withValues(alpha: 0.22),
               valueColor: AlwaysStoppedAnimation<Color>(ink),

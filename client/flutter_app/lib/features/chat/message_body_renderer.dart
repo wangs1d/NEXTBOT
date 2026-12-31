@@ -8,6 +8,7 @@ import "../../core/models/chat_models.dart";
 import "../../core/services/content_summary_launcher.dart";
 import "../../core/utils/agent_result_parser.dart";
 import "../../core/utils/content_summary_parser.dart";
+import "../../core/utils/assistant_text_sanitizer.dart";
 import "agent_action_choice_card.dart";
 import "agent_result_card.dart";
 import "assistant_brief_message.dart";
@@ -1056,19 +1057,22 @@ List<String> _extractLegacyImageUrls(String text) {
 }
 
 /// 剥掉正文里含图片链接的行（避免与恢复出的图廊重复展示）。
+/// 保留非媒体行的原始缩进/空白（代码块不可被 trim），并只收敛正文空行。
 String _stripLegacyImageLines(String text) {
   if (text.isEmpty) return text;
-  return text
-      .split('\n')
-      .map((String line) => line.trim())
-      .where((String line) {
-        if (line.isEmpty) return false;
-        if (_legacyImgMarkdown.hasMatch(line)) return false;
-        if (_legacyImgPath.hasMatch(line)) return false;
-        if (_legacyImgHttp.hasMatch(line)) return false;
-        return true;
-      })
-      .join('\n')
-      .replaceAll(RegExp(r'\n{3,}'), '\n\n')
-      .trim();
+  bool changed = false;
+  final List<String> kept = <String>[];
+  for (final String line in text.split('\n')) {
+    final String probe = line.trim();
+    if (probe.isNotEmpty &&
+        (_legacyImgMarkdown.hasMatch(probe) ||
+            _legacyImgPath.hasMatch(probe) ||
+            _legacyImgHttp.hasMatch(probe))) {
+      changed = true;
+      continue;
+    }
+    kept.add(line);
+  }
+  if (!changed) return text;
+  return collapseBlankLinesOutsideFences(kept.join('\n')).trim();
 }

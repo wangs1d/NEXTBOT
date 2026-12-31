@@ -24,7 +24,7 @@ enum AgentArchiveKind {
   /// 记忆：事件 / 承诺 / 长期记忆（语义纠错 + 遗忘，不再直接改原文投影）。
   memory,
 
-  /// 画像：我了解他的 / 最近新学到 / 历史（默认学到就记下，可固定/暂不使用/忘掉）。
+  /// 画像：我了解他的（按语义细分）+ 历史（默认学到就记下，可固定/暂不使用/忘掉）。
   profile,
 }
 
@@ -90,15 +90,16 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
   // 派生数据缓存：只在数据对象整体替换时重算，避免每次 setState（展开折叠 / 揭晓敏感条目）都重新排序与分组。
   MemoryCenterData? _vmSource;
   List<MemoryCenterItem> _vmConfirmed = const <MemoryCenterItem>[];
-  List<MemoryCenterItem> _vmSprout = const <MemoryCenterItem>[];
   List<MemoryCenterItem> _vmArchived = const <MemoryCenterItem>[];
   List<MemoryCenterItem> _vmSuppressed = const <MemoryCenterItem>[];
   final Map<String, List<MemoryCenterItem>> _vmGroups =
       <String, List<MemoryCenterItem>>{};
 
-  /// 服务端权威落位：缺省（旧缓存/旧服务端）按档案格处理，不做前端猜测。
-  static String _slotOf(MemoryCenterItem item) =>
-      item.slot.isEmpty ? "profile" : item.slot;
+  /// 服务端权威落位：缺省（旧缓存/旧服务端）按档案格处理；旧版 slot=sprout 已取消，兼容回落档案格。
+  static String _slotOf(MemoryCenterItem item) {
+    final String slot = item.slot.isEmpty ? "profile" : item.slot;
+    return slot == "sprout" ? "profile" : slot;
+  }
 
   void _ensureVm(MemoryCenterData data) {
     if (identical(_vmSource, data)) return;
@@ -109,9 +110,6 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
         .where((MemoryCenterItem e) =>
             !e.suppressed && _slotOf(e) != "suppressed")
         .toList(growable: false);
-    _vmSprout = _vmConfirmed
-        .where((MemoryCenterItem e) => _slotOf(e) == "sprout")
-        .toList(growable: false);
     _vmArchived = _vmConfirmed
         .where((MemoryCenterItem e) => _slotOf(e) == "archived")
         .toList(growable: false);
@@ -121,7 +119,7 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
         .toList(growable: false);
     _vmGroups.clear();
     for (final MemoryCenterItem item in _vmConfirmed) {
-      // 称呼（alias）只在封面展示；新学到（sprout）/ 较早记录（archived）各有独立区块。
+      // 称呼（alias）只在封面展示；较早记录（archived）折叠展示；其余全部按语义归入档案格。
       if (_slotOf(item) != "profile") continue;
       final String category = item.category.isEmpty ? "其他" : item.category;
       _vmGroups.putIfAbsent(category, () => <MemoryCenterItem>[]).add(item);
@@ -694,22 +692,6 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
         child: Text(text,
             style: TextStyle(fontSize: 12.5, height: 1.5, color: p.textMuted)),
       ),
-    );
-  }
-
-  Widget _pill(MobilePalette p, String text,
-      {bool solid = false, bool dark = false}) {
-    final Color bg =
-        solid ? (dark ? Colors.white : Colors.black) : _tileBg(dark);
-    final Color fg =
-        solid ? (dark ? Colors.black : Colors.white) : p.textSecondary;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
-      decoration:
-          BoxDecoration(color: bg, borderRadius: BorderRadius.circular(999)),
-      child: Text(text,
-          style:
-              TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: fg)),
     );
   }
 
@@ -1734,13 +1716,12 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
     return "$date（$age$staleNote）";
   }
 
-  // ── 03 画像：封面（我平时叫他 + 人物形象位）+ 档案格 + 新学到（默认记下，无待确认）──
+  // ── 03 画像：封面（我平时叫他 + 人物形象位）+ 档案格（按语义细分）──
 
   List<Widget> _buildProfile(MobilePalette p, MemoryCenterData data) {
     final bool dark = Theme.of(context).brightness == Brightness.dark;
     _ensureVm(data);
     final List<MemoryCenterItem> confirmed = _vmConfirmed;
-    final List<MemoryCenterItem> sprout = _vmSprout;
     final List<MemoryCenterItem> suppressed = _vmSuppressed;
 
     // 称呼：优先 field/topic 标记为称呼的条目
@@ -1763,12 +1744,9 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
         }
       }
     }
-    // 认识天数：最早一条已确认 / 新学到的 firstSeenAt
+    // 认识天数：最早一条已确认画像的 firstSeenAt
     DateTime? first;
-    for (final MemoryCenterItem item in <MemoryCenterItem>[
-      ...confirmed,
-      ...sprout
-    ]) {
+    for (final MemoryCenterItem item in confirmed) {
       final DateTime? t = DateTime.tryParse(item.firstSeenAt ?? "");
       if (t != null && (first == null || t.isBefore(first))) first = t;
     }
@@ -1933,18 +1911,8 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
       }
     }
 
-    // 最近新学到（服务端统一权威源 slot=sprout，与档案格互斥、不重复出现）
-    if (sprout.isNotEmpty) {
-      out.add(_secHead(p, "最近新学到",
-          count: sprout.length, desc: "近 7 天听到的，还没固定"));
-      for (int i = 0; i < sprout.length; i++) {
-        final MemoryCenterItem item = sprout[i];
-        if (i > 0) out.add(const SizedBox(height: 10));
-        out.add(_sproutCard(p, item, dark));
-      }
-    }
-
     // 画像默认学到就记下（没有等待确认板块，也没有学习开关/数据管理入口）。
+    // 不再单列「最近新学到」区块：所有生效画像都在上面的语义细分档案格里。
     // 折叠行：历史 / 暂不使用
     if (data.history.isNotEmpty) {
       final bool open = _expanded.contains("history");
@@ -2353,80 +2321,6 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
                 ),
               ],
             ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _sproutCard(MobilePalette p, MemoryCenterItem item, bool dark) {
-    final bool hidden = item.isSensitive && !_revealed.contains("r:${item.id}");
-    final String when = _stampOf(
-        item.lastConfirmedAt ?? item.firstSeenAt ?? "",
-        freshness: item.freshness);
-    final String src = item.sourceLabel.isEmpty || item.sourceLabel == "来自对话"
-        ? "对话里说的"
-        : item.sourceLabel;
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: _busy
-          ? null
-          : () {
-              if (hidden) {
-                setState(() => _revealed.add("r:${item.id}"));
-                return;
-              }
-              unawaited(_showItemActions(item));
-            },
-      child: MobileGlassPanel(
-        radius: BorderRadius.circular(18),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(14, 12, 12, 13),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Row(
-                children: <Widget>[
-                  _pill(p, "新", solid: true, dark: dark),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      <String>[if (when.isNotEmpty) when, src].join(" · "),
-                      style: TextStyle(fontSize: 10.5, color: p.textMuted),
-                    ),
-                  ),
-                  if (!item.pinned)
-                    GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: _busy
-                          ? null
-                          : () => unawaited(_run(() => _api.pinClaim(
-                              item.claimId.isNotEmpty ? item.claimId : item.id,
-                              pinned: true))),
-                      child: _pill(p, "固定", dark: dark),
-                    )
-                  else
-                    _pill(p, "已固定", dark: dark),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Text(
-                hidden ? "••••••（敏感内容，点按查看）" : item.text,
-                style: TextStyle(
-                    fontSize: 14.5,
-                    height: 1.45,
-                    fontWeight: FontWeight.w500,
-                    color: hidden ? p.textMuted : p.textPrimary),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                <String>[
-                  if (item.evidenceCount > 0) "依据 ${item.evidenceCount} 次",
-                  "点按可改成准确的",
-                ].join(" · "),
-                style: TextStyle(fontSize: 10.5, color: p.textMuted),
-              ),
-            ],
           ),
         ),
       ),

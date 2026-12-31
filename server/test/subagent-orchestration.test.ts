@@ -154,9 +154,11 @@ test("协议：dedupeKey 稳定且忽略易变字段；回执 ≤ digest+facts",
     traceId: "t",
   };
   const receipt = formatDelegationReceipt(envelope);
-  assert.match(receipt, /\[子任务回执\]/);
+  assert.match(receipt, /查询结果：已完成/);
   assert.match(receipt, /planId=plan-123/);
-  assert.match(receipt, /不要改写正文/);
+  assert.match(receipt, /改写正文/);
+  // 2026-12-29 文案去内部化：不得再有方括号回执壳 / 英文工单壳（模型会照抄成「[1] …专家…」）
+  assert.ok(!/\[子任务回执\]|jobId=|agent=|status=/.test(receipt));
   assert.ok(!receipt.includes("第一天：解放碑"));
 });
 
@@ -300,7 +302,8 @@ test("编排面 async：plan 立即回 accepted 回执，后台完成并触发 o
   assert.equal(first.kind, "accepted");
   if (first.kind !== "accepted") return;
   assert.equal(first.mode, "async");
-  assert.match(first.receipt.digest, /已接手/);
+  assert.match(first.receipt.digest, /开始处理/);
+  assert.ok(!/机酒|专家|已接手/.test(first.receipt.digest), "回执摘要不得泄露内部角色/流程词");
   assert.equal(first.receipt.delivery, "final");
 
   // 等后台终态
@@ -662,7 +665,11 @@ test("ToolContextFactory × 委派：off 保持旧路径；on 的 plan 移交后
   assert.equal(on.handoffs[0]?.toolName, "travel");
   assert.equal(on.execLog.length, 0, "移交后台面后主线程不得再内联执行");
   assert.equal(on.plane?.stats().handoffs, 1);
-  assert.match(String((planRes.result.delegation as { receipt?: string }).receipt), /已接手/);
+  assert.match(String((planRes.result.delegation as { receipt?: string }).receipt), /开始处理|结果/);
+  assert.ok(
+    !/机酒|专家|已接手|子任务回执/.test(String((planRes.result.delegation as { receipt?: string }).receipt)),
+    "移交后台面的回执不得泄露内部角色/流程词",
+  );
 
   // on：route → 内联单发，原字段保留 + delegation 标签
   const routeRes = await on.factory.execute("travel", { action: "route", to: "重庆" }, { actorId: "a", sessionId: "s", source: "chat", userText: "到重庆多远" });

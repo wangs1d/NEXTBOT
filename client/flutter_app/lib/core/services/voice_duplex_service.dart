@@ -201,6 +201,9 @@ class VoiceDuplexService {
           encoder: AudioEncoder.pcm16bits,
           sampleRate: 16000,
           numChannels: 1,
+          // 系统自带的降噪效果（机型支持才生效，不支持则无操作）：通话上行
+          // 同样在嘈杂环境采集，先把底噪压一层再送服务端 ASR。
+          noiseSuppress: true,
         ),
       );
       _micSub = stream.listen((Uint8List data) {

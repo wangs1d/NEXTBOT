@@ -49,6 +49,11 @@ export type JobRecord = {
   expiresAt: number;
   /** 原始 UI 卡片/媒体回执（仅内存保留供缓存命中还原 UI 载荷；不落盘、不进模型上下文） */
   uiReceipt?: { tool: string; result: Record<string, unknown> };
+  /**
+   * 主轮只拿到 accepted 回执（inline 超时转后台 / async 未移交任务面）：
+   * 工单终态必须由编排面的 onCompleted 把结果主动交付给用户（文档 + 卡片 + WS/离线）。
+   */
+  resultPending?: boolean;
   /** 步骤级审批挂起时的待执行步骤 */
   pendingStep?: { tool: string; args: Record<string, unknown>; argsHash: string; reason: string };
   /** 用户已批准放行一次的步骤参数哈希（一次性消费） */

@@ -4,11 +4,13 @@ import "dart:io" show Platform;
 
 import "package:flutter/foundation.dart";
 import "package:flutter/services.dart";
+import "package:flutter/widgets.dart" show WidgetsBinding, WidgetsBindingObserver, AppLifecycleState;
 import "package:http/http.dart" as http;
 
 import "../config/api_config.dart";
 import "../models/notify_action.dart";
 import "agent_name_store.dart";
+import "digital_human_avatar_store.dart";
 import "local_notification_actions.dart";
 import "nb_http.dart";
 import "ws_event_router.dart"
@@ -23,7 +25,7 @@ import "ws_event_router.dart"
 ///
 /// 原生侧只贴字与画按钮，模式（完整/极简/关闭）也存在原生：
 /// 状态栏那行字要在 App 被杀之后仍然正确，把它存在 Dart 内存里就等于没有。
-class OngoingStatusService {
+class OngoingStatusService with WidgetsBindingObserver {
   OngoingStatusService._();
 
   static final OngoingStatusService instance = OngoingStatusService._();
@@ -43,6 +45,14 @@ class OngoingStatusService {
 
     _channel.setMethodCallHandler(_onNativeCall);
     AgentNameStore.instance.name.addListener(_redraw);
+    // 数字人形象（桌面小组件头像定格帧）：cutout 落盘 / 换头像 / 重抠完成时把新路径推给
+    // 原生重导出三态帧（日常/提醒/夜间），桌面头像与 App 内形象保持一致。
+    final DigitalHumanAvatarStore avatar = DigitalHumanAvatarStore.instance;
+    avatar.cutoutPath.addListener(_redraw);
+    avatar.localCutoutPath.addListener(_redraw);
+    avatar.cutoutVersion.addListener(_redraw);
+    // 回前台补拉一帧：日程/快递/账单随时在变，切回来那一刻桌面应该是最新的。
+    WidgetsBinding.instance.addObserver(this);
 
     WsEventRouter.instance.subscribe(
       module: "ongoing-status",
@@ -126,6 +136,11 @@ class OngoingStatusService {
     if (last != null) _apply(last);
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) unawaited(refresh());
+  }
+
   void _apply(Object? raw) {
     if (raw is! Map) return;
     final Map<String, dynamic> board = Map<String, dynamic>.from(raw);
@@ -137,12 +152,21 @@ class OngoingStatusService {
     final Map<String, dynamic>? next = board["nextEvent"] is Map
         ? Map<String, dynamic>.from(board["nextEvent"] as Map)
         : null;
+    // 桌面小组件头像源（2026-12-30）：优先端上高清抠图（-local，1024 长边），其次服务端
+    // 512 cutout；都没有 = 用户没换过头像（内置 Muse 形象）→ 传空串，原生用内置默认定格帧。
+    // rev 带上 cutout 版本号：同一路径被重抠覆盖时内容变了也能触发原生重导出。
+    final DigitalHumanAvatarStore avatar = DigitalHumanAvatarStore.instance;
+    final String avatarPath =
+        avatar.localCutoutPath.value ?? avatar.cutoutPath.value ?? "";
     try {
       unawaited(_channel.invokeMethod<void>("update", <String, dynamic>{
         "title": board["title"]?.toString() ?? "",
         "text": board["text"]?.toString() ?? "",
         // 桌面小组件（§5.3）拿整块看板 JSON，4×2 直接按行渲染而不是拆 "·" 字符串
         "widgetState": jsonEncode(board),
+        // 头像定格帧源文件 + 版本（原生据此导出 idle/alert/sleep 三帧，未变则跳过）
+        "avatarPath": avatarPath,
+        "avatarRev": "$avatarPath#${avatar.cutoutRevision}",
         "httpBase": ApiConfig.httpBase,
         // 极简模式那一行显示管家名。没取名就不传，原生保留上一次的值得继续用
         // （App 被杀后 AgentNameStore 是空的，传空串会把已经显示的名字抹掉）。

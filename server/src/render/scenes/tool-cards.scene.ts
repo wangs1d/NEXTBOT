@@ -141,7 +141,10 @@ export function decideToolCards(
       seenTopics.add(fingerprint);
       cards.push({
         kind: "card",
-        topic: payload.cardType,
+        // 2026-12-29 跨域并行修复：此前 topic 直接取 payload.cardType，通用列表卡
+        // cardType 为空串 → 场景注册表按 `kind:topic` 去重时，同轮多域（如机酒+叫车）
+        // 的卡片全部撞成 `card:`，只剩第一张。通用卡改用「标题+首条」做唯一 topic。
+        topic: payload.cardType || `generic:${payload.title}#${payload.items[0]?.text ?? ""}`,
         payload: payload as unknown as Record<string, unknown>,
       });
     }

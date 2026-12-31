@@ -25,6 +25,12 @@ export type ModelBindingValidation =
       models: string[];
       /** 视觉能力实测（2026-12-13）：true=收过图 / false=端点明确拒图 / null=未测出（网络抖动等） */
       supportsVision: boolean | null;
+      /**
+       * 原生 function calling 能力实测（2026-12-28 触发源治理）：true=返回结构化
+       * tool_calls / false=200 但把调用退化到正文（弱模型/网关降级）/ null=未测出。
+       * false 时该 BYOK 模型走 lite 工具面（小工具集 + 低温度），防弱模型吐文本 JSON。
+       */
+      supportsNativeTools: boolean | null;
     }
   | {
       ok: false;
@@ -59,6 +65,22 @@ const VISION_PROBE_PNG =
 /** 端点拒图时响应里的特征词（各家措辞不一，宽松匹配防漏判） */
 const VISION_REJECT_RE =
   /image|vision|multimodal|multi-modal|image_url|content part|图片|视觉|多模态/i;
+
+/** 原生 function calling 探针的最小工具定义（无副作用，仅探测结构化 tool_calls 通道） */
+const TOOL_PROBE_TOOL = {
+  type: "function" as const,
+  function: {
+    name: "ping",
+    description: "Health probe. Call this with v=1.",
+    parameters: {
+      type: "object",
+      properties: { v: { type: "integer" } },
+      required: ["v"],
+    },
+  },
+};
+/** 端点明确拒收 tools 字段时的报错特征词 */
+const TOOL_REJECT_RE = /tool|function|tool_choice|tools/i;
 
 function clipBody(text: string): string {
   const flat = text.replace(/\s+/g, " ").trim();
@@ -145,7 +167,15 @@ async function chatProbe(args: {
       res = await call(1024);
       body = await readText(res);
     }
-    if (res.ok) return { ok: true, warning: null, models: [model], supportsVision: await probeVisionCapability({ root, apiKey, model, doFetch, timeoutMs }) };
+    if (res.ok) {
+      return {
+        ok: true,
+        warning: null,
+        models: [model],
+        supportsVision: await probeVisionCapability({ root, apiKey, model, doFetch, timeoutMs }),
+        supportsNativeTools: await probeToolCallingCapability({ root, apiKey, model, doFetch, timeoutMs }),
+      };
+    }
     if (res.status === 401 || res.status === 403) {
       return { ok: false, code: "INVALID_KEY", message: `API Key 无效（服务商返回 ${res.status}），请核对后重填` };
     }
@@ -233,6 +263,72 @@ async function probeVisionCapability(args: {
   }
 }
 
+/**
+ * 原生 function calling 能力实测（2026-12-28 触发源治理）。
+ *
+ * 发一次带最小 tools 定义的请求：
+ *   - 200 且 choices[0].message.tool_calls 非空 → true（走完整工具面）；
+ *   - 200 但无 tool_calls（把调用写进正文/直接聊天）→ false（弱模型/网关降级，
+ *     走 lite 工具面：小工具集 + 低温度，减少吐文本 JSON 的概率）；
+ *   - 400/422 且报错提及 tool/function → false（端点拒收 tools）；
+ *   - 其它（限流/5xx/网络/解析失败）→ null（不误判，保持默认工具面）。
+ */
+async function probeToolCallingCapability(args: {
+  root: string;
+  apiKey: string;
+  model: string;
+  doFetch: typeof fetch;
+  timeoutMs: number;
+}): Promise<boolean | null> {
+  const { root, apiKey, model, doFetch, timeoutMs } = args;
+  const call = (maxTokens: number): Promise<Response> =>
+    fetchWithTimeout(
+      doFetch,
+      `${root}/chat/completions`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model,
+          messages: [{ role: "user", content: "Call the ping tool with v=1." }],
+          tools: [TOOL_PROBE_TOOL],
+          tool_choice: "auto",
+          max_tokens: maxTokens,
+          stream: false,
+        }),
+      },
+      timeoutMs,
+    );
+
+  try {
+    let res = await call(64);
+    let body = await readText(res);
+    // 思考型模型嫌 max_tokens 太小会报错：放大一次再试（与 chatProbe 同口径）
+    if (!res.ok && (res.status === 400 || res.status === 422) && /max_tokens|max output|maximum/i.test(body)) {
+      res = await call(1024);
+      body = await readText(res);
+    }
+    if (res.ok) {
+      try {
+        const parsed = JSON.parse(body) as {
+          choices?: Array<{ message?: { tool_calls?: unknown; content?: unknown } }>;
+        };
+        const toolCalls = parsed.choices?.[0]?.message?.tool_calls;
+        return Array.isArray(toolCalls) && toolCalls.length > 0;
+      } catch {
+        return null;
+      }
+    }
+    if ((res.status === 400 || res.status === 422) && TOOL_REJECT_RE.test(body)) return false;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function validateModelBinding(
   candidate: ModelBindingCandidate,
   opts: ValidateOptions = {},
@@ -274,7 +370,8 @@ export async function validateModelBinding(
           ? `该 Key 的可用模型里没有「${model}」，请确认模型名（可用：${ids.slice(0, 5).join("、")}${ids.length > 5 ? " 等" : ""}）`
           : null;
       const supportsVision = await probeVisionCapability({ root, apiKey, model, doFetch, timeoutMs });
-      return { ok: true, warning, models: ids.slice(0, MAX_MODELS), supportsVision };
+      const supportsNativeTools = await probeToolCallingCapability({ root, apiKey, model, doFetch, timeoutMs });
+      return { ok: true, warning, models: ids.slice(0, MAX_MODELS), supportsVision, supportsNativeTools };
     }
     if (res.status === 404 || res.status === 405) {
       if (!model) {

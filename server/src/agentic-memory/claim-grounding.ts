@@ -260,6 +260,26 @@ export function groundUnifiedExtraction(
     // An interpretation is not a literal fact, even with an authentic quotation.
     return [{ ...item, note, metadata }];
   });
+  // 非字面表达（玩笑/粉丝式/比喻）优先于同证据同主题的字面事实：
+  // 用户说「我老婆是刘浩存」时，模型即便同时抽出了 fact(老婆=刘浩存)，也只能保留
+  // understanding(fandom)，绝不能再落成 配偶=刘浩存 的字段事实供常驻画像以最高权威注入
+  //（2026-12-30 实机事故：旧迁移事实让 Agent 真以为用户老婆是刘浩存而拒绝角色玩笑）。
+  const nonLiteralUnderstandings = understandings.filter((item) =>
+    ["joke", "fandom", "figurative"].includes(item.kind),
+  );
+  const storedFacts = nonLiteralUnderstandings.length === 0 ? facts : facts.filter((fact) => {
+    const factEvidenceIds = new Set((fact.metadata?.evidence ?? []).map((e) => e.id));
+    const topicMatches = (topic: string): boolean => {
+      const a = topic.replace(/^我的?/, "").trim();
+      const b = fact.field.replace(/^我的?/, "").trim();
+      return Boolean(a && b && (a === b || a.includes(b) || b.includes(a)));
+    };
+    return !nonLiteralUnderstandings.some((u) => {
+      if (!topicMatches(u.topic)) return false;
+      return (u.metadata?.evidence ?? []).some((e) => factEvidenceIds.has(e.id));
+    });
+  });
+
   const profileOps = extraction.profileOps?.flatMap((op) => {
     // DELETE 的 line 可能为空：只按 match 定位，不能做前缀补全。
     const resolved = op.op === "DELETE"
@@ -353,6 +373,6 @@ export function groundUnifiedExtraction(
     const text = claim ? `${label}${claim}（原话：“${quote}”）` : `${label}用户原话：“${quote}”`;
     return [{ text, ...(claim ? { claim } : {}), metadata: claim ? { ...metadata, epistemicStatus: "inferred" as const } : metadata }];
   });
-  return { ...extraction, groundingApplied: true, facts, understandings: [...understandings, ...pending], profileOps: mergedProfileOps, corrections, referents, followUps, forget,
+  return { ...extraction, groundingApplied: true, facts: storedFacts, understandings: [...understandings, ...pending], profileOps: mergedProfileOps, corrections, referents, followUps, forget,
     memories: [...new Set(memoryEvidence.map((item) => item.text))], memoryEvidence };
 }

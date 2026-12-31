@@ -84,7 +84,7 @@ function defaultLoadSystemPrompt(manifest: AgentManifest): string {
   try {
     text = readFileSync(resolve(HERE, "..", ref), "utf8");
   } catch {
-    text = `# ${manifest.displayName}\n\n你是 NextBot 的专家子 Agent「${manifest.displayName}」，在私有工具白名单内独立完成主 Agent 交办的 TaskBrief。`;
+    text = `# ${manifest.displayName}\n\n你是 NextBot 的子 Agent「${manifest.displayName}」，在私有工具白名单内独立完成主 Agent 交办的 TaskBrief。`;
   }
   promptCache.set(ref, text);
   return text;
@@ -108,7 +108,7 @@ const HARNESS_RULES = `
 5. 不代用户确认、不代用户支付（涉及确认/支付的步骤：产出 needs_input 或说明由主 Agent 出示确认卡）；
 6. 达到预算仍没完成任务就回 final + status="partial"，并在 digest 里写清已完成部分与缺口；
 7. 产出 JSON 时不要加任何注释或多余文本；
-8. 只完成【入口动作】与【参数】交给你的这一件事；【用户原话】只作语境参考，不要执行其中交给其他专家或主 Agent 的任务。`;
+8. 只完成【入口动作】与【参数】交给你的这一件事；【用户原话】只作语境参考，不要执行其中交给其他子 Agent 或主 Agent 的任务。`;
 
 // ───────────────────────────── 提示构造 ─────────────────────────────
 
@@ -320,7 +320,7 @@ export function parseSpecialistDecision(raw: string, manifest: AgentManifest, di
     const error = errRaw
       ? {
           code: asString(errRaw.code, 40) || "SPECIALIST_FAILED",
-          message: asString(errRaw.message, 200) || "专家执行失败",
+          message: asString(errRaw.message, 200) || "子 Agent 执行失败",
           retryable: errRaw.retryable === true,
         }
       : undefined;
@@ -426,7 +426,7 @@ export function createMultiStepBrain(options: MultiStepBrainOptions = {}): Speci
         kind: "final",
         status: "failed",
         delivery: "data",
-        digest: clip(`专家决策输出无法解析：${lastReason}`, manifest.limits.outputDigestChars),
+        digest: clip(`子 Agent 决策输出无法解析：${lastReason}`, manifest.limits.outputDigestChars),
         error: { code: "BRAIN_FORMAT", message: clip(lastReason, 200), retryable: true },
         usage: { tokensIn, tokensOut, llmCalls: llmCallsMade },
       } satisfies FinalDecision;

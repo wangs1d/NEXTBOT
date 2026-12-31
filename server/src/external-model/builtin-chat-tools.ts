@@ -294,8 +294,8 @@ export const CALENDAR_CHAT_TOOLS: ChatCompletionTool[] = [
         "create：创建提醒/日程/定时任务。「记备忘/记一下/帮我记住」不是提醒，必须用 memory.remember，不要建日程；「周五前」这类截止期限不等于要求提醒，只有用户明确要按时间通知/提醒才用本动作。优先把用户原句（含时间+事项）放进 text，服务端确定性解析；仅时间/类型已结构化时才用字段。用户明确要闹钟/叫醒/响铃（「定个8点闹钟」「叫我起床」「用闹钟提醒我」）必须传 alarmIntent=true，别漏传——漏传只弹窗不响铃；纯提醒（「提醒我开会/吃药」）不传。带明确时间点直接调用不追问；用户没说任何时间（如「设置一个闹钟」「提醒我交周报」）→ 先问清几点并停止本轮，不调用、不把自己猜的时间写进 text/runAt。重复方式你自判：没提就按单次建（别为单次还是每天中断一轮）；明确每天/每周才传对应值；「每天除周一」「周一到周五」用 cronExpression（如「0 11 * * 2-7」「0 9 * * 1,2,3,4,5」）。返回里的 whenSpoken（口语时间，如「明天上午十一点」）仅在时间与你理解的不同时才交代一句，用户刚说过就别复读，别把钟点念成 11:00、别念 11/6 这种日期；advanceReminderKinds（departure=出发前/evening_before=前一晚）与 hasAdvanceReminder 是事实不是台词：让用户知道另有提前提醒即可，别提字段名、别说几级、别报时点、不罗列提醒时间点。提醒方式默认弹窗；仅用户明确要求电话/语音才升级。纯时刻提醒（「0点提醒我睡觉」「X点叫我做某事」）不传 advanceReminders，到点只触发一次；事件预约类（看牙/面试/赶车/会议）先用 plan_reminder 看建议，再由你决定是否传 advanceReminders（每段带你自己写的 message）；是否提前提醒由你判断，不要问用户「要不要提前提醒」。返回里的 advanceReminderKinds（departure=出发前/evening_before=前一晚/online=提前上线）与 hasAdvanceReminder 是事实不是台词：让用户知道另有提前提醒即可，别提字段名、别说几级、别报时点、不罗列提醒时间点。\n" +
         "batch_create：一次导入多条日程（课表/排班/会议行程，≤60 条）：先从图/文提取各条 description 与 runAt（ISO），一次建完；逐条转述结果，冲突/失败条目如实说明。单条日程别用本 action。\n" +
         "list_tasks：查用户已建的定时日程/提醒（含下次执行时间）。查询范围由服务端从用户原话判定（今天/昨天/本周/上周/未来N天…），from/to 一般不用传；没说范围默认未来 120 天。status=completed 或有 lastRunAt = 已执行的过去事件；回执 rangeLabel 说明实际查询范围，据此如实转述。仅用户明确要查看/确认日程时调用；禁止用于「你确定？」「真的吗？」等短句追问。\n" +
-        "delete_task：删除用户的定时日程/提醒（真删除，不是标记已取消）。用户明确要求删除/取消时必须真正调用本工具，不能只在正文里答应——没调用就是没删。taskId 优先取【待触发日程快照】每行末尾的 id=，快照没有再用 list_tasks 查；不要向用户索要 taskId。成功返回 status=cancelled。\n" +
-        "update_task：改期/改时长/改文案/改提前提醒/暂停/恢复单个日程；taskId 优先取【待触发日程快照】行尾 id=，或 list_tasks 返回。改期时已定的提前段按相对偏移自动跟着平移，不用重传；要增删改提前段才传 advanceReminders（[]=清空只留到点一次）。\n" +
+        "delete_task：删除用户的定时日程/提醒（真删除，不是标记已取消）。用户明确要求删除/取消时必须真正调用本工具，不能只在正文里答应——没调用就是没删。taskId 先用 list_tasks 查询获得；不要向用户索要 taskId。成功返回 status=cancelled。\n" +
+        "update_task：改期/改时长/改文案/改提前提醒/暂停/恢复单个日程；taskId 先用 list_tasks 查询获得。改期时已定的提前段按相对偏移自动跟着平移，不用重传；要增删改提前段才传 advanceReminders（[]=清空只留到点一次）。\n" +
         "plan_reminder：分级提醒顾问（只读，不落库）。事件预约类（看牙/面试/赶车/会议等）建日程前先调它（传 runAt + description，可选 location），拿 shapeHint 与建议段 stages（每段含 stage/offsetMinutes/offsetText/fireAtLocal/reason/messageDraft）；offsetText 已是「X天X小时X分钟」大单位优先口径。要不要提前提醒、留哪几段、每段文案都由你决定。纯时刻提醒（「0点提醒我睡觉」「下午三点叫我吃药」）别调，直接建、只响一次。\n" +
         "find_free_slots：查未来空闲时段（自动扣已有安排）。用于「什么时候有空」「帮我约时间」，或改期遇 conflict=true 后给用户改期建议；返回 slots[]（startLocal/endLocal）由用户选定。\n" +
         "skip_occurrence：跳过重复提醒的某一次（「这周三不去游泳」「明天那次不提醒」），其余天数照旧；传 taskId + occurrenceAt（取 list_tasks 的 nextRunAt/occurrences）。\n" +
@@ -406,7 +406,7 @@ export const CALENDAR_CHAT_TOOLS: ChatCompletionTool[] = [
           taskId: {
             type: "string",
             description:
-              "delete_task/update_task/skip_occurrence/reschedule_occurrence：日程 taskId。优先取【待触发日程快照】行尾 id=，或 list_tasks 返回",
+              "delete_task/update_task/skip_occurrence/reschedule_occurrence：日程 taskId。先用 list_tasks 查询获得",
           },
           occurrenceAt: {
             type: "string",

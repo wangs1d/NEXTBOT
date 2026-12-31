@@ -62,7 +62,7 @@ class MemoryCenterItem {
   /// 服务端权威分格（Agent 语义归类：居住与位置 / 兴趣与习惯 / 沟通偏好 / 备注与边界 / 其他）。
   final String category;
 
-  /// 服务端权威落位：alias / sprout（最近新学到）/ profile（档案格）/ archived / suppressed。
+  /// 服务端权威落位：alias / profile（档案格）/ archived / suppressed。
   final String slot;
 
   bool get isSensitive =>

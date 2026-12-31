@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 4×2 B 款「提醒面板」小组件声明：格数与尺寸口径同 4×2 A -->
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/widget_4x2_b_description"
+    android:initialLayout="@layout/widget_today_4x2_b"
+    android:minHeight="142dp"
+    android:minResizeHeight="72dp"
+    android:minResizeWidth="142dp"
+    android:minWidth="214dp"
+    android:previewImage="@drawable/widget_preview_4x2_b"
+    android:resizeMode="horizontal|vertical"
+    android:targetCellHeight="2"
+    android:targetCellWidth="3"
+    android:updatePeriodMillis="1800000"
+    android:widgetCategory="home_screen" />

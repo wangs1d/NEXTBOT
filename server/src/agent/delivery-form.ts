@@ -354,5 +354,41 @@ export function composeDoneBubbles(input: {
     if (!tail) return streamed;
     return [...streamed, { id: input.extraBubbleId, text: tail }];
   }
+  // 定稿是已流文本的「删改版」（2026-12-29 圣诞树重复气泡事故根修）：出口
+  // 后处理（如天气回执闸、媒体回显过滤）从已流出的正文里删掉了句子，导致
+  // finalText 既非相等也非前缀延续；旧逻辑会把整份定稿当成独立正文再追加
+  // 一泡，用户就收到「完整回复 + 重复的一段」。这里按字符子序列对齐把删改
+  // 就地回写到原流式泡上（不新增、不重复），仅当完全对不上时才回退追加。
+  const isSubsequence = (needle: string, haystack: string): boolean => {
+    let i = 0;
+    for (let j = 0; j < haystack.length && i < needle.length; j++) {
+      if (haystack[j] === needle[i]) i += 1;
+    }
+    return i === needle.length;
+  };
+  if (isSubsequence(finalNorm, joined)) {
+    const finalChars = Array.from(input.finalText);
+    let fi = 0;
+    const reconciled: Array<{ id: string; text: string }> = [];
+    for (const bubble of streamed) {
+      let kept = "";
+      for (const ch of bubble.text) {
+        if (/\s/u.test(ch)) {
+          kept += ch;
+          continue;
+        }
+        while (fi < finalChars.length && /\s/u.test(finalChars[fi])) fi += 1;
+        if (fi < finalChars.length && finalChars[fi] === ch) {
+          kept += ch;
+          fi += 1;
+        }
+      }
+      const text = kept.replace(/[ \t]+$/gm, "").trim();
+      if (text) reconciled.push({ ...bubble, text });
+    }
+    if (reconciled.length > 0 && norm(reconciled.map((b) => b.text).join("")) === finalNorm) {
+      return reconciled;
+    }
+  }
   return [...streamed, { id: input.extraBubbleId, text: input.finalText }];
 }

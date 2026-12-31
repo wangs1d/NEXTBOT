@@ -305,6 +305,190 @@ const TRAVEL_ACTION_TOOL: Record<string, string> = {
   packing: "travel.packing-list",
 };
 
+const HOTEL_CARD_MAX_ROWS = 12;
+
+/** `2026-12-30` → `12月30日`（非法原样返回）。 */
+function flyaiMonthDay(iso: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso.trim());
+  return m ? `${Number(m[2])}月${Number(m[3])}日` : iso.trim();
+}
+
+function flyaiStayNights(checkIn: string, checkOut: string): number {
+  const a = Date.parse(checkIn.slice(0, 10));
+  const b = Date.parse(checkOut.slice(0, 10));
+  if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a) return 1;
+  return Math.max(1, Math.round((b - a) / 86_400_000));
+}
+
+/**
+ * 飞猪 search-hotel 不返回住宿类型字段，只按名称语义区分民宿/客栈与酒店：
+ * 名称带「民宿/客栈/小院/山庄/农家/木屋/青旅/旅舍/别院/村舍/公寓/度假村」
+ * 归「民宿/客栈」，其余归「酒店」。仅用于分组展示，不改原始条目与价格。
+ */
+function flyaiHotelCategory(
+  name: string,
+): { key: "homestay" | "hotel"; label: string } {
+  if (/(民宿|客栈|小院|山庄|农家|木屋|青旅|旅舍|别院|村舍|公寓|度假村)/.test(name)) {
+    return { key: "homestay", label: "民宿/客栈" };
+  }
+  return { key: "hotel", label: "酒店" };
+}
+
+/**
+ * 飞猪酒店发现结果 → 住宿卡（复用 travel_hotel_select 富卡：主图/评分/档次/地址/
+ * 晚价/飞猪详情页，点「详情」进整页看大图和下单入口）。
+ *
+ * 为什么不再退回通用列表卡：通用卡把酒店主图压成 40x40 小图标，看不到酒店长什么样，
+ * 也没法进详情页；飞猪 search-hotel 每条本来就带 mainPic + detailUrl，直接渲染。
+ * 这里只读不选（selectable=false）：用户是来问价的，不强行进入「选这家」的行程流程。
+ */
+function buildFlyaiHotelCard(r: Record<string, unknown>): ToolCardPayload | null {
+  const rawItems = Array.isArray(r.items) ? r.items : [];
+  type HotelRow = {
+    name: string;
+    image?: string;
+    rating?: number;
+    star?: string;
+    address?: string;
+    brandName?: string;
+    decorationTime?: string;
+    interestsPoi?: string;
+    category: "homestay" | "hotel";
+    categoryLabel: string;
+    latitude?: number;
+    longitude?: number;
+    nightly: number | null;
+    total: number | null;
+    bookingUrl?: string;
+  };
+  const checkIn = str(r.checkInDate);
+  const checkOut = str(r.checkOutDate);
+  const hasStay = /^\d{4}-\d{2}-\d{2}/.test(checkIn) && /^\d{4}-\d{2}-\d{2}/.test(checkOut);
+  const nights = hasStay ? flyaiStayNights(checkIn, checkOut) : 1;
+  const hotels: HotelRow[] = [];
+  for (const raw of rawItems.slice(0, HOTEL_CARD_MAX_ROWS)) {
+    const it = (raw ?? {}) as Record<string, unknown>;
+    const name = str(it.name).slice(0, 48);
+    if (!name) continue;
+    const price = num(it.price);
+    const nightly = price != null && price >= 0 ? Math.round(price) : null;
+    const rating = num(it.rating);
+    const lat = num(it.latitude);
+    const lon = num(it.longitude);
+    const cat = flyaiHotelCategory(name);
+    hotels.push({
+      name,
+      ...(str(it.image) ? { image: str(it.image) } : {}),
+      ...(rating != null && rating > 0 ? { rating } : {}),
+      ...(str(it.rankLabel) ? { star: str(it.rankLabel) } : {}),
+      ...(str(it.address) ? { address: str(it.address) } : {}),
+      ...(str(it.brandName) ? { brandName: str(it.brandName) } : {}),
+      ...(str(it.decorationTime) ? { decorationTime: str(it.decorationTime) } : {}),
+      ...(str(it.interestsPoi) ? { interestsPoi: str(it.interestsPoi) } : {}),
+      category: cat.key,
+      categoryLabel: cat.label,
+      ...(lat != null ? { latitude: lat } : {}),
+      ...(lon != null ? { longitude: lon } : {}),
+      nightly,
+      // 给了入住/退房日期按晚数算总价；没给日期就按单晚口径展示（不冒充多晚总价）
+      total: nightly != null ? nightly * (hasStay ? nights : 1) : null,
+      ...(str(it.bookingUrl) ? { bookingUrl: str(it.bookingUrl) } : {}),
+    });
+  }
+  if (hotels.length === 0) return null;
+  // 列表按住宿类型分段：民宿/客栈在前，酒店在后（组内保持飞猪原顺序）
+  hotels.sort((a, b) => {
+    const order = (c: HotelRow["category"]) => (c === "homestay" ? 0 : 1);
+    return order(a.category) - order(b.category);
+  });
+
+  const destination = [str(r.city), str(r.keyword) || str(r.hotelName)]
+    .filter((v, i, arr) => v && arr.indexOf(v) === i)
+    .join(" ");
+  const dateLabel = hasStay
+    ? `${flyaiMonthDay(checkIn)}入住 · ${flyaiMonthDay(checkOut)}退房 · ${nights} 晚`
+    : "单晚起价 · 具体日期以下单页为准";
+  const pricePending = hotels.every((h) => h.nightly == null);
+  const trialNote = str(r.note);
+  const note = trialNote || "房型与含税价来自飞猪，以下单页实价为准";
+
+  // 旧客户端兜底：通用卡仍能读出每家与报价
+  const items: ToolCardItem[] = hotels.map((h) => ({
+    type: h.nightly != null && h.nightly > 0 ? "num" : "check",
+    text: [
+      h.nightly != null ? `¥${h.nightly} 起` : "待核价",
+      h.name,
+      h.rating != null ? `· ${h.rating} 分` : "",
+      h.star ? `· ${h.star}` : "",
+    ]
+      .filter(Boolean)
+      .join(" "),
+    ...(h.image ? { thumbnailUrl: h.image } : {}),
+  }));
+
+  return {
+    title: destination ? `住哪 · ${destination}` : "住哪",
+    items,
+    footer: note,
+    cardType: "travel_hotel_select",
+    extra: {
+      hotelSelect: {
+        destination,
+        checkIn: hasStay ? checkIn.slice(0, 10) : "",
+        checkOut: hasStay ? checkOut.slice(0, 10) : "",
+        nights,
+        dateLabel,
+        pricePending,
+        note,
+        // 查价浏览态：无单选/「选这家/跳过住宿」操作条，点行或「详情」进整页
+        selectable: false,
+        hotels,
+      },
+    },
+  };
+}
+
+/** 飞猪发现类结果（酒店/机票/门票/商品）→ 专用卡或通用列表卡：名字 + 价格 + 评分。 */
+function buildFlyaiDiscoverCard(r: Record<string, unknown>): ToolCardPayload | null {
+  const rawItems = Array.isArray(r.items) ? r.items : [];
+  if (rawItems.length === 0) return null;
+  const scene = str(r.scene);
+  // 酒店/万豪酒店：有任一主图或价格就走富住宿卡（真图可看可点详情）
+  if (scene === "hotel" || scene === "marriott_hotel") {
+    const hotelCard = buildFlyaiHotelCard(r);
+    if (hotelCard) return hotelCard;
+  }
+  const sceneLabel = str(r.sceneLabel) || "飞猪";
+  const items: ToolCardItem[] = [];
+  for (const raw of rawItems.slice(0, 8)) {
+    const it = (raw ?? {}) as Record<string, unknown>;
+    const name = str(it.name).slice(0, 40);
+    if (!name) continue;
+    const price = num(it.price);
+    const rating = num(it.rating);
+    const parts = [
+      price != null && price > 0 ? `¥${price} 起` : price === 0 ? "免费" : "价格以页面为准",
+      name,
+      rating != null ? `· ${rating} 分` : "",
+    ].filter(Boolean);
+    items.push({
+      type: price != null && price > 0 ? "num" : "check",
+      text: parts.join(" "),
+      ...(str(it.image) ? { thumbnailUrl: str(it.image) } : {}),
+    });
+  }
+  if (items.length === 0) return null;
+  const count = num(r.count) ?? rawItems.length;
+  const note = str(r.note);
+  const footer = [note, "价格以飞猪页面为准"].filter(Boolean).join(" · ");
+  return {
+    title: `${sceneLabel}实时检索 · ${count} 条`,
+    items,
+    ...(footer ? { footer } : {}),
+    cardType: "",
+  };
+}
+
 const BUILDERS: Record<string, ToolCardBuilder> = {
   /**
    * 注意（2026-11-05 用户定稿）：search_web **不再注册 builder**。
@@ -1010,6 +1194,10 @@ const BUILDERS: Record<string, ToolCardBuilder> = {
   // 非机票结果（酒店/火车票）仍走通用报价卡。
   "travel_booking.search": (r) =>
     buildTravelFlightCard(r) ?? buildBookingSearchCard(r, { showSource: false }),
+  // flyai 复合入口 / 其底层 discover：酒店/机票/景点/商品列表直出通用卡
+  // （此前未注册 → 委派 delivery=card 的产物在用户端无卡可出）。
+  "travel_booking.discover": buildFlyaiDiscoverCard,
+  flyai: buildFlyaiDiscoverCard,
   // 叫车报价单独出「选择车型卡」：通用列表卡没有可点的车型入口，手机端
   // 报价只能看不能选（用户反馈）。卡内动作把 optionId + 起终点原样带回，
   // 由 card.action 的两阶段确认闭环，不再让用户打字「就选经济型」。

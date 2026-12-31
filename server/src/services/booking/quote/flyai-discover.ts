@@ -136,6 +136,12 @@ export interface FlyaiDiscoverItem {
   level?: number;
   /** 平台榜单/星级等标签原文 */
   rankLabel?: string;
+  /** 酒店品牌（飞猪 brandName；平台给了才有） */
+  brandName?: string;
+  /** 酒店装修/开业时间原文（飞猪 decorationTime，如 2025-11-12 / 2021） */
+  decorationTime?: string;
+  /** 周边位置卖点（飞猪 interestsPoi，如「近喀纳斯禾木山庄」） */
+  interestsPoi?: string;
   latitude?: number;
   longitude?: number;
 }
@@ -346,6 +352,17 @@ function parseHotelItem(
   if (url) itemOut.bookingUrl = url;
   const rank = nonEmpty(strOf(item, "star"), strOf(item, "scoreDesc"));
   if (rank) itemOut.rankLabel = rank;
+  const brandName = nonEmpty(strOf(item, "brandName"));
+  if (brandName) itemOut.brandName = brandName;
+  const decorationTime = nonEmpty(strOf(item, "decorationTime"));
+  if (decorationTime) itemOut.decorationTime = decorationTime;
+  const interestsPoi = nonEmpty(strOf(item, "interestsPoi"));
+  if (interestsPoi) itemOut.interestsPoi = interestsPoi;
+  // 飞猪 search-hotel 原生返回 latitude/longitude（字符串）；之前漏解析导致卡片拿不到坐标
+  const lat = parsePriceCny(item.latitude);
+  const lon = parsePriceCny(item.longitude);
+  if (Number.isFinite(lat)) itemOut.latitude = lat;
+  if (Number.isFinite(lon)) itemOut.longitude = lon;
   return itemOut;
 }
 

@@ -159,29 +159,3 @@ test("注入：KV 档案/摘要/待办槽位不在默认注入键表（读路径
     );
   }
 });
-
-test("待办块：逾期优先、带截止日、最多 3 条", async () => {
-  const { renderCommitmentBlock } = await import("../src/services/commitment-prompt-provider.js");
-  const now = Date.parse("2026-11-12T10:00:00Z");
-  const block = renderCommitmentBlock(
-    [
-      { id: "a", text: "周五前交付合同", deadline: "2026-11-14T10:00:00Z", createdAt: "2026-11-01T00:00:00Z" },
-      { id: "b", text: "回款跟进", deadline: "2026-11-10T10:00:00Z", createdAt: "2026-11-02T00:00:00Z" },
-      { id: "c", text: "没有截止的杂事", deadline: null, createdAt: "2026-11-03T00:00:00Z" },
-      { id: "d", text: "第四条不该出现", deadline: "2026-11-20T10:00:00Z", createdAt: "2026-11-04T00:00:00Z" },
-    ],
-    now,
-  );
-  assert.ok(block);
-  const lines = block!.split("\n");
-  assert.equal(lines.length, 3, "最多 3 条");
-  assert.match(lines[0]!, /逾期 2 天/);
-  assert.match(block!, /周五前交付合同/);
-  // 排序：逾期 → 最近截止 → 无截止/更远；容量 3 时挤掉"无截止"和"更远"中的后者
-  assert.doesNotMatch(block!, /没有截止的杂事/);
-});
-
-test("待办块：空列表零注入", async () => {
-  const { renderCommitmentBlock } = await import("../src/services/commitment-prompt-provider.js");
-  assert.equal(renderCommitmentBlock([], Date.now()), undefined);
-});

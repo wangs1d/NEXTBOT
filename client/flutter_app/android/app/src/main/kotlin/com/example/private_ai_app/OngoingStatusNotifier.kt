@@ -52,6 +52,10 @@ object OngoingStatusNotifier {
     private const val KEY_TASK_ID = "task_id"
     private const val KEY_LABEL = "action_label"
     private const val KEY_HTTP_BASE = "http_base"
+    /** 2026-12-30：桌面小组件的整帧 v2 看板 JSON + 数字人头像源（路径 / 版本） */
+    private const val KEY_WIDGET_STATE = "widget_state"
+    private const val KEY_AVATAR_PATH = "avatar_path"
+    private const val KEY_AVATAR_REV = "avatar_rev"
 
     private const val DEFAULT_TITLE = "管家在"
     private const val DEFAULT_TEXT = "正在保持消息同步与远程控制通道"
@@ -91,6 +95,14 @@ object OngoingStatusNotifier {
         (args["text"] as? String)?.let { e.putString(KEY_TEXT, it) }
         (args["minimalTitle"] as? String)?.let { e.putString(KEY_MINIMAL, it) }
         (args["httpBase"] as? String)?.let { e.putString(KEY_HTTP_BASE, it) }
+        // 桌面小组件（2026-12-30）：Dart 把整块 v2 看板 JSON 原样带下来，原生据此渲染 2×2 / 4×2
+        (args["widgetState"] as? String)?.let { e.putString(KEY_WIDGET_STATE, it) }
+        // 数字人头像源：Dart 带 cutout 路径 + 版本（空串 = 没换过头像，原生用内置默认帧）。
+        // 旧端不带这两个 key 时保持原值，不把已有头像覆盖成默认。
+        if (args.containsKey("avatarPath")) {
+            e.putString(KEY_AVATAR_PATH, (args["avatarPath"] as? String) ?: "")
+            e.putString(KEY_AVATAR_REV, (args["avatarRev"] as? String) ?: "")
+        }
         // 按钮：三个字段缺一个就当没有——半个按钮按下去没反应比没有按钮更糟
         val token = args["token"] as? String
         val actionId = args["actionId"] as? String

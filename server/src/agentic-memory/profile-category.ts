@@ -8,10 +8,10 @@
  *      的模型归到 5 个格子之一，结果按条目内容缓存到账号画像目录的 sidecar
  *      （profile-categories.json），同一内容不再重复计费；模型不可用/调用失败时
  *      只做「字段/分区 → 格子」的结构化降级，不猜文本词。
- *   2. 「最近新学到」与「我了解他的」曾经是两份各自过滤的列表，同一条画像会
- *      在两个地方各出现一次。现在由 assignProfileSlots 在服务端一次性裁决每条
- *      画像的唯一落位（slot）：alias / sprout / profile / archived / suppressed，
- *      前端只按 slot 渲染，不再各自猜 isNew / 是否过期。
+ *   2. 「我了解他的」曾把近 7 天新学到的条目单独拆成一个「最近新学到」区块，
+ *      与「我了解他的」各自过滤、各自渲染。现在由 assignProfileSlots 在服务端一次
+ *      性裁决每条画像的唯一落位（slot）：alias / profile / archived / suppressed，
+ *      所有当前生效的画像都按语义细分进档案格，不再单列「最近新学到」。
  *
  * 约束：分类缓存是派生缓存，丢失可重建；缓存读写失败绝不影响读模型。
  */
@@ -27,8 +27,8 @@ export const PROFILE_CATEGORIES = ["居住与位置", "兴趣与习惯", "沟通
 export type ProfileCategory = (typeof PROFILE_CATEGORIES)[number];
 const CATEGORY_SET = new Set<string>(PROFILE_CATEGORIES);
 
-/** 每条画像的唯一落位（前端只按它渲染，不再各自判断新旧/过期/称呼）。 */
-export type ProfileSlot = "alias" | "sprout" | "profile" | "archived" | "suppressed";
+/** 每条画像的唯一落位（前端只按它渲染，不再自己判断过期/称呼）。 */
+export type ProfileSlot = "alias" | "profile" | "archived" | "suppressed";
 
 export interface ProfileSlotInput {
   id: string;
@@ -59,18 +59,12 @@ export function isAliasProfileItem(
  * 统一落位（服务端唯一裁决）：
  *   - alias：称呼（封面用）；
  *   - suppressed：用户「暂不使用」；
- *   - sprout：近 7 天新学到、稳定、未被固定（最多 maxSprout 条，按最近确认时间倒序）；
  *   - archived：动态衰减到 cold/archive 的旧记录；
- *   - profile：其余进档案格。
- * sprout 与 profile 互斥：一条画像只在其中一处出现。
+ *   - profile：其余全部进档案格，按语义细分展示（不再单列「最近新学到」）。
+ * 一条画像只落一个位置，不重复出现。
  */
-export function assignProfileSlots(
-  items: readonly ProfileSlotInput[],
-  opts?: { maxSprout?: number },
-): Map<string, ProfileSlot> {
-  const maxSprout = opts?.maxSprout ?? 12;
+export function assignProfileSlots(items: readonly ProfileSlotInput[]): Map<string, ProfileSlot> {
   const out = new Map<string, ProfileSlot>();
-  const sproutCandidates: ProfileSlotInput[] = [];
   for (const item of items) {
     if (isAliasProfileItem(item)) {
       out.set(item.id, "alias");
@@ -80,26 +74,11 @@ export function assignProfileSlots(
       out.set(item.id, "suppressed");
       continue;
     }
-    const sproutEligible =
-      item.isNew &&
-      !item.pinned &&
-      item.sensitivity === "normal" &&
-      item.sourceType === "user_text";
-    if (sproutEligible) {
-      sproutCandidates.push(item);
-      continue;
-    }
     if (item.freshness === "cold" || item.freshness === "archive") {
       out.set(item.id, "archived");
       continue;
     }
     out.set(item.id, "profile");
-  }
-  sproutCandidates.sort((a, b) =>
-    String(b.lastConfirmedAt ?? "").localeCompare(String(a.lastConfirmedAt ?? "")),
-  );
-  for (let i = 0; i < sproutCandidates.length; i++) {
-    out.set(sproutCandidates[i]!.id, i < maxSprout ? "sprout" : "profile");
   }
   return out;
 }

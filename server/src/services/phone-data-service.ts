@@ -112,6 +112,8 @@ export class PhoneDataService {
         records: Signal[],
         meta: { incremental: boolean },
       ) => void;
+      /** 同步观测日志（成功拉取条数 / 失败原因）——排查手机端返回空或序列化失败用 */
+      logger?: (level: "info" | "warn", message: string) => void;
     } = {},
   ) {}
 
@@ -177,7 +179,10 @@ export class PhoneDataService {
       if (!this.bridge.hasExecutor(actorId)) return { ok: false, error: "phone bridge offline" };
       if (this.bridge.getDeviceInfo(actorId)?.[permissionKey(kind)] === false) return { ok: false, error: `${kind}_permission_denied` };
       const result = await this.bridge.invoke(actorId, kind === "sms" ? "sms_list" : "call_log", { limit: PAGE_SIZE, sinceMs, ...(cursor ? { cursor } : {}) });
-      if (!result.ok) return result;
+      if (!result.ok) {
+        this.deps.logger?.("warn", `[phone-data] ${actorId} ${kind} 同步失败：${String(result.error ?? "unknown")}`);
+        return result;
+      }
       if (this.bridge.getDeviceInfo(actorId)?.[permissionKey(kind)] === false) return { ok: false, error: `${kind}_permission_denied` };
       const raw = phoneDataItems(kind, result);
       for (const item of raw) {
@@ -211,6 +216,13 @@ export class PhoneDataService {
     };
     persisted = this.store.feed(syncSignal) && persisted;
     if (!persisted) syncSignal.payload!.persisted = false;
+    // 观测：拉取 0 条且设备上报已授权，通常是系统层「授权但返回空」（如小米空白通行证 /
+    // 仅在使用中允许）——单看 sync 心跳 complete:true 无法区分，必须有这行日志。
+    this.deps.logger?.(
+      "info",
+      `[phone-data] ${actorId} ${kind} 同步完成：拉取 ${live.length} 条，新增 ${added.length} 条` +
+        `（sinceMs=${sinceMs}，incremental=${incremental}，complete=${complete}，granted=${deviceGranted}）`,
+    );
     if (added.length > 0 && this.deps.onNewRecords) {
       try {
         this.deps.onNewRecords(actorId, kind, added, { incremental });

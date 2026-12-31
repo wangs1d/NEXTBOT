@@ -223,7 +223,7 @@ void main() {
     );
   });
 
-  test("安卓缺权限：进入 awaitingPermission，点继续安装直接续装且不重下", () async {
+  test("安卓缺权限：进入 awaitingPermission 静默等待，授权返回自动校验安装且不重下", () async {
     debugForceAndroidDelta = true;
     addTearDown(() => debugForceAndroidDelta = false);
     final List<int> apk = List<int>.generate(16, (int i) => i);
@@ -239,10 +239,15 @@ void main() {
       storageDir: storageDir,
     );
     addTearDown(c.dispose);
-    addTearDown(() => AndroidApkInstaller.debugInstallResult = null);
+    addTearDown(() {
+      AndroidApkInstaller.debugInstallResult = null;
+      AndroidApkInstaller.debugHasInstallPermission = null;
+      AndroidApkInstaller.debugInstalledVersion = null;
+    });
 
     await c.begin();
     expect(c.phase, ClientUpdatePhase.downloaded);
+    expect(c.progress, 1.0);
     expect(getCalls, 1);
 
     // 首次安装：系统要求「安装未知应用」授权
@@ -251,6 +256,7 @@ void main() {
     await c.restartToUpdate();
     expect(c.phase, ClientUpdatePhase.awaitingPermission);
     expect(c.error, contains("安装未知应用"));
+    expect(c.blocksDismissal, isTrue);
     expect(getCalls, 1, reason: "跳授权页不应触发任何重新下载");
 
     // 误触 begin() 也不得重新下载（守卫拦住）
@@ -258,11 +264,49 @@ void main() {
     expect(getCalls, 1);
     expect(c.phase, ClientUpdatePhase.awaitingPermission);
 
-    // 授权返回后点「继续安装」：直接拉起安装器，仍不重新下载
+    // 还没勾选权限就返回：保持等待，不装
+    AndroidApkInstaller.debugHasInstallPermission = false;
     AndroidApkInstaller.debugInstallResult = AndroidApkInstallResult.started;
-    await c.restartToUpdate();
-    expect(c.phase, ClientUpdatePhase.downloaded);
+    await c.handleAppResumed();
+    expect(c.phase, ClientUpdatePhase.awaitingPermission);
+    expect(getCalls, 1);
+
+    // 勾选权限后返回：自动校验安装包 → 拉起安装器（记录经过的相位），不重下
+    final List<ClientUpdatePhase> seen = <ClientUpdatePhase>[];
+    c.addListener(() {
+      if (seen.isEmpty || seen.last != c.phase) seen.add(c.phase);
+    });
+    AndroidApkInstaller.debugHasInstallPermission = true;
+    await c.handleAppResumed();
+    expect(seen, containsAllInOrder(<ClientUpdatePhase>[
+      ClientUpdatePhase.applying,
+      ClientUpdatePhase.launching,
+    ]));
+    expect(c.phase, ClientUpdatePhase.launching);
     expect(getCalls, 1, reason: "授权后续装绝不能重新下载补丁/全量包");
+
+    // 拉起安装器前写入「待安装完成」标记
+    final File marker = File(
+      "${storageDir.path}${Platform.pathSeparator}"
+      "${ClientUpdateFlowController.kPendingInstallMarkerName}",
+    );
+    expect(marker.existsSync(), isTrue);
+
+    // 系统安装器返回但仍是旧版本（用户取消）：回到可重装，不重下
+    AndroidApkInstaller.debugInstalledVersion = "0.2.1";
+    await c.handleAppResumed();
+    expect(c.phase, ClientUpdatePhase.downloaded);
+    expect(c.hint, contains("安装未完成"));
+    expect(getCalls, 1);
+
+    // 再次安装 → 装成目标版本 → 安装完成态，清掉标记
+    await c.restartToUpdate();
+    expect(c.phase, ClientUpdatePhase.launching);
+    AndroidApkInstaller.debugInstalledVersion = "0.2.2";
+    await c.handleAppResumed();
+    expect(c.phase, ClientUpdatePhase.completed);
+    expect(c.progress, 1.0);
+    expect(marker.existsSync(), isFalse);
   });
 
   test("静默安装脚本：等退轮询 + 静默参数 + 拉起新版三要素齐备", () {
@@ -703,12 +747,35 @@ void main() {
     );
     addTearDown(c.dispose);
 
+    // 差量全过程进度：准备阶段=不定格（null），跨过分段后=真实字节进度，
+    // 不能像旧实现那样下完 200KB 索引就卡在 100%
+    final List<double?> downloadingProgress = <double?>[];
+    final List<ClientUpdatePhase> phases = <ClientUpdatePhase>[];
+    c.addListener(() {
+      if (phases.isEmpty || phases.last != c.phase) phases.add(c.phase);
+      if (c.phase == ClientUpdatePhase.downloading) {
+        downloadingProgress.add(c.progress);
+      }
+    });
     await c.begin();
 
     expect(c.phase, ClientUpdatePhase.downloaded, reason: "更新失败: ${c.error}");
+    expect(c.isDelta, isTrue);
     expect(c.total, expectedDownload);
     expect(c.received, expectedDownload);
     expect(c.progress, 1.0);
+    expect(downloadingProgress.first, isNull,
+        reason: "差量分析阶段不应展示伪 100%，应为不定格动效");
+    expect(
+      downloadingProgress.any((double? p) => p != null && p > 0 && p < 1),
+      isTrue,
+      reason: "差量下载应有真实中间进度",
+    );
+    expect(phases, containsAllInOrder(<ClientUpdatePhase>[
+      ClientUpdatePhase.downloading,
+      ClientUpdatePhase.applying,
+      ClientUpdatePhase.downloaded,
+    ]));
     // 首分段的首个分段复用已有 part，只剩 totalParts-1 个请求；4 路并行
     final List<String> rangeReqs = log
         .where((String l) => l.contains("[bytes="))

@@ -44,7 +44,7 @@ const MemoryCenterData _profileData = MemoryCenterData(
       sourceLabel: "对话里你说的",
       isNew: true,
       category: "兴趣与习惯",
-      slot: "sprout",
+      slot: "profile",
     ),
   ],
   history: <MemoryCenterHistory>[
@@ -124,11 +124,11 @@ Future<void> _pump(WidgetTester tester, AgentArchiveKind kind, MemoryCenterData 
 }
 
 void main() {
-  testWidgets("画像页展示我了解他的/最近新学到/历史，不再有等他确认，敏感项默认折叠", (WidgetTester tester) async {
+  testWidgets("画像页展示我了解他的/历史，不再单列最近新学到，也不再有望他确认，敏感项默认折叠", (WidgetTester tester) async {
     await _pump(tester, AgentArchiveKind.profile, _profileData);
 
     expect(find.text("我了解他的"), findsOneWidget);
-    expect(find.text("最近新学到"), findsOneWidget);
+    expect(find.text("最近新学到"), findsNothing);
     expect(find.text("等他确认"), findsNothing);
     expect(find.text("历史与已遗忘"), findsOneWidget);
     // 画像能力默认开启：没有自动学习开关，也没有数据管理（导出/清空）入口
@@ -140,10 +140,32 @@ void main() {
     expect(find.textContaining("对青霉素过敏"), findsNothing);
     expect(find.text("••••••（敏感内容，点按查看）"), findsOneWidget);
 
-    // 最近新学到的条目只在「最近新学到」出现一次，不再重复进档案格
+    // 近 7 天新学到的条目也直接按语义进档案格（兴趣与习惯），不再另起「最近新学到」区块
     expect(find.text("喜欢喝乌龙茶"), findsOneWidget);
+    expect(find.text("兴趣与习惯"), findsOneWidget);
     expect(find.textContaining("我老婆是刘浩存"), findsNothing);
     expect(find.textContaining("待确认"), findsNothing);
+  });
+
+  testWidgets("画像页：旧服务端下发的 slot=sprout 兼容回落档案格，不丢条目", (WidgetTester tester) async {
+    const MemoryCenterData legacy = MemoryCenterData(
+      revision: "rev-legacy-sprout",
+      confirmed: <MemoryCenterItem>[
+        MemoryCenterItem(
+          id: "line:legacy",
+          claimId: "line-legacy",
+          type: "line",
+          text: "喜欢喝乌龙茶",
+          sourceLabel: "对话里你说的",
+          isNew: true,
+          category: "兴趣与习惯",
+          slot: "sprout",
+        ),
+      ],
+    );
+    await _pump(tester, AgentArchiveKind.profile, legacy);
+    expect(find.text("最近新学到"), findsNothing);
+    expect(find.text("喜欢喝乌龙茶"), findsOneWidget);
   });
 
   testWidgets("画像页：当前位置只显示真实地名，经纬度坐标串整行不显示", (WidgetTester tester) async {

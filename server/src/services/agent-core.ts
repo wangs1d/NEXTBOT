@@ -9,6 +9,7 @@ import { buildPersonaPrompt } from "../agent/soul-store.js";
 import { AGENT_NAME_KV_KEY, buildIdentityNameLine, parseAgentIdentityKv } from "./agent-identity.js";
 import { TurnBudget } from "../agent/turn-budget.js";
 import { normalizeSentence, sentenceSet, stripSentencesAlreadySaid } from "../utils/text.js";
+import { buildLlmUnavailableFallback } from "../utils/llm-error-fallback.js";
 import type { ComputeQuotaService } from "./compute-quota-service.js";
 import type { AgentMemorySyncService } from "./agent-memory-sync-service.js";
 import type { ToolMediaCard, ToolRegistry } from "../tools/tool-registry.js";
@@ -254,6 +255,9 @@ import { broadcastTaskUpdate } from "../task-plane/task-events.js";
 import { acquireBgTaskSlots } from "./actor-quota.js";
 import { ToolContextFactory } from "../agent/execution/tool-context-factory.js";
 import { createDelegationPlane } from "../delegation/bootstrap.js";
+import { deliverDelegationResult } from "../delegation/completion-delivery.js";
+import type { JobRecord } from "../delegation/job-store.js";
+import { getTurnWalService } from "./turn-wal-service.js";
 import { filterSubagentOwnedTools, isSubagentFaceActive } from "../agents/face.js";
 import { subagentSlotForPrivateTool } from "../agents/registry.js";
 import { resolveSubagentMode, type DelegationPlane } from "../delegation/plane.js";
@@ -459,6 +463,8 @@ export class AgentCore {
   private wsRegistry: ClientPushPort | null = null;
   /** 任务完成系统推送端口（bootstrap 晚绑定：主动推送服务在装配下段创建） */
   private taskCompletionPush: TaskCompletionPushPort | null = null;
+  /** 委派结果交付幂等（同一工单终态只交付一次） */
+  private readonly deliveredDelegationJobs = new Set<string>();
   private lifeSignalHubService: LifeSignalHubService | null = null;
   /** BrainCenter 引用：可用时走 cognize() 端到端认知入口替代认知层切片 */
   private brainCenter: BrainCenter | null = null;
@@ -538,6 +544,14 @@ export class AgentCore {
               `[Delegation] job=${job.jobId} agent=${job.agentId} status=${job.envelope.status} delivery=${job.envelope.delivery} ms=${job.envelope.cost.ms}${errMsg}${digestMsg}`,
             );
           }
+          // 主轮只拿到 accepted 回执的工单：终态必须把结果回传给用户（此前只打日志 → 无下文）。
+          if (job.resultPending && !job.handoffTaskId) {
+            try {
+              this.deliverDelegationJobResult(job);
+            } catch (err) {
+              console.error(`[Delegation] job=${job.jobId} 结果交付失败: ${String(err)}`);
+            }
+          }
         },
       });
       this.delegationPlane = plane;
@@ -568,6 +582,29 @@ export class AgentCore {
   /** 专家子 Agent 委派编排面（未开启 AGENT_SUBAGENT 时为 undefined；供路由/健康检查/基准读取）。 */
   getDelegationPlane(): DelegationPlane | undefined {
     return this.delegationPlane;
+  }
+
+  /**
+   * 委派终态结果回传用户（2026-12-29 根修）：主轮当时只拿到「正在查」的 accepted
+   * 回执，结果现在才出来——落对话历史（WAL + 模型线程）+ 卡片 + WS 直投 + 离线推送。
+   */
+  private deliverDelegationJobResult(job: JobRecord): void {
+    if (this.deliveredDelegationJobs.has(job.jobId)) return;
+    this.deliveredDelegationJobs.add(job.jobId);
+    if (this.deliveredDelegationJobs.size > 500) {
+      const oldest = this.deliveredDelegationJobs.values().next().value;
+      if (oldest !== undefined) this.deliveredDelegationJobs.delete(oldest);
+    }
+    const registry = this.wsRegistry;
+    const res = deliverDelegationResult(job, {
+      send: (actorId, frame) => (registry ? registry.trySend(actorId, frame) : false),
+      land: (input) => getHistoryLanding().land(input),
+      push: (input) => this.taskCompletionPush?.(input),
+      reserveOrder: (actorId) => getTurnWalService().reserveOrder(actorId),
+    });
+    console.info(
+      `[Delegation] job=${job.jobId} 结果交付 actor=${job.actorId} thread=${job.sessionId} online=${res.delivered} messageId=${res.messageId ?? ""} textChars=${res.text?.length ?? 0}`,
+    );
   }
 
   /** 注入按 actor 的用户自有模型绑定仓（云端连接版 BYOK；bootstrap 装配）。 */
@@ -850,39 +887,6 @@ export class AgentCore {
     fn: ((actorId: string) => string | null) | null,
   ): void {
     this.promptContextBuilder.setInterestListProvider(fn);
-  }
-
-  /**
-   * 注入在办目标拉取器（GoalBoard 接线，bootstrap 装配）。
-   *
-   * 每轮对话面注入【在办目标】块（仅活跃前 3 条，一行一个）：让 agent 知道
-   * 「我正在替用户办这件事」——用户问「那事怎么样了」时直接读台账，不必靠
-   * 记忆模糊召回。无活跃目标时零注入。
-   */
-  setActiveGoalsProvider(
-    fn: ((actorId: string) => string | null) | null,
-  ): void {
-    this.promptContextBuilder.setActiveGoalsProvider(fn);
-  }
-
-  /**
-   * 注入待办拉取器（commitments 表，2026-11-12 权威源收敛）。
-   * KV memory_open_loops / memory_commitments 已停写，待办块改由此读取。
-   */
-  setCommitmentsProvider(
-    fn: ((actorId: string) => string | null) | null,
-  ): void {
-    this.promptContextBuilder.setCommitmentsProvider(fn);
-  }
-
-  /**
-   * 注入提醒触达回执拉取器（统一回执层，2026-11-30）：来自 ReminderDeliveryLedger。
-   * 弹窗/推送已送达的提醒以回执块进 prompt——对话面对「刚提醒过的事」有权威事实。
-   */
-  setDeliveryReceiptProvider(
-    fn: ((actorId: string) => string | null) | null,
-  ): void {
-    this.promptContextBuilder.setDeliveryReceiptProvider(fn);
   }
 
   /**
@@ -1409,12 +1413,14 @@ if (route.plane === "task") {
           // 降级也失败：不再用 apology 兜底文案，尝试一次最小化 LLM 调用生成回复
           console.error("[AgentCore] direct_llm 降级也失败，尝试最小化重生成:", retryErr);
           const emergencyText = await this.emergencyRegenerate(actorId, text, opts?.onAssistantDelta);
+          this.finalizeEmergencyReply(actorId, text, sessionId, emergencyText, opts?.chatUserMessageId);
           return { text: emergencyText, streamedChunks: false };
         }
       }
       // 非 master 模式失败：不再用 apology 兜底文案，尝试一次最小化 LLM 调用生成回复
       console.error("[AgentCore] runStandardLlmPath 失败，尝试最小化重生成:", err);
       const emergencyText = await this.emergencyRegenerate(actorId, text, opts?.onAssistantDelta);
+      this.finalizeEmergencyReply(actorId, text, sessionId, emergencyText, opts?.chatUserMessageId);
       return { text: emergencyText, streamedChunks: false };
     }
   }
@@ -2089,6 +2095,11 @@ if (route.plane === "task") {
     );
 
     const onBatchFromCaller = ctx.orchestrateToolCtx?.onToolLoopAfterBatch;
+    // 触发源治理（2026-12-28）：BYOK 弱模型（绑定探针实测不回原生 tool_calls）走
+    // lite 档——只给小工具集（白名单 ~3 个）+ 禁 tool_discover + 波次上限 2，配合
+    // provider 侧低温度（0.4），不再把 25 个工具 + 全量 agent 提示词塞给弱模型。
+    const liteToolProfile =
+      (provider as { liteToolProfile?: () => boolean }).liteToolProfile?.() === true;
     const toolExposureProfile = this.toolPolicyResolver.resolveExposureProfile(mode);
     const toolRankingHint = this.toolPolicyResolver.resolveRankingHint(actorId);
     // 2026-09-06 P0 修复：前台回归原生 function calling——task.dispatch + search_web
@@ -2295,14 +2306,22 @@ if (route.plane === "task") {
           // 与提示词治理，不再用「看不见工具」这种结构性手段。
           ...(foregroundTagMode
             ? { toolExposureProfile: "none" as const }
-            : isStaticToolArchEnabled()
-              ? buildChatExplicitOpts()
-              : {
+            : liteToolProfile
+              ? {
+                  // 弱模型 lite 档：原生 tool_calls 通道都被实测判定不可用，工具面收到最小白名单
                   toolExposureProfile: "explicit" as const,
                   chatToolsBuiltin: getForegroundChatToolWhitelist(text),
                   disableToolSearch: true,
                   toolLoop: { maxRounds: 2 },
-                }),
+                }
+              : isStaticToolArchEnabled()
+                ? buildChatExplicitOpts()
+                : {
+                    toolExposureProfile: "explicit" as const,
+                    chatToolsBuiltin: getForegroundChatToolWhitelist(text),
+                    disableToolSearch: true,
+                    toolLoop: { maxRounds: 2 },
+                  }),
           maxOutputTokens: chatMaxOutputTokens(),
           toolRankingHint,
           // 代词指代锚定（2026-11-19）：画像映射透传进工具循环，漏传 = 锚定静默失效
@@ -3117,13 +3136,17 @@ if (route.plane === "task") {
           followups,
           legacyBlocks: buildReplyBlocks(finalText, renderBlocks),
         });
+        // WS 连接注册表的键是 actor（主会话 = actorId，旁聊线程键 side:… 只走载荷
+        // threadId 路由）：多窗口旁聊里派出的后台任务此前用 sessionId(=side:…) 当键
+        // 恒投不达，结果只落库不弹屏。这里统一投 actorId + 携带 threadId。
         const delivered =
           registry?.trySend(
-            sessionId,
+            actorId,
             JSON.stringify({
               type: ServerEventType.ChatAssistantDone,
               payload: {
-                sessionId,
+                sessionId: actorId,
+                ...(sessionId !== actorId ? { threadId: sessionId } : {}),
                 messageId,
                 toolCalls: [],
                 source: "task_plane",
@@ -3141,7 +3164,8 @@ if (route.plane === "task") {
         // 走对话历史落账管线（统一出口）；留底失败不影响推送与结果投递。
         if (!delivered) {
           getHistoryLanding().land({
-            actorId: sessionId,
+            actorId,
+            ...(sessionId !== actorId ? { threadId: sessionId } : {}),
             messageId,
             text: finalText,
             source: "task_offline",
@@ -3151,7 +3175,7 @@ if (route.plane === "task") {
         // 任务跑完→系统推送（2026-11-24 用户拍板）：在线已 WS 送达就不重复弹；
         // 离线推一次标题+摘要，失败即丢。结果本身已在 thread 落盘，重开 App 可见。
         this.taskCompletionPush?.({
-          actorId: sessionId,
+          actorId,
           text: finalText,
           ok,
           onlineDelivered: delivered,
@@ -3526,7 +3550,32 @@ if (route.plane === "task") {
       return text.trim();
     } catch (err) {
       console.error("[AgentCore] emergencyRegenerate 也失败:", err);
-      return "";
+      // 已绑定 Key 但调用不可用（鉴权/余额/限流/故障等）：按错误类型回一句简短兜底，
+      // 不再返回空串让用户干等无回应。
+      return buildLlmUnavailableFallback(err);
+    }
+  }
+
+  /** 应急重生成产出的兜底正文：补做轮次收尾（WAL/线程/画像记账），与正常轮一致。 */
+  private finalizeEmergencyReply(
+    actorId: string,
+    userText: string,
+    sessionId: string | undefined,
+    assistantText: string,
+    messageId?: string,
+  ): void {
+    const trimmed = (assistantText ?? "").trim();
+    if (!trimmed) return;
+    try {
+      this.turnLifecycle.finalizeTurn({
+        actorId,
+        userText,
+        assistantText: trimmed,
+        sessionId,
+        ...(messageId ? { messageId } : {}),
+      });
+    } catch (err) {
+      console.warn("[AgentCore] 兜底回复收尾失败(忽略):", err);
     }
   }
 
@@ -3605,6 +3654,18 @@ private async finishLlmTurn(
         }
       } catch (regenErr) {
         console.error("[AgentCore] 重新调用 LLM 也失败:", regenErr);
+        const fallback = buildLlmUnavailableFallback(regenErr);
+        this.finalizeEmergencyReply(
+          actorId,
+          userText,
+          meta.sessionId,
+          fallback,
+          meta.messageId,
+        );
+        return {
+          text: fallback,
+          streamedChunks: false,
+        };
       }
       // 重新调用也失败：返回空串让上层用工具结果拼接，不用 apology 文案
       return {

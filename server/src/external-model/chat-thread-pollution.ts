@@ -60,6 +60,8 @@ export interface ThreadPollutionReport {
   removedInternalCalls: number;
   /** 合并掉的相邻重复用户消息数 */
   removedDuplicateUserTurns: number;
+  /** 折叠掉的相邻同文 assistant 双写记录数（2026-12-29 轮次锚点根修后的存量治愈） */
+  removedDuplicateAssistantTurns: number;
 }
 
 /**
@@ -68,7 +70,12 @@ export interface ThreadPollutionReport {
  */
 export function sanitizeThreadPollution(msgs: unknown[]): ThreadPollutionReport {
   if (!Array.isArray(msgs) || msgs.length === 0) {
-    return { messages: msgs, removedInternalCalls: 0, removedDuplicateUserTurns: 0 };
+    return {
+      messages: msgs,
+      removedInternalCalls: 0,
+      removedDuplicateUserTurns: 0,
+      removedDuplicateAssistantTurns: 0,
+    };
   }
 
   let removedInternalCalls = 0;
@@ -88,7 +95,11 @@ export function sanitizeThreadPollution(msgs: unknown[]): ThreadPollutionReport 
   }
 
   // 相邻同文用户消息：保留有 __ts 的那条（时间锚优先），另一条丢弃。
+  // 相邻同文 assistant（2026-12-29）：同一轮「回写 + 兜底」双写的脏记录，只保留
+  // 带展示快照（__presentation）或先入的那条；只认紧邻 + 规范化后完全相同，不做
+  // 相似度/语义判定（正常跨轮相近措辞之间有 user 消息隔开，不受影响）。
   let removedDuplicateUserTurns = 0;
+  let removedDuplicateAssistantTurns = 0;
   const out: unknown[] = [];
   for (let i = 0; i < stripped.length; i++) {
     const cur = stripped[i] as { role?: string } | null;
@@ -106,14 +117,32 @@ export function sanitizeThreadPollution(msgs: unknown[]): ThreadPollutionReport 
       if (!prevHasTs && curHasTs) out[out.length - 1] = cur;
       continue;
     }
+    if (
+      cur?.role === "assistant" &&
+      prevKept?.role === "assistant" &&
+      stripForCompare(plainText(prevKept)) === stripForCompare(plainText(cur)) &&
+      stripForCompare(plainText(cur)).length > 0
+    ) {
+      removedDuplicateAssistantTurns++;
+      const prevHasPres =
+        (prevKept as Record<string, unknown>)["__presentation"] != null;
+      const curHasPres =
+        (cur as Record<string, unknown>)["__presentation"] != null;
+      if (!prevHasPres && curHasPres) out[out.length - 1] = cur;
+      continue;
+    }
     out.push(cur);
   }
 
-  const changed = removedInternalCalls > 0 || removedDuplicateUserTurns > 0;
+  const changed =
+    removedInternalCalls > 0 ||
+    removedDuplicateUserTurns > 0 ||
+    removedDuplicateAssistantTurns > 0;
   return {
     messages: changed ? out : msgs,
     removedInternalCalls,
     removedDuplicateUserTurns,
+    removedDuplicateAssistantTurns,
   };
 }
 
@@ -135,22 +164,28 @@ function stripForCompare(text: string): string {
 export function countThreadPollution(msgs: unknown[]): {
   internalCalls: number;
   duplicateUserTurns: number;
+  duplicateAssistantTurns: number;
 } {
   const msgsArr = Array.isArray(msgs) ? msgs : [];
   let internalCalls = 0;
   let duplicateUserTurns = 0;
+  let duplicateAssistantTurns = 0;
   let prevUserText = "";
   let prevWasUser = false;
+  let prevAssistantText = "";
+  let prevWasAssistant = false;
   for (const msg of msgsArr) {
     const m = msg as { role?: string } | null;
     if (!m || !DIALOG_ROLES.has(String(m.role))) {
       prevWasUser = false;
+      prevWasAssistant = false;
       continue;
     }
     const text = plainText(m);
     if (m.role === "user" && isInternalSubCallPrompt(text)) {
       internalCalls++;
       prevWasUser = false;
+      prevWasAssistant = false;
       continue;
     }
     if (m.role === "user") {
@@ -158,9 +193,16 @@ export function countThreadPollution(msgs: unknown[]): {
       if (prevWasUser && normalized && normalized === prevUserText) duplicateUserTurns++;
       prevUserText = normalized;
       prevWasUser = true;
+      prevWasAssistant = false;
     } else {
+      const normalized = stripForCompare(text);
+      if (prevWasAssistant && normalized && normalized === prevAssistantText) {
+        duplicateAssistantTurns++;
+      }
+      prevAssistantText = normalized;
+      prevWasAssistant = true;
       prevWasUser = false;
     }
   }
-  return { internalCalls, duplicateUserTurns };
+  return { internalCalls, duplicateUserTurns, duplicateAssistantTurns };
 }

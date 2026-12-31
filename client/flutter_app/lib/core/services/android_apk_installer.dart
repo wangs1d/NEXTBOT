@@ -31,6 +31,48 @@ class AndroidApkInstaller {
   @visibleForTesting
   static String? debugDeviceAbi;
 
+  /// 测试注入点：非 null 时 [hasInstallPermission] 直接返回它
+  @visibleForTesting
+  static bool? debugHasInstallPermission;
+
+  /// 测试注入点：非 null 时 [installedVersion] 直接返回它
+  @visibleForTesting
+  static String? debugInstalledVersion;
+
+  /// 是否已授予「安装未知应用」权限（Android 8+ 需要用户在本应用设置页开启）。
+  /// 用户从系统设置页返回时用它判断是否已勾选授权。
+  static Future<bool> hasInstallPermission() async {
+    if (debugHasInstallPermission != null) return debugHasInstallPermission!;
+    if (!Platform.isAndroid) return false;
+    try {
+      return await _channel.invokeMethod<bool>("has_install_permission") ??
+          false;
+    } on MissingPluginException {
+      debugPrint("[apk-install] 原生插件未注册");
+      return false;
+    } catch (e) {
+      debugPrint("[apk-install] 读取安装权限失败: $e");
+      return false;
+    }
+  }
+
+  /// 当前已安装应用版本号；取不到返回 null。
+  /// 系统安装器返回后据此判断是否真的装成了目标版本。
+  static Future<String?> installedVersion() async {
+    if (debugInstalledVersion != null) return debugInstalledVersion;
+    if (!Platform.isAndroid) return null;
+    try {
+      final String? v = await _channel.invokeMethod<String>("installed_version");
+      return (v == null || v.isEmpty) ? null : v;
+    } on MissingPluginException {
+      debugPrint("[apk-install] 原生插件未注册");
+      return null;
+    } catch (e) {
+      debugPrint("[apk-install] 读取已安装版本失败: $e");
+      return null;
+    }
+  }
+
   /// 设备首选 ABI（arm64-v8a / armeabi-v7a ...）；非安卓或取不到返回空串。
   static Future<String> deviceAbi() async {
     if (debugDeviceAbi != null) return debugDeviceAbi!;

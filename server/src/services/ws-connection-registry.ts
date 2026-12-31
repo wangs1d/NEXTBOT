@@ -55,6 +55,16 @@ export class WsConnectionRegistry {
       set = new Set();
       this.connections.set(sessionId, set);
     }
+    // 同一条连接重复 session.init（BYOK 保存/撤绑、身份重发等都会 reannounce）：
+    // 原地更新同一条登记，不能 add 第二条——否则 close 时只摘走一条，残留的
+    // 死连接会让该 actor 永远算在线（presence 引用计数再也不归零）。
+    const existing = [...set].find((e) => e.socket === socket);
+    if (existing) {
+      if (meta?.deviceClass) existing.deviceClass = meta.deviceClass;
+      if (meta?.deviceId?.trim()) existing.deviceId = meta.deviceId.trim();
+      existing.lastActiveAt = Date.now();
+      return;
+    }
     set.add({
       socket,
       deviceClass: meta?.deviceClass ?? "desktop",
@@ -77,8 +87,14 @@ export class WsConnectionRegistry {
   unregister(sessionId: string, socket: WsLike): void {
     const set = this.connections.get(sessionId);
     if (!set) return;
-    const entry = [...set].find((e) => e.socket === socket);
-    if (!entry || !set.delete(entry)) return;
+    // 摘除该 socket 的全部登记（防御历史上重复 init 留下的重复项）
+    let removed = false;
+    for (const entry of [...set]) {
+      if (entry.socket !== socket) continue;
+      set.delete(entry);
+      removed = true;
+    }
+    if (!removed) return;
     if (set.size === 0) {
       this.connections.delete(sessionId);
       try {

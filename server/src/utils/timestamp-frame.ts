@@ -11,6 +11,8 @@
  * 之外的宽泛删除，避免误伤以 `[ts...` 开头的合法正文。
  */
 
+import { collapseExtraBlankLinesOutsideFences } from "./text.js";
+
 /** 单个时间戳帧单元：`[ts<非]>字符≤160>]` + 尾随星期与相对时间记号。 */
 const FRAME_UNIT_SOURCE = String.raw`\[ts[^\]]{0,160}\][ \t]*(?:周[日一二三四五六]?[ \t]*)?(?:\[[^\]]{0,48}\][ \t]*)*`;
 
@@ -50,11 +52,11 @@ export function stripLeadingTimestampFrames(text: string): string {
  */
 export function stripAllTimestampFrameLines(text: string): string {
   if (!text || !text.includes("[ts")) return text;
-  return text
+  const next = text
     .replace(FRAME_LINE_RE, "")
-    .replace(LINE_START_FRAME_RE, "")
-    .replace(/\n{3,}/g, "\n\n")
-    .replace(/[ \t]+\n/g, "\n");
+    .replace(LINE_START_FRAME_RE, "");
+  if (next === text) return text;
+  return collapseExtraBlankLinesOutsideFences(next);
 }
 
 /** 判断文本剥掉全部帧单元后是否不剩实质内容（整条就是一个/一串时间戳帧）。 */

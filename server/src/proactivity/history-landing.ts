@@ -61,7 +61,9 @@ export type HistorySource =
   /** 任务完成时全端离线的留底 */
   | "task_offline"
   /** Agent 语音条（voice.send_message 合成落盘并推送的语音消息） */
-  | "voice_message";
+  | "voice_message"
+  /** 委派子任务终态结果（主轮只拿到 accepted 回执，完成后由编排面主动交付） */
+  | "delegation_result";
 
 export type HistoryLandingInput = {
   actorId: string;

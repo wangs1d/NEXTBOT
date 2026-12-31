@@ -46,6 +46,8 @@ type BindingEntry = {
   provider: UserByokProvider;
   /** 视觉能力实测位（2026-12-13）：绑定校验时小图探针结论；null = 未实测（回落白名单） */
   supportsVision: boolean | null;
+  /** 原生 function calling 实测位（2026-12-28）：false = 弱模型走 lite 档；null = 未实测 */
+  supportsNativeTools: boolean | null;
 };
 
 export class ActorModelBindingStore {
@@ -61,7 +63,12 @@ export class ActorModelBindingStore {
    * supportsVision（绑定校验的小图探针实测结论，2026-12-13）随绑定写入/
    * 更新 provider——能力位只进不退（null/undefined 不覆盖已有结论）。
    */
-  set(actorId: string, binding: ActorModelBinding, supportsVision?: boolean | null): boolean {
+  set(
+    actorId: string,
+    binding: ActorModelBinding,
+    supportsVision?: boolean | null,
+    supportsNativeTools?: boolean | null,
+  ): boolean {
     const baseUrl = validateByokBaseUrl(binding.baseUrl);
     if (!baseUrl) return false;
     const normalized: ActorModelBinding = { baseUrl, apiKey: binding.apiKey, model: binding.model };
@@ -70,15 +77,25 @@ export class ActorModelBindingStore {
       existing.supportsVision =
         typeof supportsVision === "boolean" ? supportsVision : existing.supportsVision;
       existing.provider.setVisionCapability(supportsVision);
-      saveModelKey(actorId, normalized, existing.supportsVision);
+      existing.supportsNativeTools =
+        typeof supportsNativeTools === "boolean"
+          ? supportsNativeTools
+          : existing.supportsNativeTools;
+      existing.provider.setNativeToolsCapability(supportsNativeTools);
+      saveModelKey(actorId, normalized, existing.supportsVision, existing.supportsNativeTools);
       return true;
     }
     this.entries.set(actorId, {
       binding: normalized,
-      provider: new UserByokProvider({ ...normalized, supportsVision: supportsVision ?? null }),
+      provider: new UserByokProvider({
+        ...normalized,
+        supportsVision: supportsVision ?? null,
+        supportsNativeTools: supportsNativeTools ?? null,
+      }),
       supportsVision: typeof supportsVision === "boolean" ? supportsVision : null,
+      supportsNativeTools: typeof supportsNativeTools === "boolean" ? supportsNativeTools : null,
     });
-    saveModelKey(actorId, normalized, supportsVision);
+    saveModelKey(actorId, normalized, supportsVision, supportsNativeTools);
     return true;
   }
 
@@ -112,6 +129,16 @@ export class ActorModelBindingStore {
   visionCapabilityOf(actorId: string): boolean | null {
     this.ensureVaultLoaded();
     return this.entries.get(actorId)?.supportsVision ?? null;
+  }
+
+  /**
+   * 该 actor 绑定的原生 function calling 实测位（2026-12-28）：true/false = 已实测；
+   * null = 未实测（旧落盘绑定 / 探针未出结论）。绑定未变但能力位未知时，连接层
+   * 触发一次补测（随 validateModelBinding 的工具探针），测出后落仓。
+   */
+  nativeToolsCapabilityOf(actorId: string): boolean | null {
+    this.ensureVaultLoaded();
+    return this.entries.get(actorId)?.supportsNativeTools ?? null;
   }
 
   /** 取该 actor 的 BYOK provider；未配置过返回 null（调用方回落运营方 provider）。 */
@@ -178,8 +205,14 @@ export class ActorModelBindingStore {
       const binding: ActorModelBinding = { baseUrl, apiKey: stored.apiKey, model: stored.model };
       this.entries.set(stored.actorId, {
         binding,
-        provider: new UserByokProvider({ ...binding, supportsVision: stored.supportsVision ?? null }),
+        provider: new UserByokProvider({
+          ...binding,
+          supportsVision: stored.supportsVision ?? null,
+          supportsNativeTools: stored.supportsNativeTools ?? null,
+        }),
         supportsVision: typeof stored.supportsVision === "boolean" ? stored.supportsVision : null,
+        supportsNativeTools:
+          typeof stored.supportsNativeTools === "boolean" ? stored.supportsNativeTools : null,
       });
     }
   }

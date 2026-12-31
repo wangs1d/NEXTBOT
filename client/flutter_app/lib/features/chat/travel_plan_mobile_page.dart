@@ -1526,6 +1526,7 @@ class _ThumbBar extends StatelessWidget {
                 foregroundColor: const Color(0xFF201407),
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
                 textStyle: const TextStyle(
+                    fontFamily: "MiSans",
                     fontSize: 15.5, fontWeight: FontWeight.w700, letterSpacing: 0.5),
               ),
               child: Text(
@@ -1805,7 +1806,7 @@ class _AllDaySheet extends StatelessWidget {
                   side: const BorderSide(color: _T.line),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
                   foregroundColor: _T.t2,
-                  textStyle: const TextStyle(fontSize: 13.5),
+                  textStyle: const TextStyle(fontFamily: "MiSans", fontSize: 13.5),
                 ),
                 child: const Text("收起"),
               ),
@@ -3166,8 +3167,8 @@ class _StopDetailPage extends StatelessWidget {
                     foregroundColor: const Color(0xFF201407),
                     disabledForegroundColor: _T.t3,
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-                    textStyle:
-                        const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w700),
+                    textStyle: const TextStyle(
+                        fontFamily: "MiSans", fontSize: 15.5, fontWeight: FontWeight.w700),
                   ),
                   child: Text(
                     next == null

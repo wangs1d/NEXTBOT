@@ -44,6 +44,19 @@ test("createStreamMetaSentenceFilter handles mixed normal + meta sentences", () 
   );
 });
 
+test("createStreamMetaSentenceFilter 保留句末标点后的换行（Markdown 标题/列表不得塌成一行）", () => {
+  const sample =
+    "我查到了，有一部正在播的。\n\n## 正在播\n- **《美顺与长生》**：12月28日开播。\n- 热度不小。\n\n## 今年早些时候\n- **《主角》**：5月播的。";
+  for (const size of [1, 3, 7, 20, 1000]) {
+    const feed = createStreamMetaSentenceFilter();
+    let out = "";
+    for (let i = 0; i < sample.length; i += size) out += feed(sample.slice(i, i + size));
+    out += feed.flush();
+    assert.equal(out, sample, `chunk=${size}：正常 Markdown 正文必须逐字节不变`);
+  }
+  assert.equal(stripMetaSentences(sample), sample, "整串路径同样不得吞换行");
+});
+
 // ────────────────────────────────────────────────────────────────────
 // 元决策自述（2026-10-11「问时间」4 泡事故）：模型把「该不该调工具」的
 // 权衡写进 content，随工具波前导话透出，被分泡器切成 4 条气泡。

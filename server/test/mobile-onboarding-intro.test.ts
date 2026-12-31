@@ -59,18 +59,32 @@ test("intro: 单条合并开场白，首句不带名字，空行后列出三问�
 test("extract: 称呼与名字的口语句式、尾缀、引号、标签与编号", () => {
   assert.equal(extractUserAlias("叫我阿哲就行"), "阿哲");
   assert.equal(extractUserAlias("叫我「王哥」吧"), "王哥");
-  assert.equal(extractUserAlias("阿哲"), "阿哲");
   assert.equal(extractUserAlias("称呼：阿哲"), "阿哲");
-  assert.equal(extractUserAlias("2. 阿哲"), "阿哲");
+  assert.equal(extractUserAlias("阿哲"), null, "2026-12-28 起普通消息不做裸短句兜底");
+  assert.equal(extractUserAlias("2. 阿哲"), null, "编号答复要走 fromSlot 显式语境");
+  assert.equal(extractUserAlias("2. 阿哲", { fromSlot: true }), "阿哲");
   assert.equal(extractUserAlias("明天早上提醒我开会"), null);
   assert.equal(explicitUserAlias("叫我阿哲就行"), "阿哲", "明确句式才算自我称呼");
   assert.equal(explicitUserAlias("阿哲"), null, "短名兜底不算明确自我称呼");
   assert.equal(extractAgentName("叫你小来包吧"), "小来包");
   assert.equal(extractAgentName("你就叫晚潮好了"), "晚潮");
-  assert.equal(extractAgentName("小来包"), "小来包");
-  assert.equal(extractAgentName("1. 小来包"), "小来包");
+  assert.equal(extractAgentName("小来包"), null, "2026-12-28 起普通消息不做裸短句兜底");
+  assert.equal(extractAgentName("1. 小来包"), null, "编号答复要走 fromSlot 显式语境");
+  assert.equal(extractAgentName("1. 小来包", { fromSlot: true }), "小来包");
   assert.equal(extractAgentName("叫我阿哲就行"), null, "「叫我X」是自我称呼，不是给 agent 取名");
   assert.equal(extractAgentName("帮我查一下明天天气"), null);
+  assert.equal(extractAgentName("我的名字叫王哥"), null, "自我介绍不是给 Agent 取名");
+});
+
+test("extract: 确认/应答词永远不是名字或称呼（2026-12-28「嗯嗯」事故）", () => {
+  for (const ack of ["嗯", "嗯嗯", "嗯嗯嗯", "哦", "哦哦", "好的", "好", "行", "可以", "ok", "收到", "知道了", "哈哈", "谢谢"]) {
+    assert.equal(extractAgentName(ack), null, `「${ack}」不得被当成 Agent 名`);
+    assert.equal(extractUserAlias(ack), null, `「${ack}」不得被当成用户称呼`);
+    assert.equal(extractAgentName(ack, { fromSlot: true }), null, `槽位里「${ack}」也不得被当成 Agent 名`);
+    assert.equal(extractUserAlias(ack, { fromSlot: true }), null, `槽位里「${ack}」也不得被当成称呼`);
+  }
+  assert.equal(extractAgentName("叫你嗯嗯吧"), null, "显式句式里的确认词也不收");
+  assert.equal(extractUserAlias("叫我嗯嗯"), null, "显式句式里的确认词也不收");
 });
 
 test("extract: 性格答复（口语 / 标签 / 诉求句 / 问句不误收）", () => {
@@ -102,12 +116,13 @@ test("extract: 分点编号答复 + 跳过识别", () => {
 
 type FakeDeps = ReturnType<typeof makeDeps>;
 
-function makeDeps(accountDisplayName?: string) {
+function makeDeps(accountDisplayName?: string, opts: { modelBound?: boolean } = {}) {
   const kv = new Map<string, string>();
   const pushes: string[] = [];
   const broadcasts: string[] = [];
   const facts: { field: string; value: string }[] = [];
   const renames: string[] = [];
+  const model = { bound: opts.modelBound !== false };
   const now = () => 1_762_000_000_000;
   const state = { deliver: true };
   const memorySync = {
@@ -174,8 +189,9 @@ function makeDeps(accountDisplayName?: string) {
     memorySync: memorySync as never,
     wsRegistry: wsRegistry as never,
     now,
+    hasModelBinding: () => model.bound,
   });
-  return { service, kv, pushes, broadcasts, facts, renames, memorySync, state };
+  return { service, kv, pushes, broadcasts, facts, renames, memorySync, state, model };
 }
 
 test("flow: 单条开场白下发，不发取名卡；注册称呼不再写入事实库", async () => {
@@ -285,6 +301,35 @@ test("flow: 等取名阶段「叫我X」只补称呼事实，不推进阶段不�
     { key: "性格", value: "温柔一点" },
   );
   assert.equal(readOnboardingStage(d.memorySync as never, "u2c"), "done");
+});
+
+test("flow: 未绑定模型 API Key → 三问开场白照发；用户发话不抽取，直到绑定后才收（2026-12-28）", async () => {
+  const d: FakeDeps = makeDeps(undefined, { modelBound: false });
+  await d.service.maybeStart("u-bind", "mobile");
+  assert.equal(d.pushes.length, 1, "三问开场白照常发");
+  assert.equal(JSON.parse(d.pushes[0]!).payload.finalText, buildIntroText());
+  assert.equal(readOnboardingStage(d.memorySync as never, "u-bind"), "awaiting_agent_name");
+
+  // 未绑定阶段用户发话（哪怕是一句「嗯嗯」）：一句都不抽，不改名、不写称呼、不推进
+  await d.service.onUserText("u-bind", "嗯嗯", "mobile");
+  assert.deepEqual(d.renames, [], "「嗯嗯」不得被改成 Agent 名");
+  assert.deepEqual(d.facts, [], "「嗯嗯」不得被写成称呼");
+  const st = JSON.parse(d.kv.get("u-bind:onboarding.intro_state")!);
+  assert.equal(st.nameDone, undefined, "未绑定不推进引导进度");
+  assert.equal(st.aliasDone, undefined);
+  assert.equal(st.personaDone, undefined);
+
+  // 重连不重复发开场白
+  await d.service.maybeStart("u-bind", "mobile");
+  assert.equal(d.pushes.length, 1);
+
+  // 绑定模型后：正常抽取显式命名；普通应答词依旧不兜底
+  d.model.bound = true;
+  await d.service.onUserText("u-bind", "嗯嗯", "mobile");
+  assert.deepEqual(d.renames, [], "绑定后「嗯嗯」依旧不是名字");
+  await d.service.onUserText("u-bind", "叫你小来包吧", "mobile");
+  assert.deepEqual(d.renames, ["小来包"], "显式命名句式正常改名");
+  assert.equal(readOnboardingStage(d.memorySync as never, "u-bind"), "awaiting_agent_name");
 });
 
 test("flow: 桌面端不触发", async () => {

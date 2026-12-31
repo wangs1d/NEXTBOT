@@ -8,6 +8,9 @@ import {
   ChatThreadStore,
   buildTimestampFreeLlmView,
 } from "../src/external-model/chat-thread-store.js";
+
+// 本文件覆盖旧的增量摘要路径（现为回滚模式 CHAT_CONTEXT_MODE=recap）。
+process.env.CHAT_CONTEXT_MODE = "recap";
 import {
   readActorTranscriptFromWal,
   setActorTranscriptClearedAt,

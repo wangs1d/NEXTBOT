@@ -1,3 +1,5 @@
+import { collapseExtraBlankLinesOutsideFences } from "../utils/text.js";
+
 /**
  * 线程内部帧契约（2026-10-08 根源修复）。
  *
@@ -193,6 +195,7 @@ function stripOneUnclosedSystemFrame(text: string): string {
  */
 export function stripSystemFrames(text: string): string {
   if (!text || !SYSTEM_FRAME_ANY_RE.test(text)) return text;
+  const original = text;
   let out = text.replace(SYSTEM_FRAME_BLOCK_RE, "");
   for (let i = 0; i < 8; i++) {
     const next = stripOneUnclosedSystemFrame(out);
@@ -200,8 +203,11 @@ export function stripSystemFrames(text: string): string {
     out = next;
   }
   out = out.replace(/<\/?system>/gi, "");
+  if (out === original) return original;
   // 接缝收敛：帧在开头时剥完会留下起首空行（气泡首行空白）。
-  return out.replace(/^[ \t]*\n+/, "").replace(/\n{3,}/g, "\n\n");
+  // 只收敛正文，不压扁代码围栏内容（2026-12-30 统一渲染端巡检）。
+  out = out.replace(/^[ \t]*\n+/, "");
+  return collapseExtraBlankLinesOutsideFences(out);
 }
 
 /** 整条文本是否「只是一个/多个 `<system>` 控制帧」（剥完为空 → 不该下发气泡）。 */
@@ -352,10 +358,9 @@ export const INTERNAL_FRAME_PREFIX_RE = new RegExp(
  */
 export function stripInternalFrameMarkup(text: string): string {
   if (!text) return text;
-  return text
-    .replace(FENCE_TAG_LINE_RE, "")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  return collapseExtraBlankLinesOutsideFences(
+    text.replace(FENCE_TAG_LINE_RE, ""),
+  ).trim();
 }
 
 /** 文本（去空白后）是否以内部帧标签开头——即整条就是内部帧。 */
@@ -386,8 +391,12 @@ export function hasInternalFrameTag(text: string): boolean {
  *
  * 剥完为空则返回空串——调用方据此判断「本条不该下发气泡」。
  */
-export function stripInternalFrames(text: string): string {
+export function stripInternalFrames(
+  text: string,
+  options?: { preserveWhitespaceOnly?: boolean },
+): string {
   if (!text) return text;
+  const original = text;
   let out = stripSystemReminderBlocks(text)
     .replace(FENCE_BLOCK_RE, "")
     .replace(FENCE_TAG_LINE_RE, "")
@@ -400,7 +409,15 @@ export function stripInternalFrames(text: string): string {
     out = next;
   }
 
-  out = out.replace(/\n{3,}/g, "\n\n");
+  // 没命中任何内部帧就原样返回：此前无条件 \n{3,}→\n\n 会把正常回复里的
+  // 代码块空行压扁（2026-12-30 统一渲染端巡检根修）。整段纯空白在完整文本口径
+  // 仍归一为空串；流式逐 chunk 调用时传 preserveWhitespaceOnly，避免把跨 chunk
+  // 的换行/缩进 chunk 吞掉（同样是结构塌缩来源）。
+  if (out === original) {
+    if (out.trim() === "" && !options?.preserveWhitespaceOnly) return "";
+    return original;
+  }
+  out = collapseExtraBlankLinesOutsideFences(out);
   if (out.trim() === "") return "";
   return out;
 }

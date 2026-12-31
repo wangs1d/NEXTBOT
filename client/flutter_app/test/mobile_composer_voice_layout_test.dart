@@ -167,4 +167,31 @@ void main() {
     expect(manifest.contains("android.speech.RecognitionService"), isFalse,
         reason: "系统识别服务已不再使用，queries 里不应残留");
   });
+
+  test("嘈杂环境降噪：流式 GTCRN + 自适应 VAD + 识别前 AGC", () {
+    expect(voice.contains("voice_noise_suppressor.dart"), isTrue,
+        reason: "独立纯 Dart 降噪/AGC/底噪模块，可在识别 isolate 单测");
+    expect(voice.contains("OnlineSpeechDenoiser"), isTrue,
+        reason: "流式 GTCRN 降噪（sherpa-onnx OnlineSpeechDenoiser），实时压底噪");
+    expect(voice.contains("denoise_gtcrn.onnx"), isTrue,
+        reason: "GTCRN 模型要进模型文件表并随版本号重抄");
+    expect(voice.contains("noiseSuppress: true"), isTrue,
+        reason: "系统降噪效果作为第一道（机型支持才生效），不依赖 ROM");
+    expect(voice.contains("AndroidAudioSource.voiceRecognition"), isFalse,
+        reason: "不得为降噪改回 VOICE_RECOGNITION 音源（部分 ROM 静音）");
+    expect(voice.contains("flushDenoise()"), isTrue,
+        reason: "收尾要 flush 流式降噪尾部，不丢句尾样本");
+    expect(voice.contains("applyVoiceAgc("), isTrue,
+        reason: "送 SenseVoice 前做 AGC 放大用户小声、峰值限幅");
+    expect(voice.contains("hasSpeechActivity("), isTrue,
+        reason: "识别前用降噪后音频做活动时长门禁，纯噪声段不进生成式模型");
+    expect(voice.contains("AdaptiveNoiseFloor"), isTrue,
+        reason: "VAD 门限按原始/降噪两路底噪自适应抬高，安静环境回退原阈值");
+    expect(voice.contains("rawFloor.voiceThreshold"), isTrue,
+        reason: "嘈杂环境底噪高于固定门限时仍能正确判段");
+    expect(voice.contains("denoiseBroken"), isTrue,
+        reason: "GTCRN 缺失/异常时降级纯 Dart 谱减，不能阻塞语音输入");
+    expect(voice.contains("dspSuppressor"), isTrue,
+        reason: "纯 Dart 谱减兜底常驻");
+  });
 }

@@ -4,6 +4,7 @@ import "package:flutter/material.dart";
 
 import "../../core/config/media_url.dart";
 import "../../core/services/image_preview_launcher.dart";
+import "../../core/utils/assistant_text_sanitizer.dart";
 import "content_summary_detail_formatter.dart";
 import "media_disk_cache.dart";
 import "media_thumbnail.dart";
@@ -108,10 +109,9 @@ class ImageResultMessage extends StatelessWidget {
         .map((Match m) => m.group(1) ?? "")
         .toSet()
         .toList());
-    return result
-        .replaceAll(RegExp(r'\n{3,}'), '\n\n')
-        .replaceAll(RegExp(r'[ \t]{2,}'), " ")
-        .trim();
+    if (result == text) return text;
+    // 只收敛正文空行，围栏代码块内空白/缩进逐字保留
+    return collapseBlankLinesOutsideFences(result).trim();
   }
 
   /// 解析「结论 + 要点」：首行短句（≤32 字）作为结论，其余为要点正文。

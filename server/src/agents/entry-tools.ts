@@ -89,7 +89,8 @@ export function normalizePathParams(params: Record<string, unknown>, pathParams?
 
 /** 统一入口：非法 action 错误（回显非法值 + 可用动作清单）。 */
 export function expertEntryInvalidActionError(manifest: AgentManifest, rawAction: string): string {
-  return `未知动作「${rawAction || "(缺少 action)"}」，${manifest.displayName}可用动作：${manifest.entry.actions.join(" / ")}`;
+  const brand = manifest.displayName.trim() || manifest.id;
+  return `未知动作「${rawAction || "(缺少 action)"}」，${brand}可用动作：${manifest.entry.actions.join(" / ")}`;
 }
 
 /** 统一入口：缺必填参数错误（点名缺失字段 + 动作说明）。 */
@@ -125,7 +126,9 @@ export function buildExpertEntryDescription(manifest: AgentManifest): string {
     return `${action}${required.length ? `(${required.join(",")})` : ""}=${clipBoundary(desc, maxChars)}`;
   });
   const clause = clipBoundary(actionLines.join("｜"), ACTION_CLAUSE_MAX_CHARS);
-  return `【${manifest.displayName}·专家入口】${summary}。\n动作：${clause}`;
+  // 2026-12-29：模型可见描述不再出现「专家/专家入口」称谓（主模型会照抄进用户文案）。
+  const brand = manifest.displayName.trim() || manifest.id;
+  return `【${brand}】${summary}。\n动作：${clause}`;
 }
 
 function buildToolSchema(manifest: AgentManifest): ChatCompletionTool {

@@ -127,6 +127,9 @@ class PhoneBridgeService {
   StreamSubscription<String>? _localDataChangedSub;
   Timer? _locReportTimer;
 
+  /// 离线期间发生的本地数据源变化（kind 集合），上线后补发 phone.data.changed。
+  final Set<String> _pendingDataChangedKinds = <String>{};
+
   /// 捕获消息上报：待 ack 批次（重连后原样重发）与批量计数器
   final List<_PendingReportBatch> _pendingReports = <_PendingReportBatch>[];
   int _batchSeq = 0;
@@ -245,11 +248,13 @@ class PhoneBridgeService {
     );
     // 本地数据源变化（短信库/通话记录等）：统一走 onLocalDataChanged(kind)，
     // 只发轻量事件，服务端收到后自己增量拉取对应 Provider。
-    // 不在线时直接丢弃——手机桥重连时的 onSync 会做一次增量补齐。
+    // 离线期间的变化不能丢：记入待发集合，桥接重新上线（register_ack）后补发。
     _localDataChangedSub ??= PhoneCaptureService.instance.onLocalDataChanged.listen(
       (String kind) {
         if (status.value == PhoneBridgeStatus.online) {
           _send("phone.data.changed", <String, dynamic>{"kind": kind});
+        } else {
+          _pendingDataChangedKinds.add(kind);
         }
       },
     );
@@ -360,6 +365,7 @@ class PhoneBridgeService {
         debugPrint("[PhoneBridge] register_ack mode=${payload["mode"]} ok=$ok");
         if (ok) {
           unawaited(_flushCapturedBacklog());
+          _flushPendingDataChanged();
           unawaited(PhoneCaptureService.instance.startBridgeService());
           _startLocationReporting();
         }
@@ -760,6 +766,16 @@ class PhoneBridgeService {
     final String batchId = payload["batchId"]?.toString() ?? "";
     if (batchId.isEmpty) return;
     _pendingReports.removeWhere((b) => b.batchId == batchId);
+  }
+
+  /// 桥接上线：补发离线期间积压的本地数据源变化事件（每种 kind 一条）。
+  void _flushPendingDataChanged() {
+    if (_pendingDataChangedKinds.isEmpty) return;
+    final List<String> kinds = _pendingDataChangedKinds.toList();
+    _pendingDataChangedKinds.clear();
+    for (final String kind in kinds) {
+      _send("phone.data.changed", <String, dynamic>{"kind": kind});
+    }
   }
 
   // ─── 定位低频回传（phone.loc.report） ───

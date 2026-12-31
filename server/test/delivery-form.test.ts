@@ -208,6 +208,25 @@ test("composeDoneBubbles：定稿原文含分隔符时先剥离再对账，不�
   assert.equal(leaked.length, 3, "未剥离时分隔符会破坏对账（这就是必须在出口剥离的原因）");
 });
 
+test("composeDoneBubbles：定稿被后处理删改时原地对齐，不追加重复泡（圣诞树事故）", () => {
+  const streamed = [
+    { id: "m", text: "画好了：\n\n```html\n<svg>\n  <!-- 飘雪 -->\n  <circle/>\n</svg>\n```" },
+    { id: "m-b2", text: "复制存成 .html 打开就能看。想加点什么——下雪动画——说一声。" },
+  ];
+  const finalText = "画好了：\n\n```html\n<svg>\n  <!  <circle/>\n</svg>\n```\n\n复制存成 .html 打开就能看。";
+  const done = composeDoneBubbles({ streamed, finalText, extraBubbleId: "m-b3" });
+  assert.equal(done.length, 2, "删改版定稿不得追加第三泡");
+  assert.ok(!done.some((b) => b.id === "m-b3"));
+  assert.equal(done.map((b) => b.text).join("").replace(/\s+/gu, ""), finalText.replace(/\s+/gu, ""));
+  // 独立正文（对不上原流式文本）仍追加一泡
+  const appended = composeDoneBubbles({
+    streamed,
+    finalText: "## 全新的成稿\n- 完全不同",
+    extraBubbleId: "m-b3",
+  });
+  assert.equal(appended.length, 3);
+});
+
 test("分段器：真实流式并发（多次同步 feed + 半截形态声明跨 tick）不丢前缀、不漏正文", async () => {
   const { seg, out } = makeSegmenter();
   // 真机 SSE 一个网络包里可能连发多个 delta：半截声明期间会排队多个 flush

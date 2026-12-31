@@ -303,6 +303,7 @@
         <receiver
             android:name=".widget.TodayWidgetProvider"
             android:exported="true"
+            android:label="@string/widget_2x2_label"
             android:permission="android.permission.BIND_APPWIDGET">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE"/>
@@ -315,6 +316,7 @@
         <receiver
             android:name=".widget.TodayBoardWidgetProvider"
             android:exported="true"
+            android:label="@string/widget_4x2_label"
             android:permission="android.permission.BIND_APPWIDGET">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE"/>
@@ -323,6 +325,59 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/widget_today_4x2_info"/>
         </receiver>
+
+        <!-- 多布局（2026-12-30）：同尺寸内 C 款独立入口，启动器选择器里可分别添加；2×2 B 双项款已按用户要求移除 -->
+        <receiver
+            android:name=".widget.TodayWidget2CProvider"
+            android:exported="true"
+            android:label="@string/widget_2x2_c_label"
+            android:permission="android.permission.BIND_APPWIDGET">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE"/>
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_today_2x2_c_info"/>
+        </receiver>
+
+        <receiver
+            android:name=".widget.TodayBoard4BProvider"
+            android:exported="true"
+            android:label="@string/widget_4x2_b_label"
+            android:permission="android.permission.BIND_APPWIDGET">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE"/>
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_today_4x2_b_info"/>
+        </receiver>
+
+        <receiver
+            android:name=".widget.TodayBoard4CProvider"
+            android:exported="true"
+            android:label="@string/widget_4x2_c_label"
+            android:permission="android.permission.BIND_APPWIDGET">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE"/>
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_today_4x2_c_info"/>
+        </receiver>
+
+        <!-- 小组件动态提醒轮播：手动 ‹ › 切换与 6 秒自动轮播都由它驱动（显式广播，不对外暴露） -->
+        <receiver
+            android:name=".widget.WidgetFeedReceiver"
+            android:exported="false"/>
+
+        <!-- 4×2 底部轮播条的数据源（2026-12-30）：AdapterViewFlipper 是集合视图，
+             必须由 RemoteViewsService 逐项给 RemoteViews。只允许持 BIND_REMOTEVIEWS
+             的桌面宿主绑定（exported=true 才能被系统桌面绑到，权限收口）。 -->
+        <service
+            android:name=".widget.WidgetTickerService"
+            android:exported="true"
+            android:permission="android.permission.BIND_REMOTEVIEWS"/>
 
         <!-- 闹钟响铃前台服务：mediaPlayback 类型（Android 14+ 必须显式声明类型） -->
         <service

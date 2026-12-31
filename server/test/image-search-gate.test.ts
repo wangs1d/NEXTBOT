@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  applyImageSourceGate,
   imageBatchGuardRatio,
   imageRelevanceRatio,
   isBlockedImageSource,
@@ -85,6 +86,33 @@ test("来源闸软降级：水印站可保底放行，地图/装饰图硬闸仍�
   );
 });
 
+test("来源闸分层：水印预览图硬拦，干净候选 >=2 时零水印，不足时最多保底 1 张", () => {
+  const stockPreview = {
+    type: "image" as const,
+    title: "新疆禾木村冬季雪景高清图片下载-正版图片500805513-摄图网",
+    pageUrl: "https://699pic.com/tupian-500805513.html",
+    mediaUrl: "https://img95.699pic.com/photo/50080/5513.jpg_wh860.jpg",
+    source: "Bing Images",
+  };
+  const clean = (i: number) => mk(`新疆禾木村雪景实拍 ${i}`, `https://img.example.com/hemu-${i}.jpg`);
+  const softStock = mk("某图库素材", "https://www.58pic.com/abc.jpg");
+
+  assert.equal(isBlockedImageSource(stockPreview), true, "水印预览图硬闸拦截");
+  assert.equal(isBlockedImageSource(stockPreview, { allowWatermarkStock: true }), true, "保底也不放行水印预览");
+
+  const plenty = applyImageSourceGate([stockPreview, stockPreview, clean(1), clean(2)], 4);
+  assert.equal(plenty.items.length, 2);
+  assert.equal(plenty.relaxedCount, 0, "干净候选 >=2 时一张水印图都不放行");
+
+  const scarce = applyImageSourceGate([stockPreview, clean(1), softStock], 4);
+  assert.equal(scarce.items.length, 2);
+  assert.equal(scarce.strictCount, 1);
+  assert.equal(scarce.relaxedCount, 1, "干净候选不足时最多保底 1 张非预览水印图");
+
+  const none = applyImageSourceGate([stockPreview, stockPreview], 4);
+  assert.equal(none.items.length, 0, "全是水印预览图时宁缺毋滥");
+});
+
 test("软阈值：多词组合低于 50% 触发主体词补搜，但不再拒绝交付", () => {
   assert.equal(imageBatchGuardRatio(1), 0, "单实体词：主体词就是自己，不补搜");
   assert.equal(imageBatchGuardRatio(2), 0.5, "2 词组合：低于 50% 时用第一个词段补搜一次");
@@ -100,6 +128,9 @@ test("VLM 复核：关闭时原序返回且长度不变（保证一定能拿到�
     assert.equal(res.applied, false);
     assert.equal(res.items.length, items.length);
     assert.deepEqual(res.items, items);
+    const pure = await rerankImagesByVlm(items, "卢昱晓", 2_200, { dropImpure: true });
+    assert.equal(pure.applied, false, "纯照片过滤关闭时也必须原序返回，不清空结果");
+    assert.deepEqual(pure.items, items);
   } finally {
     if (prev === undefined) delete process.env.IMAGE_VLM_RERANK_ENABLED;
     else process.env.IMAGE_VLM_RERANK_ENABLED = prev;

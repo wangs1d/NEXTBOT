@@ -49,7 +49,9 @@ test("生成入口 schema 与 manifest 同构：action enum 全覆盖、required
       `${manifest.entry.slot} 不应铺参数槽（同族复合动作最多额外声明 op）`,
     );
     const desc = fn?.description ?? "";
-    assert.match(desc, new RegExp(`^【${manifest.displayName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}·专家入口】`));
+    const brand = manifest.displayName.replace(/专家$/u, "").trim() || manifest.id;
+    assert.match(desc, new RegExp(`^【${brand.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}】`));
+    assert.ok(!desc.includes("专家"), "模型可见描述不得出现「专家」称谓");
     assert.ok(desc.includes("动作："), `${manifest.entry.slot} 描述缺少动作清单`);
     for (const action of manifest.entry.actions) {
       assert.ok(desc.includes(`${action}`) && new RegExp(`${action}(?:\\([^)]*\\))?=`).test(desc), `${manifest.entry.slot} 动作清单缺 ${action}`);

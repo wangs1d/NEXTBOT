@@ -53,7 +53,52 @@ function collectScalarPairs(source: Record<string, unknown>, max: number, skipKe
   return pairs;
 }
 
-function pickDigest(result: Record<string, unknown>, maxChars: number): string {
+/** 飞猪发现类列表结果（酒店/机票/景点/商品）：把条目名+价格压进摘要，避免主 Agent 只看到「返回 N 条」。 */
+function pickDiscoverListDigest(
+  result: Record<string, unknown>,
+  brief: TaskBrief | undefined,
+  maxChars: number,
+): string | null {
+  const items = Array.isArray(result.items) ? result.items : null;
+  const sceneLabel = scalarText(result.sceneLabel);
+  if (!items || items.length === 0 || !sceneLabel) return null;
+  const params = (brief?.params ?? {}) as Record<string, unknown>;
+  const city = scalarText(params.city) || scalarText(params.to) || scalarText(params.destination);
+  const keyword = scalarText(params.keyword) || scalarText(params.hotelName) || scalarText(params.from);
+  const place = [city, keyword && keyword !== city ? keyword : ""].filter(Boolean).join(" ");
+  const checkIn = scalarText(params.checkInDate);
+  const checkOut = scalarText(params.checkOutDate);
+  const dateText = checkIn && checkOut ? `（${checkIn} 至 ${checkOut}）` : "";
+  const count = typeof result.count === "number" ? result.count : items.length;
+  const note = scalarText(result.note);
+  const lines: string[] = [];
+  for (let i = 0; i < items.length && i < 8; i += 1) {
+    const it = (items[i] ?? {}) as Record<string, unknown>;
+    const name = clipText(scalarText(it.name) || scalarText(it.title), 32);
+    if (!name) continue;
+    const bits: string[] = [name];
+    const price = typeof it.price === "number" && Number.isFinite(it.price) ? it.price : null;
+    if (price != null) bits.push(price <= 0 ? "免费" : `¥${price} 起`);
+    const rating = typeof it.rating === "number" && Number.isFinite(it.rating) ? it.rating : null;
+    if (rating != null) bits.push(`${rating} 分`);
+    const code = scalarText(it.code);
+    if (code) bits.push(code);
+    const depart = scalarText(it.departTime);
+    if (depart) bits.push(depart);
+    lines.push(`${i + 1}. ${bits.join(" ")}`);
+  }
+  if (lines.length === 0) return null;
+  const head = `${place ? `${place} ` : ""}${sceneLabel}${dateText}：查到 ${count} 条${note ? `（${note}）` : ""}。`;
+  return clipText(`${head}${lines.join("；")}`, maxChars);
+}
+
+function pickDigest(
+  result: Record<string, unknown>,
+  maxChars: number,
+  brief?: TaskBrief,
+): string {
+  const listDigest = pickDiscoverListDigest(result, brief, maxChars);
+  if (listDigest) return listDigest;
   for (const key of DIGEST_FIELDS) {
     const v = result[key];
     if (typeof v === "string" && v.trim()) return clipText(v, maxChars);
@@ -170,7 +215,7 @@ export function synthesizeEnvelopeFromToolResult(input: {
       traceId,
     };
   }
-  const digest = pickDigest(result, manifest.limits.outputDigestChars);
+  const digest = pickDigest(result, manifest.limits.outputDigestChars, brief);
   return {
     jobId,
     agent: manifest.id,

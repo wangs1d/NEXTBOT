@@ -167,6 +167,8 @@ export interface CapabilityModuleDeps {
   /** 账单管理服务（finance.add/list/update/pay_bill 工具与账单到期提醒的数据源） */
   billManagementService: BillManagementService;
   codeSandboxService: CodeSandboxService;
+  /** 可选：代码作品预览截图落盘到 /agent/images/... 用 */
+  imageGenerationService?: import("../../services/image-generation-service.js").ImageGenerationService | null;
   shoppingOrderService: ShoppingOrderService;
   /** 购物比价服务（跨平台同款比价 + 降价监控 + 调研比价，只读零副作用） */
   shoppingCompareService: ShoppingCompareService;
@@ -249,7 +251,11 @@ export function buildCapabilityModules(deps: CapabilityModuleDeps): CapabilityMo
       label: "代码执行沙盒（python / node）",
       chatTools: CODE_SANDBOX_CHAT_TOOLS,
       intentRules: CODE_SANDBOX_INTENT_RULES,
-      register: (registry) => registerCodeSandboxTools(registry, { codeSandboxService: deps.codeSandboxService }),
+      register: (registry) =>
+        registerCodeSandboxTools(registry, {
+          codeSandboxService: deps.codeSandboxService,
+          imageGenerationService: deps.imageGenerationService,
+        }),
       category: CODE_SANDBOX_CATEGORY_MAPPING,
     },
     {

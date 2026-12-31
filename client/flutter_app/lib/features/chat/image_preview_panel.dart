@@ -419,8 +419,6 @@ Future<void> showImagePreviewFullScreenFromUrls(
   String? source,
   /// 每张图一行底部说明（如「实拍 · 来自 周末露营计划 · 14:20」），可空。
   List<String>? captions,
-  /// 底部「改图」动作（把当前图带回对话让 AI 继续改）；空则不显示该按钮。
-  Future<void> Function(int index, String url)? onEdit,
 }) {
   final List<String> valid = urls
       .map((String u) => u.trim())
@@ -456,7 +454,6 @@ Future<void> showImagePreviewFullScreenFromUrls(
         index: index.clamp(0, valid.length - 1),
         source: source,
         captions: captions,
-        onEdit: onEdit,
       ),
     ),
   );
@@ -510,7 +507,6 @@ class _PagedPreviewFullScreenPage extends StatefulWidget {
     this.providers,
     this.source,
     this.captions,
-    this.onEdit,
   });
 
   final List<WidgetBuilder> pages;
@@ -526,9 +522,6 @@ class _PagedPreviewFullScreenPage extends StatefulWidget {
 
   /// URL 版每张图一行说明（与 [pages] 一一对应），显示在底部动作条上方。
   final List<String>? captions;
-
-  /// URL 版「改图」回调（当前图下标 + 地址）。
-  final Future<void> Function(int index, String url)? onEdit;
 
   @override
   State<_PagedPreviewFullScreenPage> createState() =>
@@ -759,19 +752,6 @@ class _PagedPreviewFullScreenPageState
     }
   }
 
-  /// 改图：收起查看器，把当前图交回调用方（通常是带回对话并预填指令）。
-  Future<void> _editCurrent() async {
-    final Future<void> Function(int, String)? cb = widget.onEdit;
-    final List<String>? urls = widget.urls;
-    if (cb == null || urls == null || _index < 0 || _index >= urls.length) {
-      return;
-    }
-    final int i = _index;
-    final String url = urls[i];
-    Navigator.of(context).pop();
-    await cb(i, url);
-  }
-
   @override
   void dispose() {
     _transform.dispose();
@@ -955,7 +935,7 @@ class _PagedPreviewFullScreenPageState
                     ),
                   ),
                 // 底部动作条（2026-12-20 资料库全屏看图定稿）：来源小字 +
-                // 主按钮「保存到相册」+ 圆形「分享」「改图」，看完即用。
+                // 主按钮「保存到相册」+ 圆形「分享」，看完即用。
                 if (hasUrlBar)
                   Positioned(
                     left: 0,
@@ -1037,14 +1017,6 @@ class _PagedPreviewFullScreenPageState
                                   label: "分享",
                                   onTap: _shareCurrent,
                                 ),
-                                if (widget.onEdit != null) ...<Widget>[
-                                  const SizedBox(width: 10),
-                                  _roundAction(
-                                    icon: Icons.auto_awesome_outlined,
-                                    label: "改图",
-                                    onTap: _editCurrent,
-                                  ),
-                                ],
                               ],
                             ),
                           ],

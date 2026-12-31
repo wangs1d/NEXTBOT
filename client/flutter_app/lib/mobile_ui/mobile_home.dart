@@ -1,6 +1,6 @@
 import "dart:async";
 import "dart:convert";
-import "dart:io" show File, Platform;
+import "dart:io" show Platform;
 import "dart:ui" show ImageFilter;
 
 import "package:flutter/material.dart";
@@ -14,10 +14,7 @@ import "../core/services/nb_http.dart";
 import "../core/services/schedule_api_client.dart";
 import "../core/services/side_chat_api.dart";
 import "../core/utils/agent_result_parser.dart";
-import "../core/vision/pick_gallery_vision.dart";
-import "../core/vision/vision_wire_frame.dart";
 import "../features/chat/image_preview_panel.dart";
-import "../features/chat/media_disk_cache.dart";
 import "../features/chat/travel_plan_launcher.dart";
 import "../features/chat/travel_plan_mobile_page.dart";
 import "../features/chat/travel_plan_models.dart";
@@ -390,26 +387,6 @@ class MobileHomePageState extends State<MobileHomePage>
       _chatController.prefillComposer(prompt.trim());
     }
     goToTab(WidgetNav.tabChat);
-  }
-
-  /// 全屏看图「改图」（2026-12-20）→ 当前图经磁盘缓存读成待发图（与相册选图
-  /// 同一条 VisionWireFrame 通道，自动压到发送上限）+ 预填改图指令，切回对话。
-  Future<void> _editLibraryImage(String url, String fileName) async {
-    try {
-      final File? file = await MediaDiskCache.instance.fileFor(url);
-      if (file == null) return;
-      final List<int> bytes = await file.readAsBytes();
-      if (bytes.isEmpty) return;
-      final VisionWireFrame frame = await frameFromGalleryBytes(
-        bytes,
-        name: fileName.isEmpty ? "library_image.png" : fileName,
-      );
-      _chatController.attachToComposer(frame);
-      _chatController.prefillComposer("帮我把这张图改一改：");
-      goToTab(WidgetNav.tabChat);
-    } catch (e) {
-      debugPrint("[MobileHome] 改图带图失败(忽略): $e");
-    }
   }
 
   void _switchTab(int index) {
@@ -916,7 +893,6 @@ class MobileHomePageState extends State<MobileHomePage>
         return MobileLibraryPage(
           key: _libraryKey,
           onGoToChat: _goChatWithPrompt,
-          onEditImage: _editLibraryImage,
         );
     }
     return const SizedBox.shrink();

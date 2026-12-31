@@ -103,6 +103,45 @@ STREAM_TTS = os.environ.get("AVATAR_TTS_STREAM", "1").strip().lower() \
 STREAM_START_MARGIN_MS = 1200
 STREAM_TURN_MAX_CHARS = 900   # 服务端 turn 上限 1000 字符，留余量
 
+# ─── 父进程绑定（2026-12-29）────────────────────────────────────────────
+# 数字人服务按需拉起，生命周期绑定 NextBot 后端：后端被杀/退出（哪怕没来得及
+# 走 release，例如崩溃、宿主强杀或被重启）时本进程立即退出，释放 8765 端口与
+# 显存，绝不做占着端口的后台孤岛。由后端 spawn 时注入 NEXTBOT_DH_PARENT_PID。
+_PARENT_PID = _env_int("NEXTBOT_DH_PARENT_PID", 0)
+
+
+def _watch_parent_process() -> None:
+    """父后端退出即自毁：Windows 等进程句柄（抗 PID 复用），其它平台轮询。"""
+    pid = _PARENT_PID
+    if pid <= 0:
+        return
+    if os.name == "nt":
+        import ctypes
+        SYNCHRONIZE = 0x00100000
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
+        if not handle:
+            os._exit(0)  # 父进程已经不在了
+        try:
+            while True:
+                # 父进程退出 → 句柄有信号，立即自毁；1000ms 超时继续等
+                if kernel32.WaitForSingleObject(handle, 1000) == 0:
+                    os._exit(0)
+        except Exception:  # noqa: BLE001
+            os._exit(0)
+    else:
+        while True:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                os._exit(0)
+            time.sleep(1.0)
+
+
+if _PARENT_PID > 0:
+    threading.Thread(target=_watch_parent_process, daemon=True,
+                     name="parent-watch").start()
+
 app = FastAPI(title="ditto-avatar")
 
 ENGINE = None

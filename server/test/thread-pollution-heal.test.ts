@@ -25,9 +25,16 @@ import {
   isInternalSubCallPrompt,
   sanitizeThreadPollution,
 } from "../src/external-model/chat-thread-pollution.js";
+import {
+  buildTimestampFreeLlmView,
+  ChatThreadStore,
+} from "../src/external-model/chat-thread-store.js";
 import { ScheduleIntentService } from "../src/services/schedule-intent-service.js";
 import type { ExternalChatProvider } from "../src/external-model/types.js";
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
+
+// B10 等裁剪锚点回归针对旧的「滑动窗口 + 增量摘要」窗口（CHAT_CONTEXT_MODE=recap）。
+process.env.CHAT_CONTEXT_MODE = "recap";
 
 const INTERNAL_PROMPT = [
   "你是提醒文案助手。用户让助手到点提醒自己做一件事，下面是用户原句。",
@@ -171,4 +178,94 @@ test("B6 countThreadPollution 与修复结果一致（诊断口径）", () => {
   const counted = countThreadPollution(msgs);
   assert.equal(counted.internalCalls, 1);
   assert.equal(counted.duplicateUserTurns, 1);
+});
+
+/* ── D. 相邻同文 assistant 双写根修（2026-12-29） ──────────────── */
+
+test("B7 治愈：相邻同文 assistant 折叠且保留带展示快照的那条（非语义判定）", () => {
+  const withPres = {
+    role: "assistant",
+    content: "傻蛋，我是你的语言助手，不是老婆。",
+    __presentation: { kind: "text" },
+  } as unknown as ChatCompletionMessageParam;
+  const msgs = [
+    user("你是谁", "2026-12-29T03:00:00.000Z"),
+    withPres,
+    assistant("傻蛋，我是你的语言助手，不是老婆。"),
+    // 跨轮相近措辞不是紧邻 → 不折
+    user("再说一遍", "2026-12-29T03:00:05.000Z"),
+    assistant("傻蛋，我是你的语言助手，不是老婆。"),
+  ];
+  const r = sanitizeThreadPollution(msgs);
+  assert.equal(r.removedDuplicateAssistantTurns, 1);
+  assert.equal(r.messages.length, 4);
+  assert.equal(
+    (r.messages[1] as Record<string, unknown>)["__presentation"] !== undefined,
+    true,
+    "保留带 __presentation 快照的那条",
+  );
+  // 幂等
+  const again = sanitizeThreadPollution(r.messages);
+  assert.equal(again.removedDuplicateAssistantTurns, 0);
+  assert.equal(again.messages, r.messages);
+});
+
+test("B8 单写入口 commitAssistantMessage：空不落、相邻同文幂等、正常追加", () => {
+  const store = new ChatThreadStore(null);
+  const msgs: ChatCompletionMessageParam[] = [
+    user("hi", "2026-12-29T03:00:00.000Z"),
+  ];
+  assert.equal(store.commitAssistantMessage(msgs, "   "), null);
+  assert.equal(msgs.length, 1);
+  const first = store.commitAssistantMessage(msgs, "你好呀");
+  assert.ok(first);
+  assert.equal(msgs.length, 2);
+  // 同轮重复提交（回写 + 兜底）→ 幂等不新增
+  const dup = store.commitAssistantMessage(msgs, " 你好呀 ");
+  assert.equal(dup, first);
+  assert.equal(msgs.length, 2);
+  // 下一轮有 user 隔开 → 合法追加
+  msgs.push(user("再说一遍", "2026-12-29T03:00:05.000Z"));
+  store.commitAssistantMessage(msgs, "你好呀");
+  assert.equal(msgs.length, 4);
+});
+
+test("B9 模型可见视图折叠相邻同文脏数据，且不修改源线程/跨轮不误折", () => {
+  const msgs = [
+    user("你是谁", "2026-12-29T03:00:00.000Z"),
+    assistant("我是语言助手。"),
+    assistant("我是语言助手。"),
+    user("再说一次", "2026-12-29T03:00:05.000Z"),
+    assistant("我是语言助手。"),
+  ];
+  const view = buildTimestampFreeLlmView(msgs).messages;
+  // 对话消息中指认出的相邻同文被折叠，但绝不删除 —— 视图里对话尾部保留
+  // 「一轮一条 assistant」的形态：首轮相邻重复折成 1 条，跨轮那条保留。
+  const assistantTexts = view
+    .filter((m) => m.role === "assistant")
+    .map((m) => String(m.content));
+  assert.equal(assistantTexts.length, 2, `应保留 2 条 assistant，实际 ${assistantTexts.length}`);
+  assert.ok(assistantTexts.every((t) => t.includes("我是语言助手。")));
+  assert.equal(msgs.length, 5, "源线程不被视图规范化修改");
+});
+
+test("B10 长线程 trim 缩短数组：旧 turnStartLen 锚点会越界（根因回归）", () => {
+  const store = new ChatThreadStore(null);
+  const msgs: ChatCompletionMessageParam[] = [{ role: "system", content: "s" }];
+  for (let i = 0; i < 12; i++) {
+    msgs.push(user(`旧问${i}`, `2026-12-29T02:${String(i).padStart(2, "0")}:00.000Z`));
+    msgs.push(assistant(`旧答${i}`));
+  }
+  const turnStartLen = msgs.length; // 旧代码：push user + trim 之前取值
+  const userMsg = user("新问题", "2026-12-29T03:00:00.000Z");
+  msgs.push(userMsg);
+  store.trimThread(msgs, undefined, "sid");
+  // trim 后总长明显小于旧锚点 → 旧实现 slice(turnStartLen) 为空、误判无最终 assistant
+  assert.ok(msgs.length < turnStartLen, "trim 应缩短数组（证明旧锚点失效）");
+  // 新实现：锚点 trim 后取 + 单写入口 → 只落一条
+  const base = msgs.length;
+  store.commitAssistantMessage(msgs, "新回答");
+  store.commitAssistantMessage(msgs, "新回答");
+  const finals = msgs.slice(base).filter((m) => m.role === "assistant");
+  assert.equal(finals.length, 1);
 });

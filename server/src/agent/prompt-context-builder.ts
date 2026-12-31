@@ -31,9 +31,6 @@ import type { SkillManager } from "../skills/index.js";
 import type { AgentMemorySyncService } from "../services/agent-memory-sync-service.js";
 import { peekOnboardingHintRuntime } from "../services/onboarding-state.js";
 import {
-  buildSchedulePromptSnapshot,
-} from "../services/schedule-prompt-snapshot.js";
-import {
   buildTravelStatePrompt,
 } from "../services/travel-prompt-snapshot.js";
 import type { ScheduleTaskService } from "../services/schedule-task-service.js";
@@ -539,42 +536,6 @@ export class PromptContextBuilder {
     this.clientSurfacesProvider = fn;
   }
 
-  /**
-   * 待办的权威读取（2026-11-12）：来自 commitments 表。
-   * KV memory_open_loops / memory_commitments 两槽 2026-11-12 停写，
-   * 2026-11-30 读路径整体下线（旧槽为冻结账，会复活已触达提醒）。
-   */
-  private commitmentsProvider: ((actorId: string) => string | null) | null = null;
-
-  setCommitmentsProvider(fn: ((actorId: string) => string | null) | null): void {
-    this.commitmentsProvider = fn;
-  }
-
-  /**
-   * 提醒触达回执拉取器（统一回执层，2026-11-30）：来自 ReminderDeliveryLedger。
-   * 弹窗/推送已送达的提醒以回执块注入——对话面对「刚提醒过的事」有权威事实，
-   * 不再靠模型从承诺原文反推。无送达记录返回 null（零注入）。
-   */
-  private deliveryReceiptProvider: ((actorId: string) => string | null) | null = null;
-
-  setDeliveryReceiptProvider(fn: ((actorId: string) => string | null) | null): void {
-    this.deliveryReceiptProvider = fn;
-  }
-
-  /**
-   * 在办目标拉取器（GoalBoard 接线，agent-core 转发注入）。
-   *
-   * 每轮注入【在办目标】块（仅 active 前 3 条）：让对话面知道「我正在替用户办
-   * 这件事」，用户问「那事怎么样了」时可直接读台账，不必靠记忆模糊召回。
-   * 无活跃目标返回 null（零注入）。块只进动态层——目标进度随步骤变，
-   * 放稳定层会打断整个前缀缓存。
-   */
-  private activeGoalsProvider: ((actorId: string) => string | null) | null = null;
-
-  setActiveGoalsProvider(fn: ((actorId: string) => string | null) | null): void {
-    this.activeGoalsProvider = fn;
-  }
-
   build(input: BuildPromptContextInput): AgentStreamOptions | undefined {
     const layers = pickPromptContextLayers(this.assembleMemory(input));
     const memory = flattenPromptContextLayers(layers);
@@ -620,30 +581,8 @@ export class PromptContextBuilder {
 
     // KV 长期字段读路径已整体下线（2026-11-30）：DEFAULT_AGENT_PROMPT_MEMORY_KEYS
     // 清空，memory_summary/commitments/open_loops 等槽位不再进 prompt。
-    let fromKv: AgentPromptMemoryContext = {};
-    // 待办权威读取（2026-11-12 写入收敛、2026-11-30 读路径收口）：唯一来源
-    // commitmentsProvider（commitments 表）。KV memory_open_loops /
-    // memory_commitments 两槽停写且读路径整体下线——旧槽是冻结账，无时间戳的
-    // 行永不过期，已弹窗送达的提醒曾借这条路复活成「未完成事项」。
-    if (this.commitmentsProvider) {
-      try {
-        const block = this.commitmentsProvider(input.actorId) ?? undefined;
-        if (block) fromKv.memoryOpenLoops = block;
-      } catch (err) {
-        console.log(`[PromptContextBuilder] 待办读取失败（忽略）: ${err}`);
-      }
-    }
-
-    // 提醒触达回执（统一回执层，2026-11-30）：独立于 KV 快照的权威回执源。
-    // 弹窗/推送已送达的提醒进回执块，模型据此不再把已触达提醒当未完成事项重提。
-    if (this.deliveryReceiptProvider) {
-      try {
-        const receipt = this.deliveryReceiptProvider(input.actorId);
-        if (receipt) fromKv.reminderDeliveryReceipt = receipt;
-      } catch (err) {
-        console.log(`[PromptContextBuilder] 触达回执读取失败（忽略）: ${err}`);
-      }
-    }
+    // 2026-12-31：待办/承诺/在办/日程/提醒回执不再以任何形式进入每轮 prompt。
+    const fromKv: AgentPromptMemoryContext = {};
 
     const agentCaps = config.memoryPrompt.agentCapsInPrompt
       ? buildAgentBehaviorPrompt()
@@ -664,32 +603,6 @@ export class PromptContextBuilder {
     // 语言说清「承接对象」——只解决指代对齐，不催促推进旧任务（「你叫我什么？」
     // 被硬编码判成追问轮、锚到上一条旅游回复导致答非所问的教训）。
     const followUpAnchor = buildFollowUpAnchorFromUnderstanding(turnUnderstanding);
-    // 【时间感知·日程态】（2026-11-05 二轮泛化，数据驱动、无场景开关）：
-    // 只要有待触发的日程/提醒就每轮注入权威快照（绝对触发时间+实时剩余时间），
-    // 没有则零注入。不再按 schedule_query/追问轮/临近提醒逐场景开闸——打补丁式
-    // 条件换个场景就漏（真实事故：00:39 闲聊轮复读「七分钟后那觉」实际只剩 1 分钟）。
-    // schedule_query 明确查询时切换 7 天视野（extended），由快照函数内部裁决空态。
-    const scheduleSnapshot =
-      this.deps.scheduleTaskService != null
-        ? buildSchedulePromptSnapshot(
-            this.deps.scheduleTaskService,
-            input.actorId,
-            turnUnderstanding?.scheduleQuery === true,
-          ) || undefined
-        : undefined;
-    // 静默为空告警（2026-11-12 根修「提醒在对话面失忆」）：任务库里有 active 任务、
-    // 快照却为空，几乎只有一种解释——sessionId 与 actorId 身份不匹配（创建侧与
-    // prompt 侧解析不一致）。此前静默空串零告警，提醒从对话面蒸发无人知晓。
-    if (
-      scheduleSnapshot === undefined &&
-      this.deps.scheduleTaskService != null &&
-      this.deps.scheduleTaskService.listAllTasks().some((t) => t.status === "active")
-    ) {
-      console.warn(
-        `[schedule-snapshot] 快照为空但任务库存在 active 任务（疑似 sessionId/actorId 不匹配）` +
-          `actorId=${input.actorId} sessionIds=[${[...new Set(this.deps.scheduleTaskService.listAllTasks().map((t) => t.sessionId))].slice(0, 5).join(",")}]`,
-      );
-    }
     // 行程状态热层：仅模型判定本轮在问行程/旅行时注入一行回执列表（目的地/日期/planId），
     // 完整明细不进上下文，由 travel.get-itinerary 按需回查（见 travel-prompt-snapshot.ts）
     const travelState =
@@ -747,13 +660,6 @@ export class PromptContextBuilder {
     // followUpAnchor 追问场景扩容：180 → 400 字，增加指代消解线索
     const followUpAnchorLimit = followUpTurn ? 400 : 180;
     const compactFollowUpAnchor = compactPromptBlock(followUpAnchor, followUpAnchorLimit);
-    // extended（schedule_query 7 天视野 5 条 + 引用纪律脚注）行更长，预算放宽，防截断。
-    // 2026-12-05：行尾补 taskId、加使用纪律后普通档也常超 400 字——截断会把
-    // id= 与「不要主动播报」的约束一起切掉，直接放大原问题，所以两档统一放宽。
-    const compactScheduleSnapshot = compactPromptBlock(
-      scheduleSnapshot,
-      turnUnderstanding?.scheduleQuery === true ? 900 : 700,
-    );
     const compactTravelState = compactPromptBlock(travelState, 300);
     // 手机端对话式首启引导（2026-11-07）优先：账号级状态机给出「该接哪一步」
     // 的意图（只给状态，不教措辞），跑完自动消失。引导未激活时回退到原来的
@@ -785,18 +691,6 @@ export class PromptContextBuilder {
         toolPlanBlock = lines.join("\n");
       } catch (err) {
         console.log(`[PromptContextBuilder] toolPlan 注入失败（忽略）: ${err}`);
-      }
-    }
-
-    // 在办目标（2026-10-19 三层尺度架构）：GoalBoard 活跃目标摘要，只取前 3 条
-    // （裁剪在 provider 内做）。让对话面知道「我正在替用户办这件事」——
-    // 这是「同一性」问题，不是主动性问题。无活跃目标时零注入。
-    let activeGoalsBlock: string | undefined;
-    if (this.activeGoalsProvider) {
-      try {
-        activeGoalsBlock = this.activeGoalsProvider(input.actorId) ?? undefined;
-      } catch (err) {
-        console.log(`[PromptContextBuilder] 在办目标注入失败（忽略）: ${err}`);
       }
     }
 
@@ -918,10 +812,7 @@ export class PromptContextBuilder {
       ...(onboardingHint ? { onboardingHint } : {}),
       ...(interruptedContext ? { interruptedContext: interruptedContext } : {}),
       ...(compactFollowUpAnchor ? { followUpAnchor: compactFollowUpAnchor } : {}),
-      ...(compactScheduleSnapshot ? { scheduleSnapshot: compactScheduleSnapshot } : {}),
-      // 在办目标 / 会话步骤（2026-10-19）：只进动态层。goal 进度随步骤变、
-      // plan 随执行变，放稳定层会逐轮打断前缀缓存（实测代价 3-4K/轮）。
-      ...(activeGoalsBlock ? { activeGoals: activeGoalsBlock } : {}),
+      // 会话步骤（TaskPlan）仍只进动态层；待办/目标/日程/提醒回执已整体下线。
       ...(taskPlanBlock ? { taskPlan: taskPlanBlock } : {}),
       ...(compactTravelState ? { travelState: compactTravelState } : {}),
       ...(toolPlanBlock ? { toolPlan: toolPlanBlock } : {}),
@@ -994,7 +885,6 @@ export class PromptContextBuilder {
     try {
       markInjectedMemory(input.actorId, finalMemory.residentProfile);
       markInjectedMemory(input.actorId, finalMemory.memoryCurrentState);
-      markInjectedMemory(input.actorId, finalMemory.memoryPending);
       markInjectedMemory(input.actorId, finalMemory.memoryRecall);
     } catch (err) {
       console.log(`[PromptContextBuilder] 注入记忆登记失败（忽略）: ${err}`);
@@ -1232,10 +1122,7 @@ export class PromptContextBuilder {
       ...ctx,
       residentProfile: redact(ctx.residentProfile),
       memoryCurrentState: redact(ctx.memoryCurrentState),
-      memoryPending: redact(ctx.memoryPending),
       memoryRecall: redact(ctx.memoryRecall),
-      memoryCommitments: redact(ctx.memoryCommitments),
-      reminderDeliveryReceipt: redact(ctx.reminderDeliveryReceipt),
       narrativeRecall: redact(ctx.narrativeRecall),
       taskContext: redact(ctx.taskContext),
       travelState: redact(ctx.travelState),
@@ -1249,19 +1136,15 @@ export class PromptContextBuilder {
       Boolean(memory.persona) ||
       Boolean(memory.residentProfile) ||
       Boolean(memory.memoryCurrentState) ||
-      Boolean(memory.memoryPending) ||
       Boolean(memory.memoryRecall) ||
       Boolean(memory.agentCaps) ||
       Boolean(memory.narrativeRecall) ||
-      Boolean(memory.memoryCommitments) ||
-      Boolean(memory.memoryOpenLoops) ||
       Boolean(memory.interruptedContext) ||
       Boolean(memory.userLocation) ||
       Boolean(memory.taskContext) ||
       Boolean(memory.relationshipGuidance) ||
       Boolean(memory.toneGuidance) ||
       Boolean(memory.followUpAnchor) ||
-      Boolean(memory.scheduleSnapshot) ||
       Boolean(memory.travelState) ||
       Boolean(memory.toolPlan) ||
       Boolean(memory.skillIndex) ||

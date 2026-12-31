@@ -138,6 +138,36 @@ test("聊天出口：没查天气工具时，未核实的天气断言被移除",
   assert.equal(enforceChatWeatherGrounding("会议改到明天下午三点。", "会议几点"), "会议改到明天下午三点。");
 });
 
+test("聊天出口：代码围栏里的飘雪/下雪不算天气断言，不被删除（圣诞树事故）", () => {
+  const treeReply = [
+    "画好了，一棵 SVG 圣诞树：",
+    "",
+    "```html",
+    "<!DOCTYPE html>",
+    "<html>",
+    "<svg>",
+    "  <!-- 飘雪 -->",
+    "  <circle cx=\"120\" cy=\"200\" r=\"2\" fill=\"#fff\"/>",
+    "</svg>",
+    "</html>",
+    "```",
+    "",
+    "复制存成 `.html` 用浏览器打开就能看。想加点什么——比如会闪的灯、下雪动画——说一声。",
+  ].join("\n");
+  assert.equal(
+    enforceChatWeatherGrounding(treeReply, "帮我画一个圣诞树嘛？用代码，然后给我看。"),
+    treeReply,
+  );
+  // 行内代码里的天气词同样不触发闸门
+  const inline = "这个变量叫 `下雪`，只是装饰动画。";
+  assert.equal(enforceChatWeatherGrounding(inline, "改下代码"), inline);
+  // 真正的自然语言天气断言仍会被移除
+  assert.match(
+    enforceChatWeatherGrounding("明天会下雪。","明天什么天气"),
+    /查实时数据/,
+  );
+});
+
 test("BriefingEvaluator：成稿说了材料外的天气 → 整批失败，不投递", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "grounding-briefing-"));
   const now = { value: T0 };

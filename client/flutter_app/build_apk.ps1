@@ -178,6 +178,12 @@ foreach ($base in @($HttpBase, $DigitalHumanBase) | Where-Object { $_ }) {
   }
 }
 
+# 每次构建前先跑客户端统一渲染端净化器金样：吞换行/压代码块空行这类回归
+# 在真机上很难肉眼定位，构建前必须过门禁（与服务端 deploy-ecs.ps1 0.6 对应）。
+Write-Host "== 渲染端净化器金样回归 ==" -ForegroundColor Cyan
+& flutter test --no-pub test/assistant_text_sanitizer_test.dart
+if ($LASTEXITCODE -ne 0) { throw "客户端渲染端净化器回归未通过，禁止打包" }
+
 # 每次构建前从桌面图标重新生成 Android 图标：mipmap PNG 是独立文件，桌面
 # 图标更新后如果没同步生成，APK 会一直打旧图标（右上角带白点的旧 N）。
 & (Join-Path $PSScriptRoot "generate_android_icons.ps1")
@@ -221,6 +227,28 @@ if ($asrMissing.Count -gt 0) {
     Invoke-WebRequest -UseBasicParsing -Uri "$asrRepo/$f" `
       -OutFile (Join-Path $asrDir $f) -TimeoutSec 600
   }
+}
+
+# ── GTCRN 流式 AI 降噪模型（约 0.5MB，Apache-2.0）──
+# 与 SenseVoice 同一个 sherpa-onnx 原生库加载（OnlineSpeechDenoiser），嘈杂
+# 环境实时压底噪；模型缺失时应用会自动降级为纯 Dart 谱减，不影响识别可用。
+# 上游发布：sherpa-onnx speech-enhancement-models/gtcrn_simple.onnx。
+$denoiseName = "denoise_gtcrn.onnx"
+$denoisePath = Join-Path $asrDir $denoiseName
+if (-not (Test-Path -LiteralPath $denoisePath)) {
+  Write-Host "拉取端侧降噪模型：$denoiseName" -ForegroundColor Cyan
+  $denoiseUrls = @(
+    "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx",
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx"
+  )
+  $ok = $false
+  foreach ($u in $denoiseUrls) {
+    try {
+      Invoke-WebRequest -UseBasicParsing -Uri $u -OutFile $denoisePath -TimeoutSec 180
+      if ((Get-Item -LiteralPath $denoisePath).Length -gt 400000) { $ok = $true; break }
+    } catch { Write-Warning "降噪模型下载失败（换源重试）: $u" }
+  }
+  if (-not $ok) { throw "GTCRN 降噪模型下载失败：$denoiseName" }
 }
 
 flutter build apk --release @buildArgs

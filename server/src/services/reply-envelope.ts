@@ -37,6 +37,7 @@
 import type { MediaCardItem, RenderBlock } from "./tool-result-processor.js";
 import { stripRenderDeclarations } from "../utils/render-declaration.js";
 import { canonicalizeDisplayMarkers, stripUnknownProtocolTags } from "../utils/protocol-markers.js";
+import { collapseExtraBlankLinesOutsideFences } from "../utils/text.js";
 import { stripBubbleSplitMarkers } from "../agent/delivery-form.js";
 
 /** 文本块：一段普通正文（内联 markdown，前端按既有正文样式渲染） */
@@ -307,19 +308,18 @@ const PROTOCOL_TOKEN_LINE_RE =
 
 /** 剥掉正文里的孤立/错写协议 token 与纯 token 行（含 END 后残留的尾巴）。 */
 function stripProtocolTokenLines(text: string): string {
-  const kept = text
-    .split("\n")
-    .filter(
-      (line) =>
-        !PROTOCOL_TOKEN_LINE_RE.test(line) && !BARE_PROTOCOL_TOKEN_LINE_RE.test(line),
-    );
-  return kept
-    .join("\n")
+  const lines = text.split("\n");
+  const kept = lines.filter(
+    (line) =>
+      !PROTOCOL_TOKEN_LINE_RE.test(line) && !BARE_PROTOCOL_TOKEN_LINE_RE.test(line),
+  );
+  const linesChanged = kept.length !== lines.length;
+  const joined = kept.join("\n");
+  const withoutTokens = joined
     .replace(NEXT_UP_TOKEN_GLOBAL_RE, "")
-    .replace(BARE_END_TOKEN_GLOBAL_RE, "")
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+    .replace(BARE_END_TOKEN_GLOBAL_RE, "");
+  if (!linesChanged && withoutTokens === joined) return text;
+  return collapseExtraBlankLinesOutsideFences(withoutTokens).trim();
 }
 
 /**
@@ -443,7 +443,7 @@ export function extractNextUpSuggestions(
     out = stripTrailingFollowupEcho(out, followups);
   }
   return {
-    text: out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim(),
+    text: collapseExtraBlankLinesOutsideFences(out).trim(),
     followups,
   };
 }
@@ -501,7 +501,7 @@ export function stripMarkersToPlainText(text: string): string {
   out = out.replace(NEXT_UP_TOKEN_GLOBAL_RE, "");
   out = stripBubbleSplitMarkers(out);
 
-  return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  return collapseExtraBlankLinesOutsideFences(out).trim();
 }
 
 /** 卡片 JSON → 「标题 / 条目 / 脚注」纯文本；解析失败返回空串（整块丢弃） */
@@ -589,5 +589,5 @@ export function stripProtocolMarkersForDirectOut(text: string): string {
   }
   out = stripBubbleSplitMarkers(out);
   out = stripUnknownProtocolTags(out);
-  return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  return collapseExtraBlankLinesOutsideFences(out).trim();
 }

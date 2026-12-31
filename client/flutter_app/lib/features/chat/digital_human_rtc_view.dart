@@ -16,8 +16,10 @@ import "package:flutter/material.dart";
 import "package:flutter_webrtc/flutter_webrtc.dart";
 
 import "../../core/config/api_config.dart";
+import "../../core/services/digital_human_avatar_api.dart";
 import "../../core/services/digital_human_avatar_store.dart";
 import "../../core/services/digital_human_local_matte.dart";
+import "../../core/services/digital_human_service_gate.dart";
 import "../../core/services/digital_human_state_store.dart";
 
 /// 数字人实时画面（WebRTC 版）：H.264 视频流替代 `/ws` 逐帧 JPEG。
@@ -87,6 +89,10 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView>
   // 视频层用 ShaderMask(dstIn) 按这张蒙版抠像——不逐帧重抠、不做色键。
   ui.Image? _mask;
   int _maskRev = -1;
+  // 数字人服务按需生命周期闸门（2026-12-29）：本视图在前台时占一个使用名额，
+  // 挂载 → 通知后端 ensure 拉起；关闭/退后台 → release 释放 8765 端口。
+  bool _gateHeld = false;
+  DateTime? _gateAcquiredAt;
 
   @override
   void initState() {
@@ -95,6 +101,7 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView>
     // 首帧到达后 renderer 的宽高才会从 0 变成真实尺寸：用这个信号决定
     // 何时真正切到实时层（见 [_syncLiveActive]）。
     _renderer.addListener(_handleRendererChanged);
+    _acquireGate();
     unawaited(_start());
   }
 
@@ -103,11 +110,28 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView>
     WidgetsBinding.instance.removeObserver(this);
     _renderer.removeListener(_handleRendererChanged);
     _disposed = true;
+    _releaseGate();
     _retryTimer?.cancel();
     unawaited(_teardown());
     unawaited(_renderer.dispose());
     _mask?.dispose();
     super.dispose();
+  }
+
+  /// 占用数字人服务的使用名额（幂等，按视图实例各持一份）。
+  void _acquireGate() {
+    if (_gateHeld || !DigitalHumanRtcView.globallyEnabled) return;
+    _gateHeld = true;
+    _gateAcquiredAt = DateTime.now();
+    DigitalHumanServiceGate.acquire();
+  }
+
+  /// 释放使用名额；最后一个使用者释放时后端停止服务、释放所有端口。
+  void _releaseGate() {
+    if (!_gateHeld) return;
+    _gateHeld = false;
+    _gateAcquiredAt = null;
+    DigitalHumanServiceGate.release();
   }
 
   @override
@@ -116,11 +140,13 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView>
     if (_foreground == foreground) return;
     _foreground = foreground;
     if (!foreground) {
-      // 退到后台不再重试：服务没开时继续连只会白耗电。
+      // 退到后台/关闭：不再占用数字人服务，释放端口；也不继续重试。
+      _releaseGate();
       _retryTimer?.cancel();
       _retryTimer = null;
       return;
     }
+    _acquireGate();
     if (!_live && !_starting) {
       _retryTimer?.cancel();
       _retryTimer = Timer(Duration.zero, () => unawaited(_start()));
@@ -171,12 +197,23 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView>
     if (!ApiConfig.digitalHumanEnabled) return;
     _starting = true;
     bool engineLoading = false;
+    bool warmingUp = false;
+    if (_gateHeld) {
+      // 按需拉起：服务没在跑时后端 ensure 会立即 spawn（隐藏窗口），首次加载
+      // 约 15–20s，期间按 quick 短间隔重试探活；本地头像也在服务起来后补推。
+      unawaited(DigitalHumanServiceGate.ensure());
+      unawaited(DigitalHumanAvatarSync.ensure());
+    }
     try {
       // 先探活再建 WebRTC：服务没开时只付一次 HTTP 探测的成本，
       // 不再创建 PeerConnection / ICE 收集。
       final ({bool reachable, bool ready}) probe = await _probeService();
       if (!probe.reachable) {
-        throw StateError("数字人服务不可达");
+        final DateTime? acquiredAt = _gateAcquiredAt;
+        warmingUp = _gateHeld &&
+            acquiredAt != null &&
+            DateTime.now().difference(acquiredAt) < const Duration(seconds: 45);
+        throw StateError(warmingUp ? "数字人服务启动中" : "数字人服务不可达");
       }
       if (!probe.ready) {
         // 服务在、引擎还在加载：保持 2s 短间隔，别退到 30s 让形象迟到。
@@ -196,7 +233,7 @@ class _DigitalHumanRtcViewState extends State<DigitalHumanRtcView>
     } catch (error) {
       debugPrint("[dh-rtc] 建连失败: $error");
       await _teardown();
-      _scheduleRetry(quick: engineLoading);
+      _scheduleRetry(quick: engineLoading || warmingUp);
     } finally {
       _starting = false;
     }

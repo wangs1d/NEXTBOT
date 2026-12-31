@@ -355,12 +355,15 @@
             align-items: center;
             gap: 7px;
             padding: 9px 18px;
+            border: none;
             border-radius: 100px;
             background: linear-gradient(180deg, #ffffff 0%, #e2e2e6 100%);
             color: #060607;
+            font-family: inherit;
             font-size: 13px;
             font-weight: 600;
             text-decoration: none;
+            cursor: pointer;
             letter-spacing: -0.01em;
             white-space: nowrap;
             box-shadow: 0 8px 24px rgba(255, 255, 255, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.9);
@@ -925,6 +928,170 @@
             background: rgba(255, 255, 255, 0.2);
         }
 
+        /* 下载资格弹窗 */
+        .dl-modal {
+            position: fixed;
+            inset: 0;
+            z-index: 210;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            padding: 24px;
+            background: rgba(0, 0, 0, 0.72);
+            backdrop-filter: blur(8px);
+            -webkit-backdrop-filter: blur(8px);
+        }
+
+        .dl-modal.open {
+            display: flex;
+            animation: qr-modal-in 0.24s var(--ease-smooth);
+        }
+
+        .dl-modal-card {
+            position: relative;
+            width: 400px;
+            max-width: 100%;
+            padding: 34px 28px 26px;
+            text-align: center;
+            background: linear-gradient(180deg, rgba(255, 255, 255, 0.1) 0%, rgba(255, 255, 255, 0.03) 100%);
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            border-radius: 26px;
+            box-shadow: 0 40px 100px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+        }
+
+        .dl-modal-icon {
+            width: 52px;
+            height: 52px;
+            margin: 0 auto 18px;
+            border-radius: 16px;
+            background: rgba(255, 255, 255, 0.08);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2);
+        }
+
+        .dl-modal-icon svg {
+            width: 24px;
+            height: 24px;
+            stroke: #fff;
+            fill: none;
+            stroke-width: 1.8;
+            stroke-linecap: round;
+            stroke-linejoin: round;
+        }
+
+        .dl-modal-title {
+            font-size: 18px;
+            font-weight: 700;
+            margin-bottom: 10px;
+            letter-spacing: -0.01em;
+        }
+
+        .dl-modal-title.ok { color: #22c55e; }
+        .dl-modal-title.bad { color: #f2604e; }
+
+        .dl-modal-desc {
+            font-size: 13px;
+            line-height: 1.8;
+            color: var(--text-secondary);
+            word-break: break-word;
+        }
+
+        .dl-modal-form {
+            display: none;
+            margin-top: 20px;
+            flex-direction: column;
+            gap: 10px;
+        }
+
+        .dl-modal-form.show {
+            display: flex;
+        }
+
+        .dl-modal-input {
+            width: 100%;
+            padding: 14px 18px;
+            text-align: left;
+        }
+
+        .dl-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 100%;
+            padding: 14px 22px;
+            border: none;
+            border-radius: 100px;
+            background: linear-gradient(180deg, #ffffff 0%, #e2e2e6 100%);
+            color: #060607;
+            font-family: inherit;
+            font-size: 14px;
+            font-weight: 600;
+            text-decoration: none;
+            cursor: pointer;
+            transition: all var(--transition-normal);
+            box-shadow: 0 10px 30px rgba(255, 255, 255, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+        }
+
+        .dl-btn:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 14px 36px rgba(255, 255, 255, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+        }
+
+        .dl-btn:disabled {
+            opacity: 0.55;
+            cursor: default;
+            transform: none;
+        }
+
+        .dl-btn.ghost {
+            background: rgba(255, 255, 255, 0.06);
+            color: var(--text-primary);
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            box-shadow: none;
+        }
+
+        .dl-btn.ghost:hover {
+            background: rgba(255, 255, 255, 0.12);
+            box-shadow: none;
+        }
+
+        .dl-modal-actions {
+            display: none;
+            margin-top: 20px;
+            flex-direction: column;
+            gap: 10px;
+        }
+
+        .dl-modal-actions.show {
+            display: flex;
+        }
+
+        .dl-modal-close {
+            position: absolute;
+            top: 12px;
+            right: 14px;
+            width: 32px;
+            height: 32px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border: none;
+            border-radius: 50%;
+            background: rgba(255, 255, 255, 0.1);
+            color: var(--text-primary);
+            font-size: 18px;
+            line-height: 1;
+            cursor: pointer;
+            transition: background var(--transition-fast);
+        }
+
+        .dl-modal-close:hover {
+            background: rgba(255, 255, 255, 0.2);
+        }
+
         /* 响应式 */
         @media (max-width: 900px) {
             .nav {
@@ -1043,13 +1210,13 @@
         <a href="#cta" class="logo">
             <span class="logo-text"><span class="next">NEXT</span><span class="bot">BOT</span></span>
         </a>
-        <!-- 下载按钮暂时隐藏：安装包尚未公开发布 -->
-        <a href="#cta" class="nav-download" style="display:none">
-            <svg viewBox="0 0 24 24">
+        <!-- 下载按钮：点击校验内测资格，通过后直接经 CDN 下载最新手机安装包 -->
+        <button type="button" class="nav-download" id="navDownload" aria-label="下载 NEXTBOT 手机安装包">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M12 3v12M7 11l5 5 5-5M4 21h16"/>
             </svg>
             下载
-        </a>
+        </button>
     </nav>
 
     <!-- 主内容 -->
@@ -1140,6 +1307,30 @@
         </div>
     </div>
 
+    <!-- 下载资格弹窗 -->
+    <div class="dl-modal" id="dlModal" aria-hidden="true">
+        <div class="dl-modal-card" role="dialog" aria-modal="true" aria-labelledby="dlTitle">
+            <button class="dl-modal-close" id="dlModalClose" type="button" aria-label="关闭">×</button>
+            <div class="dl-modal-icon">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M12 3v12M7 11l5 5 5-5M4 21h16"/>
+                </svg>
+            </div>
+            <h3 class="dl-modal-title" id="dlTitle">下载 NEXTBOT 手机安装包</h3>
+            <p class="dl-modal-desc" id="dlDesc">请输入您预约内测时填写的邮箱，验证内测资格。</p>
+            <form class="dl-modal-form" id="dlEmailForm" novalidate>
+                <input type="email" class="cta-input dl-modal-input" id="dlEmail" placeholder="内测申请邮箱" autocomplete="email">
+                <button class="dl-btn" id="dlSubmit" type="submit">验证资格</button>
+            </form>
+            <div class="dl-modal-actions" id="dlActions">
+                <a class="dl-btn" id="dlFallback" href="#" style="display:none">没有自动下载？点此下载</a>
+                <button class="dl-btn" id="dlApplyBtn" type="button" style="display:none">申请内测</button>
+                <button class="dl-btn ghost" id="dlRetryBtn" type="button" style="display:none">重试</button>
+                <button class="dl-btn ghost" id="dlChangeEmail" type="button" style="display:none">换个邮箱查询</button>
+            </div>
+        </div>
+    </div>
+
     <script>
         // 滚动出现动画
         const revealElements = document.querySelectorAll('.reveal');
@@ -1214,7 +1405,7 @@
             }
 
             function showApproved() {
-                showResult('ok', '✓ 您已在内测名单', '扫码添加微信并备注「内测」，拉你进内测群领取安装包。', true);
+                showResult('ok', '✓ 您已在内测名单', '点击页面右上角「下载」按钮，即可获取手机安装包。', true);
             }
 
             async function submit() {
@@ -1223,6 +1414,8 @@
                     showResult('bad', '请输入有效的邮箱地址');
                     return;
                 }
+                // 记住本次填写的邮箱：右上角「下载」按钮用它校验内测资格
+                try { localStorage.setItem('nb_landing_email', email); } catch (e) {}
                 btn.disabled = true;
                 const originalText = btn.textContent;
                 btn.textContent = '提交中…';
@@ -1253,7 +1446,7 @@
                                 showApproved();
                             } else {
                                 showResult('', '已加入内测候补名单',
-                                    '管理员通过后请扫码添加微信（备注「内测」），进群领取安装包。', true);
+                                    '管理员审核通过后，再点击页面右上角「下载」即可获取安装包。', true);
                             }
                         } else {
                             showResult('bad', (ap && ap.message) || '提交失败，请稍后重试');
@@ -1307,6 +1500,258 @@
             modal.addEventListener('click', function (e) {
                 if (e.target === modal) closeModal();
             });
+            document.addEventListener('keydown', function (e) {
+                if (e.key === 'Escape' && modal.classList.contains('open')) closeModal();
+            });
+        })();
+
+        // 右上角「下载」：每次点击实时查询内测资格；已通过则直接经 CDN 下载最新安卓安装包
+        (function () {
+            const navBtn = document.getElementById('navDownload');
+            const modal = document.getElementById('dlModal');
+            const closeBtn = document.getElementById('dlModalClose');
+            const titleEl = document.getElementById('dlTitle');
+            const descEl = document.getElementById('dlDesc');
+            const form = document.getElementById('dlEmailForm');
+            const emailInput = document.getElementById('dlEmail');
+            const actions = document.getElementById('dlActions');
+            const fallbackEl = document.getElementById('dlFallback');
+            const applyBtn = document.getElementById('dlApplyBtn');
+            const retryBtn = document.getElementById('dlRetryBtn');
+            const changeBtn = document.getElementById('dlChangeEmail');
+            const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+            const STORAGE_KEY = 'nb_landing_email';
+            let currentEmail = '';
+            let busy = false;
+
+            function getSavedEmail() {
+                try { return (localStorage.getItem(STORAGE_KEY) || '').trim().toLowerCase(); } catch (e) { return ''; }
+            }
+            function saveEmail(email) {
+                try { localStorage.setItem(STORAGE_KEY, email); } catch (e) {}
+            }
+            function openModal() {
+                modal.classList.add('open');
+                modal.setAttribute('aria-hidden', 'false');
+            }
+            function closeModal() {
+                modal.classList.remove('open');
+                modal.setAttribute('aria-hidden', 'true');
+            }
+            function resetActions() {
+                fallbackEl.style.display = 'none';
+                fallbackEl.removeAttribute('href');
+                applyBtn.style.display = 'none';
+                retryBtn.style.display = 'none';
+                changeBtn.style.display = 'none';
+            }
+            function setState(opts) {
+                titleEl.className = 'dl-modal-title' + (opts.kind ? ' ' + opts.kind : '');
+                titleEl.textContent = opts.title;
+                descEl.textContent = opts.desc || '';
+                form.classList.toggle('show', !!opts.showForm);
+                actions.classList.toggle('show', !!opts.showActions);
+                if (opts.showForm) emailInput.value = opts.email || '';
+            }
+            function showForm(email, tip) {
+                resetActions();
+                setState({
+                    title: '下载 NEXTBOT 手机安装包',
+                    desc: tip || '请输入您预约内测时填写的邮箱，验证内测资格后即可下载。',
+                    showForm: true,
+                    showActions: false,
+                    email: email || ''
+                });
+                openModal();
+                setTimeout(function () { try { emailInput.focus(); } catch (e) {} }, 60);
+            }
+            function startDownload(url) {
+                // 隐藏 <a> 触发浏览器下载：CDN 返回 application/vnd.android.package-archive
+                let fileName = 'NEXTBOT.apk';
+                try {
+                    const fromUrl = decodeURIComponent(new URL(url).pathname.split('/').pop() || '');
+                    if (fromUrl) fileName = fromUrl;
+                } catch (e) {}
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = fileName;
+                a.rel = 'noopener';
+                a.style.display = 'none';
+                document.body.appendChild(a);
+                a.click();
+                setTimeout(function () { a.remove(); }, 1000);
+                return fileName;
+            }
+            function showApproved(url) {
+                resetActions();
+                setState({
+                    kind: 'ok',
+                    title: '✓ 已通过内测，开始下载',
+                    desc: '安装包正在浏览器中下载，下载完成后打开即可安装。',
+                    showForm: false,
+                    showActions: true
+                });
+                const fileName = startDownload(url);
+                fallbackEl.href = url;
+                fallbackEl.setAttribute('download', fileName);
+                fallbackEl.style.display = 'inline-flex';
+                openModal();
+            }
+            function showPending(email) {
+                resetActions();
+                setState({
+                    title: '内测资格审核中',
+                    desc: '邮箱 ' + email + ' 的内测申请正在审核中，管理员通过后再点击「下载」即可获取安装包。',
+                    showForm: false,
+                    showActions: true
+                });
+                changeBtn.style.display = 'inline-flex';
+                openModal();
+            }
+            function showNone(email) {
+                resetActions();
+                setState({
+                    kind: 'bad',
+                    title: '暂无内测资格',
+                    desc: '邮箱 ' + email + ' 尚未通过内测申请，暂时无法下载安装包。您可以先提交内测申请，管理员通过后再点击「下载」。',
+                    showForm: false,
+                    showActions: true
+                });
+                applyBtn.textContent = '申请内测';
+                applyBtn.style.display = 'inline-flex';
+                changeBtn.style.display = 'inline-flex';
+                openModal();
+            }
+            function showRejected(email) {
+                resetActions();
+                setState({
+                    kind: 'bad',
+                    title: '内测申请未通过',
+                    desc: '很遗憾，邮箱 ' + email + ' 的本次内测申请未通过。您可以重新提交申请，或联系管理员。',
+                    showForm: false,
+                    showActions: true
+                });
+                applyBtn.textContent = '重新申请';
+                applyBtn.style.display = 'inline-flex';
+                changeBtn.style.display = 'inline-flex';
+                openModal();
+            }
+            function showError(msg) {
+                resetActions();
+                setState({
+                    kind: 'bad',
+                    title: '查询失败',
+                    desc: msg || '网络异常，请稍后重试。',
+                    showForm: false,
+                    showActions: true
+                });
+                retryBtn.style.display = 'inline-flex';
+                changeBtn.style.display = 'inline-flex';
+                openModal();
+            }
+            function showChecking() {
+                resetActions();
+                setState({
+                    title: '正在校验内测资格…',
+                    desc: '请稍候',
+                    showForm: false,
+                    showActions: false
+                });
+                openModal();
+            }
+
+            async function checkStatus(email) {
+                currentEmail = email;
+                saveEmail(email);
+                busy = true;
+                showChecking();
+                try {
+                    const res = await fetch('/accounts/beta/status?email=' + encodeURIComponent(email), { cache: 'no-store' });
+                    const data = await res.json().catch(function () { return null; });
+                    if (!res.ok || !data || data.ok !== true) {
+                        showError((data && data.message) || '查询失败，请稍后重试。');
+                        return;
+                    }
+                    if (data.status === 'approved') {
+                        if (data.downloadUrl) showApproved(data.downloadUrl);
+                        else showError('安装包暂未就绪，请稍后重试。');
+                    } else if (data.status === 'pending') {
+                        showPending(email);
+                    } else if (data.status === 'rejected') {
+                        showRejected(email);
+                    } else {
+                        showNone(email);
+                    }
+                } catch (e) {
+                    showError('网络异常，请稍后重试。');
+                } finally {
+                    busy = false;
+                }
+            }
+
+            async function applyBeta() {
+                const email = currentEmail || (emailInput.value.trim().toLowerCase());
+                if (!EMAIL_RE.test(email)) {
+                    showForm(email, '请先输入有效的邮箱地址。');
+                    return;
+                }
+                saveEmail(email);
+                applyBtn.disabled = true;
+                const original = applyBtn.textContent;
+                applyBtn.textContent = '提交中…';
+                try {
+                    const res = await fetch('/accounts/beta/apply', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ email: email })
+                    });
+                    const data = await res.json().catch(function () { return null; });
+                    if (!res.ok || !data || data.ok !== true) {
+                        showError((data && data.message) || '申请失败，请稍后重试。');
+                        return;
+                    }
+                    if (data.status === 'approved') {
+                        await checkStatus(email);
+                    } else {
+                        showPending(email);
+                    }
+                } catch (e) {
+                    showError('网络异常，请稍后重试。');
+                } finally {
+                    applyBtn.disabled = false;
+                    applyBtn.textContent = original;
+                }
+            }
+
+            navBtn.addEventListener('click', function () {
+                if (busy) return;
+                const saved = getSavedEmail();
+                if (saved) checkStatus(saved);
+                else showForm('');
+            });
+
+            form.addEventListener('submit', function (e) {
+                e.preventDefault();
+                if (busy) return;
+                const email = emailInput.value.trim().toLowerCase();
+                if (!EMAIL_RE.test(email)) {
+                    setState({
+                        title: '下载 NEXTBOT 手机安装包',
+                        desc: '请输入有效的邮箱地址。',
+                        showForm: true,
+                        showActions: false,
+                        email: emailInput.value
+                    });
+                    return;
+                }
+                checkStatus(email);
+            });
+
+            applyBtn.addEventListener('click', applyBeta);
+            retryBtn.addEventListener('click', function () { if (currentEmail) checkStatus(currentEmail); });
+            changeBtn.addEventListener('click', function () { showForm(currentEmail, '输入另一个内测申请邮箱查询资格。'); });
+            closeBtn.addEventListener('click', closeModal);
+            modal.addEventListener('click', function (e) { if (e.target === modal) closeModal(); });
             document.addEventListener('keydown', function (e) {
                 if (e.key === 'Escape' && modal.classList.contains('open')) closeModal();
             });

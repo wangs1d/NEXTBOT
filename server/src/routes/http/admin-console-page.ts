@@ -388,7 +388,7 @@ export function renderAdminConsolePage(): string {
 
   <section class="tab" id="tab-users">
     <h1>用户</h1>
-    <div class="sub">注册数据 · 搜索 · 在线状态（WS 在线或手机后台心跳有效） · 禁用/恢复（禁用后该用户无法继续对话）</div>
+    <div class="sub">注册数据 · 搜索 · 在线状态（App/桌面端 WS 连接在线） · 禁用/恢复（禁用后该用户无法继续对话）</div>
     <div class="toolbar">
       <input type="search" id="userKw" placeholder="搜索显示名 / 身份 ID / 邮箱">
       <select id="userStatusSel">

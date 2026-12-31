@@ -2,6 +2,7 @@ package com.example.private_ai_app
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -41,7 +42,36 @@ class ApkInstallPlugin(private val context: Context) : MethodChannel.MethodCallH
                 // 的 variants 里挑对应 ABI 的下载包与补丁，避免下到含两套 so 的 fat 包。
                 result.success(Build.SUPPORTED_ABIS.firstOrNull().orEmpty())
             }
+            "has_install_permission" -> {
+                // 是否已授予「安装未知应用」：用户从系统设置页返回后，Dart 侧
+                // 靠它判断是否已勾选授权，勾了就直接自动校验并拉起安装器。
+                result.success(canInstallPackages())
+            }
+            "installed_version" -> {
+                // 当前已安装包版本号：系统安装器返回后据此判断是否真的装成了
+                // 目标版本（装成 → 安装完成；取消 → 回到可重新安装）。
+                result.success(installedVersion())
+            }
             else -> result.notImplemented()
+        }
+    }
+
+    private fun canInstallPackages(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+            context.packageManager.canRequestPackageInstalls()
+
+    private fun installedVersion(): String {
+        return try {
+            val pm = context.packageManager
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(context.packageName, 0)
+            }
+            info.versionName.orEmpty()
+        } catch (e: Exception) {
+            ""
         }
     }
 
@@ -58,7 +88,7 @@ class ApkInstallPlugin(private val context: Context) : MethodChannel.MethodCallH
                 return
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                !context.packageManager.canRequestPackageInstalls()
+                !canInstallPackages()
             ) {
                 // 跳本应用的「安装未知应用」授权页；用户授权返回后由 Dart 重试
                 val settings = Intent(

@@ -69,13 +69,16 @@ class _RangeAbortedException implements Exception {
 enum ClientUpdatePhase {
   idle,
   downloading,
-  /// 正在扫描旧包/合成完整安装包（安卓块级差分路径）
+  /// 正在扫描旧包/合成完整安装包并校验（安卓块级差分 / 全量包 sha256 校验）。
+  /// [ClientUpdateFlowController.progress] 在此阶段返回真实校验进度 0~1。
   applying,
   downloaded,
   /// 安卓：APK 已下好/合成好，但缺「安装未知应用」权限，已跳系统设置页。
-  /// 用户授权返回后从这个态直接续装（重新拉起安装器），绝不重新下载。
+  /// 等待期间无按钮：用户授权返回后自动校验安装包并续装，绝不重新下载。
   awaitingPermission,
   launching,
+  /// 安卓：系统安装器已装成目标版本（回到应用后发现版本号已是新版）
+  completed,
   failed,
 }
 
@@ -118,14 +121,67 @@ class ClientUpdateFlowController extends ChangeNotifier {
   bool _cancelRequested = false;
   DateTime _lastNotify = DateTime.fromMillisecondsSinceEpoch(0);
 
+  /// 当前流程是否走块级差量（UI 文案「差量更新」/「下载安装包」）
+  bool _delta = false;
+
+  /// 差量分析阶段（拉 blockmap + 扫描本机旧包）：无字节进度，UI 走不定格动效
+  bool _preparing = false;
+
+  /// applying 阶段的真实进度 0~1（组装 0~0.7 + 整包 sha256 校验 0.7~1.0）
+  double? _applyingProgress;
+
+  /// 附加提示（如「安装未完成」）；进入正常阶段时清空
+  String? _hint;
+
+  /// 权限页返回后的自动续装防重入
+  bool _handlingResume = false;
+  bool _installRequested = false;
+  Timer? _permissionPollTimer;
+
   ClientUpdatePhase get phase => _phase;
   int get received => _received;
   int? get total => _total;
   String? get error => _error;
 
-  /// 0.0~1.0；total 未知（chunked）时为 null
-  double? get progress =>
-      _total == null || _total == 0 ? null : _received / _total!;
+  /// 当前版本（展示「已更新到 vX」用）
+  String get version => _version;
+
+  /// 附加提示（可空）
+  String? get hint => _hint;
+
+  /// 是否块级差量路径
+  bool get isDelta => _delta;
+
+  /// 是否处于差量分析（无字节进度）
+  bool get isPreparing => _preparing;
+
+  /// UI 是否按安卓形态展示（单测注入 debugForceAndroidDelta 后在桌面上也走安卓 UI）
+  bool get usesAndroidUi => isAndroidUpdateUi();
+
+  /// 当前阶段进度 0.0~1.0：
+  /// - downloading：真实字节进度（差量分析阶段 / total 未知时为 null → 不定格动画）
+  /// - applying：组装 + 校验的真实进度
+  /// - downloaded / completed：1.0
+  /// - launching / awaitingPermission：null（由 UI 走不定格动效）
+  double? get progress {
+    switch (_phase) {
+      case ClientUpdatePhase.downloading:
+        if (_preparing || _total == null || _total! <= 0) return null;
+        return (_received / _total!).clamp(0.0, 1.0);
+      case ClientUpdatePhase.applying:
+        return (_applyingProgress ?? 0.0).clamp(0.0, 1.0);
+      case ClientUpdatePhase.downloaded:
+      case ClientUpdatePhase.completed:
+        return 1.0;
+      default:
+        return null;
+    }
+  }
+
+  /// 等待授权/安装期间禁止关闭弹窗（避免授权页返回后没有宿主接收自动续装）
+  bool get blocksDismissal =>
+      _phase == ClientUpdatePhase.awaitingPermission ||
+      _phase == ClientUpdatePhase.launching;
 
   /// 安卓路径判定（单测注入 [debugForceAndroidDelta] 后可在桌面上跑差量链路）
   bool get _android => Platform.isAndroid || debugForceAndroidDelta;
@@ -165,17 +221,24 @@ class ClientUpdateFlowController extends ChangeNotifier {
     }
     _cancelRequested = false;
     _error = null;
+    _hint = null;
     _received = 0;
     _total = null;
+    _delta = false;
+    _preparing = false;
+    _applyingProgress = null;
+    _installRequested = false;
     _phase = ClientUpdatePhase.downloading;
     _notifyNow();
     try {
       _resolvedDirPath = (await _resolveUpdateDir()).path;
       // 块级差量优先：拿不到 blockmap/旧包/合成校验失败都回落全量
       _installerPath = await _tryBlockmap() ?? await _downloadFull();
+      _preparing = false;
       _phase = ClientUpdatePhase.downloaded;
       _notifyNow();
     } catch (e) {
+      _preparing = false;
       if (_cancelRequested) {
         _phase = ClientUpdatePhase.idle;
         _notifyNow();
@@ -205,24 +268,33 @@ class ClientUpdateFlowController extends ChangeNotifier {
     _phase = ClientUpdatePhase.idle;
     _received = 0;
     _total = null;
+    _delta = false;
+    _preparing = false;
+    _applyingProgress = null;
+    _hint = null;
     _notifyNow();
   }
 
   /// 「重启完成更新」（Windows）/「安装新版本」（Android）：
   /// - Windows：写 cmd → 静默覆盖安装 → 拉起新版 → 本应用退出；
   /// - Android：把已下载 APK 交系统安装器（FileProvider content:// URI），
-  ///   本应用不退出——用户可取消安装返回后再点一次。
+  ///   随后进入 launching 等待系统安装结果（返回后 [handleAppResumed] 判定
+  ///   装成 → completed；取消 → downloaded 可重装）。
   Future<void> restartToUpdate() async {
     final String? installer = _installerPath;
-    // awaitingPermission：用户从系统设置页授权返回后点「继续安装」，APK 已在
-    // 本地，直接重走安装器；不再经过 begin()，所以绝不重新下载补丁/全量包。
+    // awaitingPermission：用户授权返回后自动续装走这里，APK 已在本地，
+    // 绝不重新下载补丁/全量包。
     if (installer == null ||
         (_phase != ClientUpdatePhase.downloaded &&
             _phase != ClientUpdatePhase.awaitingPermission)) {
       return;
     }
-    if (Platform.isAndroid || debugForceAndroidDelta) {
-      await _installAndroidApk(installer);
+    if (_android) {
+      // 授权返回后的续装要先过「校验安装包」阶段（真实 sha256 校验，带进度）
+      await _installAndroidApk(
+        installer,
+        verifyFirst: _phase == ClientUpdatePhase.awaitingPermission,
+      );
       return;
     }
     if (!Platform.isWindows) return;
@@ -252,33 +324,144 @@ class ClientUpdateFlowController extends ChangeNotifier {
     }
   }
 
-  /// 安卓拉起系统安装器。未授予「安装未知应用」时插件会跳系统设置页并回
-  /// need_permission——这里转成可见错误 + 重试按钮，用户授权返回后可直接再点。
-  Future<void> _installAndroidApk(String installer) async {
-    _phase = ClientUpdatePhase.launching;
-    _notifyNow();
-    final AndroidApkInstallResult result =
-        await AndroidApkInstaller.install(installer);
-    switch (result) {
-      case AndroidApkInstallResult.started:
-        // 安装器接管后本应用可能被覆盖；回到已下载态，取消安装返回时还能再点
-        _phase = ClientUpdatePhase.downloaded;
-        _error = null;
-      case AndroidApkInstallResult.needPermission:
-        // 关键修复：APK 已在 _installerPath，只差权限。进入「待授权」态，
-        // 界面给「授权完成，继续安装」按钮 → restartToUpdate 直接续装。
-        // 旧实现走 _fail→failed，按钮绑 begin()→重新下载 30MB 补丁，是 bug。
-        _phase = ClientUpdatePhase.awaitingPermission;
-        _error = "请在系统设置里允许「安装未知应用」，完成后点继续安装";
-      case AndroidApkInstallResult.failed:
-        _fail("无法启动安装器，请重试");
+  /// 应用回到前台（系统设置授权页 / 系统安装器返回）时由 UI 生命周期回调触发：
+  /// - awaitingPermission：查询权限，已勾选 → 自动校验安装包并拉起安装器；
+  /// - launching：查询已安装版本，已是目标版本 → completed；否则视为取消安装，
+  ///   回到 downloaded 供再次安装（不重新下载）。
+  Future<void> handleAppResumed() async {
+    if (!_android || _handlingResume) return;
+    _handlingResume = true;
+    try {
+      if (_phase == ClientUpdatePhase.awaitingPermission) {
+        final bool granted = await AndroidApkInstaller.hasInstallPermission();
+        if (granted && _phase == ClientUpdatePhase.awaitingPermission) {
+          _permissionPollTimer?.cancel();
+          final String? installer = _installerPath;
+          if (installer != null) {
+            await _installAndroidApk(installer, verifyFirst: true);
+          }
+        }
+      } else if (_phase == ClientUpdatePhase.launching) {
+        final String? installed = await AndroidApkInstaller.installedVersion();
+        if (_phase != ClientUpdatePhase.launching) return;
+        if (installed != null &&
+            installed.isNotEmpty &&
+            compareVersions(installed, _version) >= 0) {
+          _clearPendingInstallMarker();
+          _hint = null;
+          _phase = ClientUpdatePhase.completed;
+          _notifyNow();
+        } else {
+          // 从系统安装界面返回但未装成（用户取消/安装失败）：可再次安装
+          _hint = "安装未完成，可重新安装";
+          _phase = ClientUpdatePhase.downloaded;
+          _notifyNow();
+        }
+      }
+    } finally {
+      _handlingResume = false;
     }
+  }
+
+  /// 安卓拉起系统安装器。未授予「安装未知应用」时插件会跳系统设置页并回
+  /// need_permission——进入 awaitingPermission 静默等待，UI 不出现按钮：
+  /// 应用回到前台（或轮询发现权限已开）即自动继续。
+  Future<void> _installAndroidApk(
+    String installer, {
+    bool verifyFirst = false,
+  }) async {
+    if (_installRequested) return;
+    _installRequested = true;
+    try {
+      if (verifyFirst) {
+        final bool ok = await _verifyInstallerFile(installer);
+        if (!ok) {
+          _fail("安装包校验失败，请重新下载");
+          return;
+        }
+      }
+      _permissionPollTimer?.cancel();
+      _phase = ClientUpdatePhase.launching;
+      _error = null;
+      _hint = null;
+      _notifyNow();
+      final AndroidApkInstallResult result =
+          await AndroidApkInstaller.install(installer);
+      switch (result) {
+        case AndroidApkInstallResult.started:
+          // 标记「待安装完成」：应用若被系统安装替换重启，下次启动核对版本后
+          // 弹出「安装完成」；当前进程留在 launching，等系统安装器返回再判定。
+          _writePendingInstallMarker();
+          _phase = ClientUpdatePhase.launching;
+          _notifyNow();
+        case AndroidApkInstallResult.needPermission:
+          _phase = ClientUpdatePhase.awaitingPermission;
+          _error = "请在系统设置中开启「允许安装未知应用」";
+          _notifyNow();
+          _startPermissionWatcher();
+        case AndroidApkInstallResult.failed:
+          _fail("无法启动安装器，请重试");
+      }
+    } finally {
+      _installRequested = false;
+    }
+  }
+
+  /// 授权返回后的「校验安装包」：文件存在性 + 大小 + 整包 sha256（带进度）。
+  /// 校验期间 phase=applying，progress 走真实进度，UI 展示校验动画。
+  Future<bool> _verifyInstallerFile(String installer) async {
+    final File file = File(installer);
+    if (!file.existsSync() || file.lengthSync() == 0) return false;
+    _phase = ClientUpdatePhase.applying;
+    _applyingProgress = 0;
     _notifyNow();
+    if (_fullSha256.isEmpty) {
+      _applyingProgress = 1;
+      _notifyNow();
+      return true;
+    }
+    final String actual = await _sha256FileWithProgress(file, (double p) {
+      _applyingProgress = p;
+      _notifyThrottled();
+    });
+    _applyingProgress = 1;
+    _notifyNow();
+    return actual == _fullSha256;
+  }
+
+  /// 等待授权期间轮询权限（部分机型从设置页返回不一定掉 onResume，轮询兜底）
+  void _startPermissionWatcher() {
+    _permissionPollTimer?.cancel();
+    _permissionPollTimer = Timer.periodic(
+      const Duration(milliseconds: 600),
+      (_) async {
+        if (_phase != ClientUpdatePhase.awaitingPermission) {
+          _permissionPollTimer?.cancel();
+          return;
+        }
+        if (_handlingResume) return;
+        _handlingResume = true;
+        try {
+          final bool granted = await AndroidApkInstaller.hasInstallPermission();
+          if (granted && _phase == ClientUpdatePhase.awaitingPermission) {
+            _permissionPollTimer?.cancel();
+            final String? installer = _installerPath;
+            if (installer != null) {
+              await _installAndroidApk(installer, verifyFirst: true);
+            }
+          }
+        } finally {
+          _handlingResume = false;
+        }
+      },
+    );
   }
 
   @override
   void dispose() {
     _cancelRequested = true;
+    _permissionPollTimer?.cancel();
+    _permissionPollTimer = null;
     _bodySub?.cancel();
     _closeSink();
     super.dispose();
@@ -320,6 +503,14 @@ class ClientUpdateFlowController extends ChangeNotifier {
     final Directory dir = _updateDir..createSync(recursive: true);
     final String sep = Platform.pathSeparator;
 
+    // 进入差量准备阶段：拉 blockmap + 扫描旧包（无字节进度 → UI 不定格动效）
+    _delta = true;
+    _preparing = true;
+    _received = 0;
+    _total = null;
+    _applyingProgress = null;
+    _notifyNow();
+
     // 基线：优先系统里的已安装包本体（与安装时逐字节一致）；读不到路径时
     // 退回上一轮应用内更新留存的 NEXTBOT-<当前版本>.apk
     File? base;
@@ -335,7 +526,11 @@ class ClientUpdateFlowController extends ChangeNotifier {
         if (f.existsSync() && f.lengthSync() >= kBlockmapCdcMinSize) base = f;
       } catch (_) {}
     }
-    if (base == null) return null;
+    if (base == null) {
+      _delta = false;
+      _preparing = false;
+      return null;
+    }
 
     final File blockmapFile =
         File("${dir.path}${sep}NEXTBOT-$_version.blockmap");
@@ -345,14 +540,14 @@ class ClientUpdateFlowController extends ChangeNotifier {
     IOSink? sink;
     RandomAccessFile? baseRaf;
     try {
+      // blockmap 仅 ~200KB 的索引文件，不占主进度条（避免 0.2MB/0.2MB 闪一下）
       await _downloadTo(
         blockmapFile,
         blockmap.url,
         expectedSize: blockmap.size,
         expectedSha: blockmap.sha256,
+        reportProgress: false,
       );
-      _phase = ClientUpdatePhase.applying;
-      _notifyNow();
       final BlockmapPlan plan = await ApkBlockmapPatcher.plan(
         base: base,
         blockmap: blockmapFile,
@@ -399,6 +594,9 @@ class ClientUpdateFlowController extends ChangeNotifier {
       pending.sort((_BlockmapPartTask a, _BlockmapPartTask b) =>
           b.length.compareTo(a.length)); // 大段先下，4 路负载更均衡
 
+      // 分析完成：切到真实字节进度（只统计需下载的差异字节）
+      _preparing = false;
+      _phase = ClientUpdatePhase.downloading;
       _received = preloaded;
       _total = plan.downloadBytes;
       _notifyNow();
@@ -442,6 +640,20 @@ class ClientUpdateFlowController extends ChangeNotifier {
         }
       }
 
+      // 拼装 + 整包校验：真实进度 0~1（组装占 0~0.7，sha256 校验占 0.7~1.0）
+      _phase = ClientUpdatePhase.applying;
+      _applyingProgress = 0;
+      _notifyNow();
+      final int targetSize = plan.targetSize > 0 ? plan.targetSize : 1;
+      int assembledBytes = 0;
+      void reportAssemble(int n) {
+        assembledBytes += n;
+        final double frac =
+            (assembledBytes / targetSize).clamp(0.0, 1.0).toDouble();
+        _applyingProgress = frac * 0.7;
+        _notifyThrottled();
+      }
+
       // 拼装：copy 段从旧包读，download 段按目标偏移顺序读对应 part 文件
       baseRaf = base.openSync();
       sink = target.openWrite();
@@ -461,6 +673,7 @@ class ClientUpdateFlowController extends ChangeNotifier {
               throw const BlockmapException("读取旧安装包失败");
             }
             sink.add(n == want ? chunk : Uint8List.sublistView(chunk, 0, n));
+            reportAssemble(n);
             remaining -= n;
           }
         } else {
@@ -478,6 +691,7 @@ class ClientUpdateFlowController extends ChangeNotifier {
             await for (final List<int> chunk in task.file.openRead()) {
               if (_cancelRequested) throw const _CancelledUpdateException();
               sink.add(chunk);
+              reportAssemble(chunk.length);
             }
             written += task.length;
             cursor += 1;
@@ -496,7 +710,15 @@ class ClientUpdateFlowController extends ChangeNotifier {
       baseRaf.closeSync();
       baseRaf = null;
 
-      final String actual = await ApkBlockmapPatcher.sha256OfFile(target);
+      // 整包校验：sha256 在独立 isolate 里边算边回报进度（0.7 → 1.0）
+      _applyingProgress = 0.7;
+      _notifyNow();
+      final String actual = await _sha256FileWithProgress(target, (double p) {
+        _applyingProgress = 0.7 + 0.3 * p;
+        _notifyThrottled();
+      });
+      _applyingProgress = 1.0;
+      _notifyNow();
       final String expected =
           _fullSha256.isNotEmpty ? _fullSha256 : plan.targetSha256;
       if (expected.isNotEmpty && actual != expected) {
@@ -526,6 +748,11 @@ class ClientUpdateFlowController extends ChangeNotifier {
       if (!cancelled) _deleteBlockmapParts(partFiles);
       if (cancelled) rethrow;
       debugPrint("[update-flow] blockmap failed, fallback to full: $e");
+      _delta = false;
+      _preparing = false;
+      _applyingProgress = null;
+      _received = 0;
+      _total = null;
       _phase = ClientUpdatePhase.downloading;
       _notifyNow();
       return null;
@@ -679,6 +906,7 @@ class ClientUpdateFlowController extends ChangeNotifier {
       _downloadUrl,
       expectedSha: _fullSha256.isEmpty ? null : _fullSha256,
       useHeadForSize: true,
+      mainPackage: true,
     );
     _purgeOtherInstallers(dir, keepName: name);
     return finalFile.path;
@@ -687,12 +915,16 @@ class ClientUpdateFlowController extends ChangeNotifier {
   /// 通用下载：成品复用 → Range 断点续传 → 尺寸/sha256 校验 → 原子改名。
   /// [expectedSize] 已知（差量补丁）直接用；未知且 [useHeadForSize] 时先 HEAD
   /// 一次拿长度（桌面旧行为：升级失败重开应用再点不重复消耗流量）。
+  /// [reportProgress]=false 用于 blockmap 等小索引文件：不占用主进度条。
+  /// [mainPackage]=true 时在字节下完后进入 applying 阶段并回报真实校验进度。
   Future<void> _downloadTo(
     File dest,
     String url, {
     int? expectedSize,
     String? expectedSha,
     bool useHeadForSize = false,
+    bool reportProgress = true,
+    bool mainPackage = false,
   }) async {
     final File part = File("${dest.path}.part");
     int? total = expectedSize;
@@ -718,9 +950,11 @@ class ClientUpdateFlowController extends ChangeNotifier {
         resumeFrom = 0;
       }
     }
-    _received = resumeFrom;
-    _total = total;
-    _notifyNow();
+    if (reportProgress) {
+      _received = resumeFrom;
+      _total = total;
+      _notifyNow();
+    }
 
     final http.Request request = http.Request("GET", Uri.parse(url));
     if (resumeFrom > 0) request.headers["range"] = "bytes=$resumeFrom-";
@@ -734,7 +968,7 @@ class ClientUpdateFlowController extends ChangeNotifier {
     } else if (res.statusCode == 200) {
       // 服务端不支持 Range（或对象已变）：整包重来
       resumeFrom = 0;
-      _received = 0;
+      if (reportProgress) _received = 0;
       total ??= res.contentLength;
       try {
         if (part.existsSync()) part.deleteSync();
@@ -742,7 +976,7 @@ class ClientUpdateFlowController extends ChangeNotifier {
     } else {
       throw HttpException("HTTP ${res.statusCode}");
     }
-    _total = total;
+    if (reportProgress) _total = total;
 
     final IOSink sink = part.openWrite(
       mode: append ? FileMode.append : FileMode.write,
@@ -753,8 +987,10 @@ class ClientUpdateFlowController extends ChangeNotifier {
     _bodySub = res.stream.listen(
       (List<int> chunk) {
         sink.add(chunk);
-        _received += chunk.length;
-        _notifyThrottled();
+        if (reportProgress) {
+          _received += chunk.length;
+          _notifyThrottled();
+        }
       },
       onDone: () {
         if (!done.isCompleted) done.complete();
@@ -778,7 +1014,29 @@ class ClientUpdateFlowController extends ChangeNotifier {
     if (total != null && actual != total) {
       throw HttpException("下载不完整：$actual/$total");
     }
-    if (expectedSha != null && await _fileSha256(part) != expectedSha) {
+    if (mainPackage) {
+      // 进入「校验安装包」阶段：sha256 边算边回报进度，UI 进度条平滑走满
+      _phase = ClientUpdatePhase.applying;
+      _applyingProgress = 0;
+      _notifyNow();
+      if (expectedSha != null) {
+        final String digest = await _sha256FileWithProgress(part, (double p) {
+          _applyingProgress = p;
+          _notifyThrottled();
+        });
+        _applyingProgress = 1;
+        _notifyNow();
+        if (digest != expectedSha) {
+          try {
+            part.deleteSync();
+          } catch (_) {}
+          throw HttpException("下载内容校验失败");
+        }
+      } else {
+        _applyingProgress = 1;
+        _notifyNow();
+      }
+    } else if (expectedSha != null && await _fileSha256(part) != expectedSha) {
       try {
         part.deleteSync();
       } catch (_) {}
@@ -814,6 +1072,37 @@ class ClientUpdateFlowController extends ChangeNotifier {
     );
   }
 
+  /// 带进度的整包 sha256（独立 isolate 边读边回传已处理字节，主 isolate
+  /// 动画不掉帧）。UI 的「正在校验安装包 xx%」就来自这里。
+  Future<String> _sha256FileWithProgress(
+    File file,
+    void Function(double progress) onProgress,
+  ) async {
+    final int total = file.lengthSync();
+    final ReceivePort port = ReceivePort();
+    final Completer<String> done = Completer<String>();
+    final StreamSubscription<dynamic> sub = port.listen((dynamic msg) {
+      if (msg is int) {
+        if (total > 0) {
+          onProgress((msg / total).clamp(0.0, 1.0).toDouble());
+        }
+      } else if (msg is String && !done.isCompleted) {
+        done.complete(msg);
+      }
+    });
+    final Isolate iso = await Isolate.spawn<_HashFileJob>(
+      _hashFileIsolate,
+      _HashFileJob(port.sendPort, file.path),
+    );
+    try {
+      return await done.future;
+    } finally {
+      await sub.cancel();
+      port.close();
+      iso.kill(priority: Isolate.immediate);
+    }
+  }
+
   Future<void> _closeSink() async {
     final IOSink? sink = _sink;
     _sink = null;
@@ -838,6 +1127,51 @@ class ClientUpdateFlowController extends ChangeNotifier {
         }
       }
     } catch (_) {}
+  }
+
+  /// 「待安装完成」标记：拉起系统安装器前写入目标版本号；应用被系统安装
+  /// 替换并重启后，启动时 [consumePendingInstallCompletion] 核对版本 → 弹
+  /// 「安装完成」。没装成（取消安装）则标记保留，下次启动仍不满足版本条件。
+  static const String kPendingInstallMarkerName = "pending_install.txt";
+
+  void _writePendingInstallMarker() {
+    try {
+      final Directory dir = _updateDir..createSync(recursive: true);
+      File("${dir.path}${Platform.pathSeparator}$kPendingInstallMarkerName")
+          .writeAsStringSync(_version, flush: true);
+    } catch (_) {}
+  }
+
+  void _clearPendingInstallMarker() {
+    try {
+      final File f = File(
+        "${_updateDir.path}${Platform.pathSeparator}$kPendingInstallMarkerName",
+      );
+      if (f.existsSync()) f.deleteSync();
+    } catch (_) {}
+  }
+
+  /// 预览/组件测试注入任意状态（不改真实下载逻辑）
+  @visibleForTesting
+  void debugSetState({
+    required ClientUpdatePhase phase,
+    int received = 0,
+    int? total,
+    double? applyingProgress,
+    bool delta = false,
+    bool preparing = false,
+    String? error,
+    String? hint,
+  }) {
+    _phase = phase;
+    _received = received;
+    _total = total;
+    _applyingProgress = applyingProgress;
+    _delta = delta;
+    _preparing = preparing;
+    _error = error;
+    _hint = hint;
+    _notifyNow();
   }
 
   /// 进度回调高频，节流到 ~100ms 一次；起止两态强制即时刷
@@ -878,6 +1212,69 @@ class _CancelledUpdateException implements Exception {
   const _CancelledUpdateException();
 }
 
+class _HashFileJob {
+  const _HashFileJob(this.send, this.path);
+  final SendPort send;
+  final String path;
+}
+
+/// 独立 isolate：分块读文件算 sha256，按已读字节回报进度（每 ~1MB 一次）
+Future<void> _hashFileIsolate(_HashFileJob job) async {
+  final File f = File(job.path);
+  final int total = f.lengthSync();
+  int done = 0;
+  int lastSent = 0;
+  final Stream<List<int>> source = f.openRead().transform(
+        StreamTransformer<List<int>, List<int>>.fromHandlers(
+          handleData: (List<int> chunk, EventSink<List<int>> sink) {
+            done += chunk.length;
+            if (done - lastSent >= (1 << 20) || done >= total) {
+              lastSent = done;
+              job.send.send(done);
+            }
+            sink.add(chunk);
+          },
+        ),
+      );
+  final Digest digest = await sha256.bind(source).first;
+  Isolate.exit(job.send, digest.toString());
+}
+
+/// 启动时消费「安装完成」标记：若当前已安装版本 >= 待安装目标版本，清标记并
+/// 返回目标版本号（供启动弹「安装完成」动效）；否则返回 null。
+Future<String?> consumePendingInstallCompletion() async {
+  try {
+    Directory dir;
+    if (Platform.isAndroid) {
+      final Directory base = await getApplicationSupportDirectory();
+      dir = Directory("${base.path}${Platform.pathSeparator}update");
+    } else {
+      dir = resolveUpdateDirectory();
+    }
+    final File marker = File(
+      "${dir.path}${Platform.pathSeparator}${ClientUpdateFlowController.kPendingInstallMarkerName}",
+    );
+    if (!marker.existsSync()) return null;
+    final String target = marker.readAsStringSync().trim();
+    if (target.isEmpty) {
+      try {
+        marker.deleteSync();
+      } catch (_) {}
+      return null;
+    }
+    final String local = (await PackageInfo.fromPlatform()).version;
+    if (compareVersions(local, target) >= 0) {
+      try {
+        marker.deleteSync();
+      } catch (_) {}
+      return target;
+    }
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
 /// 更新包暂存目录：%LOCALAPPDATA%\Nextbot\update（按用户装、免 UAC 可写）
 Directory resolveUpdateDirectory() {
   final String? localAppData = Platform.environment["LOCALAPPDATA"];
@@ -908,6 +1305,10 @@ Directory? debugUpdateStorageDirOverride;
 /// 测试注入点：单测跑在桌面上，置真后按安卓块级差分路径走（扫描旧包 + Range 合成）
 @visibleForTesting
 bool debugForceAndroidDelta = false;
+
+/// 当前是否按安卓形态展示更新 UI（升级弹窗/流程面板/胶囊共用；预览与单测
+/// 在桌面上通过 [debugForceAndroidDelta] 注入安卓形态）
+bool isAndroidUpdateUi() => Platform.isAndroid || debugForceAndroidDelta;
 
 /// 取（或建）当前版本对应的共享下载流。同版本重复调用幂等返回同一实例；
 /// 版本/地址变了才换新流（旧流取消收尾）。[manifest] 提供差量补丁与全量包

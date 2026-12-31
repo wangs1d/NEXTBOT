@@ -19,6 +19,25 @@ enum WsEventRoute {
   both,
 }
 
+/// 允许展示给用户的 `error.event` 错误码白名单（2026-12-30）。
+///
+/// 其余 BAD_* / INVALID_* / *_JOB_UNKNOWN / UNKNOWN_EVENT / VALIDATION_ERROR
+/// 等属内部协议校验或桥接噪声，不是用户可行动的故障：过去手机端将其当成
+/// 对话错误弹出（如「jobId 与当前连接不匹配或已过期: UUID」），还会重置
+/// 正在进行的轮次状态。服务端已在统一出口拦截，这里是客户端双端兜底。
+const Set<String> kUserVisibleWsErrorCodes = <String>{
+  "FORBIDDEN",
+  "SESSION_REQUIRED",
+  "TOKEN_INVALID",
+  "AUTH_INVALID",
+  "IDENTITY_REQUIRED",
+  "PHONE_CALL_FAILED",
+  "CHAT_HANDLER_ERROR",
+  "CHAT_MESSAGE_EDIT_FAILED",
+};
+
+bool isUserVisibleWsError(String code) => kUserVisibleWsErrorCodes.contains(code);
+
 /// 各模块 owned 事件类型的唯一目录（单一事实源）。
 ///
 /// 以前模块的 `subscribe(types: {...})` 与归属表各写一份事件名，改一处忘一处
@@ -259,6 +278,13 @@ class WsEventRouter {
   void dispatch(Map<String, dynamic> event) {
     final String type = event["type"] as String? ?? "";
     _recordTelemetry(type);
+    if (type == "error.event") {
+      final String code = (event["payload"] as Map?)?["code"]?.toString() ?? "";
+      if (!isUserVisibleWsError(code)) {
+        debugPrint("[ws-router] ignore internal protocol error.event: $code");
+        return;
+      }
+    }
     if (stateEventTypes.contains(type)) {
       // 状态型事件保留最新值：新订阅者订阅时补投（见 [subscribe]）。
       _lastStateEvent = event;

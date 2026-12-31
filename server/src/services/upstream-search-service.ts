@@ -312,12 +312,15 @@ export class UpstreamSearchService {
       const items = await this.materializeImageResults(fresh, actorId, boundedLimit, sessionId, turn);
       if (items.length > 0) {
         rememberShownMedia(sessionId, fresh.slice(0, items.length));
-        const { items: reranked } = await rerankImagesByVlm(items, keyword);
+        const { items: reranked, dropped } = await rerankImagesByVlm(items, keyword, 3_000, { dropImpure: true });
         return {
           provider: "search-api-images",
           mediaType: "image",
           items: reranked,
-          notes: ["搜索 API 图片搜索优先（已转存 PNG）；pageUrl 保留原始来源页"],
+          notes: [
+            "搜索 API 图片搜索优先（已转存 PNG）；pageUrl 保留原始来源页",
+            ...(dropped ? [`纯照片过滤剔除 ${dropped} 张含水印/叠加内容图片`] : []),
+          ],
         };
       }
     }
@@ -433,9 +436,10 @@ export class UpstreamSearchService {
     // 记账：本批候选已交付（下一轮「再来几张」不再重复）
     rememberShownMedia(sessionId, picked);
 
-    // ③ 像素级复核：独立视觉模型只做重排，不删图；失败/超时原序返回，
-    //    保证「一定能拿到图片」不因复核链路而破功。
-    const vlm = await rerankImagesByVlm(items, effectiveWinner.query);
+    // ③ 像素级纯照片硬过滤（2026-12-29 用户唯一要求：交付照片不带水印/无叠加内容）：
+    //    复用同一批 VLM 调用，判为含水印/文字/Logo/边框/截图的候选直接剔除；
+    //    失败/超时降级原序返回，保证「一定能拿到图片」不因复核链路而破功。
+    const vlm = await rerankImagesByVlm(items, effectiveWinner.query, 3_000, { dropImpure: true });
     return {
       provider: `bing-images:${effectiveWinner.label}`,
       mediaType: "image",
@@ -444,7 +448,8 @@ export class UpstreamSearchService {
         "mediaUrl/thumbnailUrl 已转存为服务端本地 PNG；pageUrl 保留原始来源页",
         `多端点择优：${effectiveScored.length} 批候选，采用 ${effectiveWinner.label} 端点（相关度 ${effectiveWinner.ratio.toFixed(2)}）`,
         ...(fallbackNote ? [fallbackNote] : []),
-        ...(vlm.applied ? [] : ["视觉复核未启用或不可用，已按文本相关性顺序交付"]),
+        ...(vlm.dropped ? [`纯照片过滤剔除 ${vlm.dropped} 张含水印/叠加内容图片`] : []),
+        ...(vlm.applied ? [] : ["视觉复核未启用或不可用，已按元数据来源闸交付"]),
       ],
     };
   }
@@ -1312,16 +1317,17 @@ export class UpstreamSearchService {
     // 2026-11-08 改为软闸：水印图库站候选降权到队尾而不是直接删除——
     // 干净候选全部下载失败时仍能由队尾候选出货，保证用户拿得到图片；
     // 地图截图 / 装饰图 / 迷你图属于硬闸，仍然直接丢弃。
-    const strict: MediaSearchItem[] = [];
-    const relaxed: MediaSearchItem[] = [];
-    for (const it of items) {
-      if (!isBlockedImageSource(it)) strict.push(it);
-      else if (!isBlockedImageSource(it, { allowWatermarkStock: true })) relaxed.push(it);
+    const gated = applyImageSourceGate(items, limit);
+    items = gated.items;
+    if (gated.relaxedCount > 0) {
+      console.log(
+        `[UpstreamSearch] 图片来源闸：干净候选 ${gated.strictCount} 张，水印图库保底放行 ${gated.relaxedCount} 张（其余已剔除）`,
+      );
+    } else if (gated.strictCount < limit) {
+      console.log(
+        `[UpstreamSearch] 图片来源闸：干净候选 ${gated.strictCount} 张（< 目标 ${limit} 张，水印图库全部剔除）`,
+      );
     }
-    if (relaxed.length > 0) {
-      console.log(`[UpstreamSearch] 图片来源闸降权 ${relaxed.length} 张（水印图库站，队尾保底）`);
-    }
-    items = [...strict, ...relaxed];
 
     const storage = this.imageStorageService;
     if (!storage) return items.slice(0, limit);
@@ -1460,6 +1466,20 @@ const WATERMARK_STOCK_HOST_SUFFIXES = [
   '58pic.com',
   'ooopic.com',
   'tooopen.com',
+  'tukuppt.com',      // 兔阿姨/PPT 素材网
+  'tukuppt.cn',
+  'hippic.com',       // 我图网/高清图库
+  'taopic.com',       // 淘图网
+  'tuxiang360.com',
+  'pngtree.com',
+  'freepik.com',
+  'shutterstock.com',
+  'istockphoto.com',
+  'alamy.com',
+  '123rf.com',
+  'depositphotos.com',
+  'dreamstime.com',
+  'vcship.com',
 ] as const;
 
 /** 图片 URL 路径里的装饰图/占位图特征（候选池已放大，误杀成本很低） */
@@ -1470,6 +1490,12 @@ const IMAGE_TITLE_BLOCKED_WORDS = [
   '百度地图', '高德地图', '腾讯地图', '搜狗地图', '北斗地图',
   '位置示意图', '卫星地图', '卫星图', '街景地图', '电子地图', '导航地图', '交通地图',
 ] as const;
+
+/** 商用图库预览图标题特征（零 token，站名/正版图库话术；2026-12-29 画质根修） */
+const STOCK_PREVIEW_TITLE_RE =
+  /(?:正版图片|高清图片下载|图片下载|摄图网|昵图网|千图网|包图网|我图网|视觉中国|图库下载|素材下载|版权图片|视频下载|图片编号|正版素材|免抠)/i;
+/** 商用图库预览图 URL 规格（如 img95.699pic.com/photo/50080/5513.jpg_wh860.jpg：860px 带水印预览） */
+const STOCK_PREVIEW_URL_RE = /_wh\d{2,4}\.(?:jpg|jpeg|png|webp)$/i;
 
 /**
  * 判定图搜候选是否为垃圾来源（地图截图/水印图库）。
@@ -1489,13 +1515,16 @@ export function isBlockedImageSource(
 ): boolean {
   const urls = [item.pageUrl, item.mediaUrl, item.thumbnailUrl]
     .filter((u): u is string => typeof u === 'string' && /^https?:\/\//.test(u));
+  const title = String(item.title ?? '');
+  let isStockHost = false;
+  let isPreviewSizeUrl = false;
   for (const u of urls) {
     try {
       const parsed = new URL(u);
       const host = parsed.hostname.toLowerCase();
       const match = (list: readonly string[]) => list.some((s) => host === s || host.endsWith(`.${s}`));
-      // 水印图库站是「软闸」：候选充足时降权到队尾，真没图时仍可放行保底。
-      if (!opts.allowWatermarkStock && match(WATERMARK_STOCK_HOST_SUFFIXES)) return true;
+      if (match(WATERMARK_STOCK_HOST_SUFFIXES)) isStockHost = true;
+      if (STOCK_PREVIEW_URL_RE.test(parsed.pathname)) isPreviewSizeUrl = true;
       if (match(MAP_SCREENSHOT_HOST_SUFFIXES)) return true;
       if (BAD_IMAGE_PATH_RE.test(parsed.pathname)) return true;
     } catch { /* 非法 URL 不因它拒，交给下载层 */ }
@@ -1504,8 +1533,41 @@ export function isBlockedImageSource(
   const w = Number(item.width ?? 0);
   const h = Number(item.height ?? 0);
   if (w > 0 && h > 0 && (w < 180 || h < 180)) return true;
-  const title = String(item.title ?? '');
-  return IMAGE_TITLE_BLOCKED_WORDS.some((w2) => title.includes(w2));
+  if (IMAGE_TITLE_BLOCKED_WORDS.some((w2) => title.includes(w2))) return true;
+
+  // 水印预览图硬闸：图库话术 + 预览规格/图库域名，一律不交付（2026-12-29）
+  const isStockTitle = STOCK_PREVIEW_TITLE_RE.test(title);
+  if (isStockTitle && (isStockHost || isPreviewSizeUrl)) return true;
+  if (isPreviewSizeUrl && isStockHost) return true;
+
+  // 其余水印图库站候选是「软闸」：候选充足时降权到队尾，真没图时仍可放行保底；
+  // 放行数量由 applyImageSourceGate 限制，避免一屏全是水印预览。
+  if (!opts.allowWatermarkStock && (isStockHost || isStockTitle || isPreviewSizeUrl)) return true;
+  return false;
+}
+
+/**
+ * 来源闸分层（2026-12-29 画质根修）：干净候选优先；水印图库等软闸候选只在
+ * 干净候选 < 2 张时最多放行 1 张垫底，避免必应中文图片页被商业图库垄断时
+ * 一屏 4 张全是带水印的 860px 预览图。纯本地规则，零 token 增量。
+ */
+export function applyImageSourceGate(
+  items: MediaSearchItem[],
+  limit: number,
+): { items: MediaSearchItem[]; strictCount: number; relaxedCount: number } {
+  const strict: MediaSearchItem[] = [];
+  const relaxed: MediaSearchItem[] = [];
+  for (const it of items) {
+    if (!isBlockedImageSource(it)) strict.push(it);
+    else if (!isBlockedImageSource(it, { allowWatermarkStock: true })) relaxed.push(it);
+  }
+  const maxRelaxed = strict.length >= 2 ? 0 : Math.min(1, Math.max(0, limit - strict.length));
+  const tail = relaxed.slice(0, maxRelaxed);
+  return {
+    items: [...strict, ...tail],
+    strictCount: strict.length,
+    relaxedCount: tail.length,
+  };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

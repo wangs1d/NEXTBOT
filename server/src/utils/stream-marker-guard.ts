@@ -31,6 +31,7 @@ import {
   stripRenderDeclarationsInline,
 } from "./render-declaration.js";
 import { canonicalizeDisplayMarkers, couldBecomeProtocolTagTail, displayMarkerTokenGlobalRe, stripUnknownProtocolTags } from "./protocol-markers.js";
+import { collapseExtraBlankLinesOutsideFences } from "./text.js";
 import {
   BUBBLE_SPLIT_LINE_RE,
   BUBBLE_SPLIT_TOKEN_GLOBAL_RE,
@@ -381,7 +382,8 @@ const CARD_BLOCK_STRIP_RE =
   /\[AGENT_RESULT_CARD_START\][\s\S]*?\[AGENT_RESULT_CARD_END\]/g;
 
 export function stripDisplayProtocol(text: string): string {
-  let out = canonicalizeDisplayMarkers(text ?? "");
+  const original = text ?? "";
+  let out = canonicalizeDisplayMarkers(original);
   out = out.replace(CARD_BLOCK_STRIP_RE, "");
   // 未闭合的卡片残块：从 START 起整段丢弃（与 guard.flush 的丢弃语义一致）
   const startIdx = out.indexOf(CARD_START_LINE);
@@ -410,5 +412,6 @@ export function stripDisplayProtocol(text: string): string {
     .filter((line) => !MARKER_LINE_RE.test(line))
     .join("\n");
   out = stripUnknownProtocolTags(out);
-  return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  if (out === original) return out;
+  return collapseExtraBlankLinesOutsideFences(out).trim();
 }

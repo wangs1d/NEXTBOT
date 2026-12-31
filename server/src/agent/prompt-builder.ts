@@ -163,14 +163,14 @@ export function buildCurrentTimePrompt(at: Date = new Date(), timezone?: string)
   // 是错误时钟/错误算术的遗留物（当晚模拟器 GMT 钟算出的「五点二十」留在了历史
   // 里，02:50 轮被复读进「两点五十才睡，五点二十睡」的同句矛盾）。没有这行，
   // 模型会同时持有「本轮注入的正确时间」与「历史散文里的错时间」两套信念而不自知。
-  // 过期提醒隔离（2026-11-16）：提醒快照只注入待触发项，已响过/已完成的不再进
-  // 上下文；历史对话里「明早八点」这类旧相对措辞不能被当成未来安排。核对历史
-  // 提醒走 calendar.list_tasks（from 传过去时间）按需查询，而不是每轮灌数据。
+  // 过期提醒隔离（2026-11-16 / 2026-12-31）：不再把日程/提醒每轮注入上下文；
+  // 历史对话里「明早八点」这类旧相对措辞不能被当成未来安排，是否仍有效一律以
+  // calendar（action=list_tasks）按需查询结果为准。
   return (
     `当前时间：${local} ${weekday}（${tz}）` +
     "（历史对话中出现的时间点若与本块矛盾，以本块为准，勿复述历史里的旧时间；" +
-    "历史里提过的提醒不代表现在仍然有效，只有待触发日程快照里出现过的才算未来安排，已响过/已过期的属于过去；" +
-    "要核对历史提醒时调用 calendar（action=list_tasks，from 传过去时间）查询）"
+    "历史里提过的提醒不代表现在仍然有效，是否属于未来安排以 calendar 工具实时查询为准，已响过/已过期的属于过去；" +
+    "要核对提醒或日程时调用 calendar（action=list_tasks，from 传过去时间）查询）"
   );
 }
 
@@ -272,7 +272,8 @@ export function appendAgentToolCallingSystemSuffix(systemContent: string): strin
  *
  * 2026-11-30：memory_commitments / memory_open_loops 读路径整体下线（键从本表移除）。
  * 两槽 2026-11-12 起停写，读它们等于读冻结旧账——已弹窗送达的提醒曾借这条路
- * 复活成「未完成事项」。待办的唯一读路径是 commitments 表（commitmentsProvider）。
+ * 复活成「未完成事项」。2026-12-31：待办/承诺/在办/日程/提醒回执已整体退出
+ * 每轮 prompt；数据由相应工具按需查询，历史事项由 memory.recall 回忆。
  */
 export const DEFAULT_AGENT_PROMPT_MEMORY_KEYS = [
   // 2026-11-12：user_profile 已从 KV 移除——画像唯一权威是 USER_PROFILE.md，

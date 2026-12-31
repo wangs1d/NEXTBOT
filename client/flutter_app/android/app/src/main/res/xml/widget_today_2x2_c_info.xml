@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 2×2 C 款「轮播提醒流」小组件声明：格数与尺寸口径同 2×2 A -->
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/widget_2x2_c_description"
+    android:initialLayout="@layout/widget_today_2x2_c"
+    android:minHeight="142dp"
+    android:minResizeHeight="72dp"
+    android:minResizeWidth="72dp"
+    android:minWidth="142dp"
+    android:previewImage="@drawable/widget_preview_2x2_c"
+    android:resizeMode="horizontal|vertical"
+    android:targetCellHeight="2"
+    android:targetCellWidth="2"
+    android:updatePeriodMillis="1800000"
+    android:widgetCategory="home_screen" />

@@ -1,7 +1,16 @@
 import type { ToolHandler, ToolContext, ToolRegistry } from "../../tool-registry.js";
-import { join } from "node:path";
+import { readFile, stat } from "node:fs/promises";
+import { basename, join } from "node:path";
 import { resolveActorId } from "../../../agent/actor-id.js";
 import type { CodeSandboxService } from "../../../services/code-sandbox-service.js";
+import {
+  materializeCodeArtifact,
+  materializeFileArtifact,
+  renderHtmlToPdf,
+  renderHtmlToPptx,
+  wrapSvgAsHtml,
+  type CodeArtifactRecord,
+} from "../../../services/code-artifact-service.js";
 import {
   getSandboxWorkspaceIndex,
   WORKSPACE_MAP_MAX_FILES,
@@ -21,6 +30,8 @@ import {
 /** code-sandbox 模块依赖（局部类型，避免修改全局 CapabilityModuleDeps）。 */
 export interface CodeSandboxModuleDeps {
   codeSandboxService: CodeSandboxService;
+  /** 可选：截图落盘为 /agent/images/... 地址（缺省则只出卡不出截图）。 */
+  imageGenerationService?: import("../../../services/image-generation-service.js").ImageGenerationService | null;
 }
 
 /** code.run —— 执行 Python / Node 代码。 */
@@ -372,6 +383,202 @@ export function createCodeWriteFileHandler(
   };
 }
 
+/** 推作品卡到聊天流（与骑行选点卡同一通道；type=card → pushedCards / WAL 快照）。 */
+function pushArtifactCard(context: ToolContext, card: Record<string, unknown>): boolean {
+  if (!context.pushMediaCards) return false;
+  const sent = context.pushMediaCards([
+    { type: "card", ...card } as unknown as Parameters<
+      NonNullable<ToolContext["pushMediaCards"]>
+    >[0][number],
+  ]);
+  return sent !== false;
+}
+
+function fileExtOf(name: string): string {
+  const m = /\.([a-zA-Z0-9]+)$/.exec(name.trim());
+  return (m?.[1] ?? "").toLowerCase();
+}
+
+function formatBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(n / 1024 / 1024).toFixed(n < 10 * 1024 * 1024 ? 1 : 0)} MB`;
+}
+
+/**
+ * code.preview —— 作品发布：把代码/文档发布成聊天里的作品卡（统一 `artifact` 卡）。
+ *
+ * 三种形态：
+ *   1. HTML/SVG（对话里传入 html，或工作区里的 .html/.svg 文件）→ 真实运行环境：
+ *      落盘作品 + 无头截图 + `/api/code-artifacts/<id>/preview`（客户端 WebView 跑同一份
+ *      HTML，手机 / Windows 通用）；
+ *   2. 工作区里的任意文档/图片/压缩包（.pdf/.pptx/.docx/.xlsx/.csv/图片/zip…）→
+ *      可下载作品卡（`/api/code-artifacts/<id>/download`）；
+ *   3. HTML + format=pdf|pptx → 无头 Chromium 导出 PDF（A4，或 slides=true 时 16:9
+ *      幻灯片每页 `.slide` 一页）/ 用 pptxgenjs 把 `.slide` 逐页截图打包成 PPTX，
+ *      产出可下载作品卡。
+ *
+ * 用户要的是「看到真实效果 / 拿到文件」而不是一屏源码或路径，所以生成/导出后必须调用本工具。
+ */
+export function createCodePreviewHandler(
+  service: CodeSandboxService,
+  deps: Pick<CodeSandboxModuleDeps, "imageGenerationService"> = {},
+): ToolHandler {
+  return async (input: Record<string, unknown>, context: ToolContext) => {
+    const actorId = resolveActorId(context);
+    const workspaceId = typeof input.workspaceId === "string" ? input.workspaceId.trim() : "";
+    const fileNameInput = typeof input.fileName === "string" ? input.fileName.trim() : "";
+    let html = typeof input.html === "string" ? input.html : "";
+    const formatRaw = typeof input.format === "string" ? input.format.trim().toLowerCase() : "auto";
+    const format: "auto" | "pdf" | "pptx" =
+      formatRaw === "pdf" || formatRaw === "pptx" ? formatRaw : "auto";
+    const slides = input.slides === true;
+    const ext = fileExtOf(fileNameInput);
+    const imageService = deps.imageGenerationService ?? null;
+    let origin: CodeArtifactRecord["origin"] = html.trim() ? "inline" : "workspace";
+
+    if (!html.trim()) {
+      if (!workspaceId || !fileNameInput) {
+        return {
+          ok: false,
+          error: "需要提供 html，或 workspaceId + fileName 指向工作区里的文件",
+        };
+      }
+      const full = service.resolveWorkspacePath(actorId, workspaceId, fileNameInput);
+      if (!full) {
+        return { ok: false, error: "文件名不合法（仅支持工作区根目录下的文件名）" };
+      }
+      const info = await stat(full).catch(() => null);
+      if (!info?.isFile()) {
+        return { ok: false, error: `工作区里没有文件：${fileNameInput}` };
+      }
+      const isWebFile = ext === "html" || ext === "htm" || ext === "xhtml" || ext === "svg";
+      if (!isWebFile) {
+        // 文档/图片/压缩包等任意文件 → 可下载作品卡
+        const buf = await readFile(full);
+        const res = await materializeFileArtifact({
+          actorId,
+          fileName: basename(fileNameInput),
+          data: buf,
+          ...(typeof input.title === "string" && input.title.trim()
+            ? { title: input.title.trim() }
+            : {}),
+          origin: "workspace",
+          sessionId: context.sessionId,
+          imageService,
+        });
+        const cardPushed = pushArtifactCard(context, res.card);
+        const a = res.artifact;
+        return {
+          ok: true,
+          artifactId: a.id,
+          title: a.title,
+          kind: a.kind,
+          fileName: a.fileName ?? fileNameInput,
+          size: a.size ?? buf.length,
+          downloadUrl: `/api/code-artifacts/${a.id}/download`,
+          previewUrl: "",
+          cardPushed,
+          summary:
+            `已生成文件卡片「${a.title}」（${a.fileName ?? fileNameInput}，` +
+            `${formatBytes(a.size ?? buf.length)}），用户可点卡片直接下载` +
+            `${cardPushed ? "，已推送到聊天" : "，但当前会话未在线，卡片已保留在回复里"}`,
+        };
+      }
+      origin = "workspace";
+      html = await readFile(full, "utf8");
+      if (ext === "svg" && !/<html[\s>]/i.test(html)) html = wrapSvgAsHtml(html);
+    } else if (ext === "svg" && !/<html[\s>]/i.test(html)) {
+      html = wrapSvgAsHtml(html);
+    }
+
+    if (!html.trim() || !/<[a-zA-Z!]/.test(html)) {
+      return { ok: false, error: "作品内容不是有效的 HTML/SVG 标记" };
+    }
+    const title =
+      typeof input.title === "string" && input.title.trim()
+        ? input.title.trim().slice(0, 48)
+        : fileNameInput.replace(/\.[^.]+$/, "") || "作品";
+
+    // HTML → PDF / PPTX 导出（幻灯片：每页 .slide 或 [data-slide]，1280×720）
+    if (format === "pdf" || format === "pptx") {
+      const buf =
+        format === "pdf"
+          ? await renderHtmlToPdf(html, { slide: slides })
+          : await renderHtmlToPptx(html);
+      if (!buf) {
+        return {
+          ok: false,
+          error:
+            format === "pdf"
+              ? "PDF 导出失败（无头浏览器不可用）"
+              : "PPTX 导出失败（无头浏览器不可用）",
+        };
+      }
+      const outName = `${title}.${format}`;
+      const res = await materializeFileArtifact({
+        actorId,
+        fileName: outName,
+        data: buf,
+        title,
+        origin: "export",
+        sessionId: context.sessionId,
+        imageService,
+        // 卡片中间展示与导出内容一致的 16:10 首页截图（PDF/PPTX 同源 HTML）。
+        previewHtml: html,
+      });
+      const cardPushed = pushArtifactCard(context, res.card);
+      const a = res.artifact;
+      return {
+        ok: true,
+        artifactId: a.id,
+        title: a.title,
+        kind: a.kind,
+        fileName: a.fileName ?? outName,
+        size: a.size ?? buf.length,
+        downloadUrl: `/api/code-artifacts/${a.id}/download`,
+        previewUrl: "",
+        cardPushed,
+        summary:
+          `已导出 ${format.toUpperCase()}「${a.title}」（${a.fileName ?? outName}，` +
+          `${formatBytes(a.size ?? buf.length)}）并生成下载卡片` +
+          `${cardPushed ? "，已推送到聊天" : "，但当前会话未在线，卡片已保留在回复里"}`,
+      };
+    }
+
+    const { artifact, card } = await materializeCodeArtifact({
+      actorId,
+      html,
+      ...(ext === "svg" ? { kind: "svg" as const } : {}),
+      title,
+      origin,
+      ...(fileNameInput ? { fileName: fileNameInput } : {}),
+      sessionId: context.sessionId,
+      imageService,
+    });
+    const cardPushed = pushArtifactCard(context, card);
+    const previewUrl = `/api/code-artifacts/${artifact.id}/preview`;
+    return {
+      ok: true,
+      artifactId: artifact.id,
+      title: artifact.title,
+      kind: artifact.kind,
+      fileName: artifact.fileName ?? "",
+      size: artifact.size ?? 0,
+      previewUrl,
+      downloadUrl: `/api/code-artifacts/${artifact.id}/download`,
+      screenshotUrl: artifact.screenshotUrl ?? "",
+      hasScreenshot: Boolean(artifact.screenshotUrl),
+      cardPushed,
+      summary:
+        `已生成作品卡「${artifact.title}」（真实运行环境 + 可下载）` +
+        `${artifact.screenshotUrl ? "，含真实渲染截图" : "（截图不可用，可点开卡片查看真实效果）"}` +
+        `${cardPushed ? "，已推送到聊天" : "，但当前会话未在线，卡片已保留在回复里"}`,
+    };
+  };
+}
+
 /**
  * 注册 code-sandbox 全部工具到 ToolRegistry。
  *
@@ -389,4 +596,5 @@ export function registerCodeSandboxTools(
   registry.register("code.read_file", createCodeReadFileHandler(codeSandboxService));
   registry.register("code.write_file", createCodeWriteFileHandler(codeSandboxService));
   registry.register("code.workspace_map", createWorkspaceMapHandler(codeSandboxService));
+  registry.register("code.preview", createCodePreviewHandler(codeSandboxService, deps));
 }

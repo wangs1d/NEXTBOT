@@ -122,7 +122,8 @@ test("多步大脑：两步决策（私有工具 → final）经 runSpecialist �
   assert.equal(invoked[0]?.tool, "picture.gallery");
   assert.equal(result.steps.length, 1);
   assert.equal(calls.length, 2);
-  assert.match(calls[0]!.system, /图片图库专家/);
+  assert.match(calls[0]!.system, /图片/);
+  assert.ok(!/专家/.test(calls[0]!.system), "子 Agent 系统提示不应使用「专家」称谓");
   assert.match(calls[0]!.system, /运行协议/);
   assert.match(calls[0]!.user, /picture\.gallery/);
   assert.match(calls[1]!.user, /已执行步骤/);

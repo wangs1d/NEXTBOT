@@ -1,132 +1,224 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  桌面小组件 4×2（2026-11-23 主动触达 §5.3）：
-  下一件事 / 待取件取件码 / 今天到期 / 管家一句话，右上角「记一下」，各区域各自深链。
-  每一行都是独立可点区域（PendingIntent 在 TodayWidgetRenderer 里挂），
-  没有内容的那一行整行隐藏——空着的行留着会把有内容的那行挤到看不见。
-  控件只用 RemoteViews 白名单里的：LinearLayout / TextView / Chronometer / Button。
+  3×2 A「今日·形象」v10：左侧直接放透明抠图虚拟形象（无底框/无描边，完整露出、贴左贴底），
+  右侧黑白 header（事项 + 右侧放大时间 / 地点 + 剩余胶囊）+ 底部两行竖向信息流（上主下辅，定时向上翻动），
+  小圆点固定贴内容区最底部、不单独占一行。
 -->
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@drawable/widget_bg"
-    android:orientation="vertical"
-    android:padding="12dp">
+    android:background="@drawable/widget_card_bg">
 
     <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
+        android:id="@+id/widget_avatar_panel"
+        android:layout_width="70dp"
+        android:layout_height="match_parent"
+        android:layout_gravity="bottom|start"
+        android:orientation="vertical"
+        android:gravity="bottom|center_horizontal">
 
-        <TextView
-            android:id="@+id/widget_caption"
-            android:layout_width="0dp"
+        <ImageView
+            android:id="@+id/widget_avatar"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:alpha="0.7"
-            android:text="@string/widget_caption_today"
-            android:textColor="#FFFFFF"
-            android:textSize="11sp"
-            android:textStyle="bold" />
-
-        <!-- 记一下：与常驻通知那个按钮同义——把 App 带到前台的速记入口 -->
-        <Button
-            android:id="@+id/widget_note"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:background="@drawable/widget_action_bg"
-            android:minWidth="0dp"
-            android:minHeight="0dp"
-            android:paddingLeft="10dp"
-            android:paddingTop="3dp"
-            android:paddingRight="10dp"
-            android:paddingBottom="3dp"
-            android:text="@string/widget_note_action"
-            android:textColor="#FFC46B"
-            android:textSize="11sp" />
+            android:layout_gravity="bottom|center_horizontal"
+            android:adjustViewBounds="true"
+            android:scaleType="fitCenter"
+            android:contentDescription="@null" />
     </LinearLayout>
 
-    <!-- ① 下一件事 + 倒计时 -->
     <LinearLayout
-        android:id="@+id/widget_next_row"
+        android:id="@+id/widget_content"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="6dp"
-        android:background="@drawable/widget_row_bg"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
-        android:paddingLeft="8dp"
-        android:paddingTop="5dp"
-        android:paddingRight="8dp"
-        android:paddingBottom="5dp">
+        android:layout_height="match_parent"
+        android:layout_marginStart="77dp"
+        android:orientation="vertical"
+        android:paddingEnd="9dp"
+        android:paddingTop="7dp"
+        android:paddingBottom="4dp">
 
         <TextView
-            android:id="@+id/widget_next"
-            android:layout_width="0dp"
+            android:id="@+id/widget_eyebrow"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:textColor="#FFFFFF"
-            android:textSize="14sp"
-            android:textStyle="bold" />
+            android:letterSpacing="0.08"
+            android:textSize="9sp"
+            android:textStyle="bold"
+            android:textColor="#80FFFFFF"
+            android:singleLine="true"
+            android:ellipsize="end" />
 
-        <Chronometer
-            android:id="@+id/widget_countdown"
-            android:layout_width="wrap_content"
+        <LinearLayout
+            android:id="@+id/widget_title_row"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginStart="6dp"
-            android:textColor="#FFC46B"
-            android:textSize="12sp"
-            android:visibility="gone" />
+            android:layout_marginTop="2dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:id="@+id/widget_title"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:textSize="17sp"
+                android:textStyle="bold"
+                android:textColor="#FFFFFF"
+                android:singleLine="true"
+                android:ellipsize="end" />
+
+            <TextView
+                android:id="@+id/widget_time"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="3dp"
+                android:textSize="15.5sp"
+                android:textStyle="bold"
+                android:textColor="#FFFFFF"
+                android:singleLine="true" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:id="@+id/widget_sub"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:textSize="9sp"
+                android:textColor="#A6FFFFFF"
+                android:singleLine="true"
+                android:ellipsize="end"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/widget_remain_chip"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="4dp"
+                android:paddingStart="5dp"
+                android:paddingEnd="5dp"
+                android:paddingTop="1dp"
+                android:paddingBottom="1dp"
+                android:background="@drawable/widget_pill_neutral"
+                android:textSize="7.5sp"
+                android:textColor="#D2FFFFFF"
+                android:singleLine="true"
+                android:visibility="gone" />
+        </LinearLayout>
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1" />
+
+        <FrameLayout
+            android:id="@+id/widget_feed_zone"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:id="@+id/widget_feed_deck"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:paddingBottom="9dp">
+
+                <LinearLayout
+                    android:id="@+id/widget_feed_row_1"
+                    android:layout_width="match_parent"
+                    android:layout_height="19dp"
+                    android:background="@drawable/widget_note_card"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical"
+                    android:paddingStart="5dp"
+                    android:paddingEnd="5dp">
+
+                    <ImageView
+                        android:id="@+id/widget_feed_icon_1"
+                        android:layout_width="11dp"
+                        android:layout_height="11dp"
+                        android:scaleType="fitCenter"
+                        android:contentDescription="@null" />
+
+                    <TextView
+                        android:id="@+id/widget_feed_text_1"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:layout_marginStart="3.5dp"
+                        android:textSize="8.5sp"
+                        android:textStyle="bold"
+                        android:textColor="#F2FFFFFF"
+                        android:singleLine="true"
+                        android:ellipsize="end" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/widget_feed_row_2"
+                    android:layout_width="match_parent"
+                    android:layout_height="19dp"
+                    android:layout_marginTop="2dp"
+                    android:background="@drawable/widget_note_card_dim"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical"
+                    android:paddingStart="5dp"
+                    android:paddingEnd="5dp">
+
+                    <ImageView
+                        android:id="@+id/widget_feed_icon_2"
+                        android:layout_width="11dp"
+                        android:layout_height="11dp"
+                        android:scaleType="fitCenter"
+                        android:contentDescription="@null" />
+
+                    <TextView
+                        android:id="@+id/widget_feed_text_2"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:layout_marginStart="3.5dp"
+                        android:textSize="8.5sp"
+                        android:textColor="#99FFFFFF"
+                        android:singleLine="true"
+                        android:ellipsize="end" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/widget_feed_dots"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_gravity="bottom|center_horizontal"
+                android:orientation="horizontal"
+                android:gravity="center">
+
+                <ImageView android:id="@+id/widget_feed_dot_1" android:layout_width="4dp" android:layout_height="4dp" android:layout_marginStart="2dp" android:layout_marginEnd="2dp" android:visibility="gone" android:contentDescription="@null" />
+                <ImageView android:id="@+id/widget_feed_dot_2" android:layout_width="4dp" android:layout_height="4dp" android:layout_marginStart="2dp" android:layout_marginEnd="2dp" android:visibility="gone" android:contentDescription="@null" />
+                <ImageView android:id="@+id/widget_feed_dot_3" android:layout_width="4dp" android:layout_height="4dp" android:layout_marginStart="2dp" android:layout_marginEnd="2dp" android:visibility="gone" android:contentDescription="@null" />
+                <ImageView android:id="@+id/widget_feed_dot_4" android:layout_width="4dp" android:layout_height="4dp" android:layout_marginStart="2dp" android:layout_marginEnd="2dp" android:visibility="gone" android:contentDescription="@null" />
+                <ImageView android:id="@+id/widget_feed_dot_5" android:layout_width="4dp" android:layout_height="4dp" android:layout_marginStart="2dp" android:layout_marginEnd="2dp" android:visibility="gone" android:contentDescription="@null" />
+                <ImageView android:id="@+id/widget_feed_dot_6" android:layout_width="4dp" android:layout_height="4dp" android:layout_marginStart="2dp" android:layout_marginEnd="2dp" android:visibility="gone" android:contentDescription="@null" />
+                <ImageView android:id="@+id/widget_feed_dot_7" android:layout_width="4dp" android:layout_height="4dp" android:layout_marginStart="2dp" android:layout_marginEnd="2dp" android:visibility="gone" android:contentDescription="@null" />
+                <ImageView android:id="@+id/widget_feed_dot_8" android:layout_width="4dp" android:layout_height="4dp" android:layout_marginStart="2dp" android:layout_marginEnd="2dp" android:visibility="gone" android:contentDescription="@null" />
+            </LinearLayout>
+        </FrameLayout>
     </LinearLayout>
 
-    <!-- ② 待取件（含取件码） -->
-    <TextView
-        android:id="@+id/widget_parcel"
+    <!-- 空态：虚拟形象放大撑满整张卡 -->
+    <ImageView
+        android:id="@+id/widget_avatar_full"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="5dp"
-        android:ellipsize="end"
-        android:maxLines="1"
-        android:textColor="#E6FFFFFF"
-        android:textSize="12sp"
-        android:visibility="gone" />
-
-    <!-- ③ 今天到期（账单只报「今天到期」，金额不进端侧） -->
-    <TextView
-        android:id="@+id/widget_bill"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="3dp"
-        android:ellipsize="end"
-        android:maxLines="1"
-        android:textColor="#E6FFFFFF"
-        android:textSize="12sp"
-        android:visibility="gone" />
-
-    <!-- ④ 管家一句话（没有别的可说时它就是空态那一行） -->
-    <TextView
-        android:id="@+id/widget_butler"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="3dp"
-        android:layout_weight="1"
-        android:ellipsize="end"
-        android:maxLines="2"
-        android:textColor="#A6FFFFFF"
-        android:textSize="12sp" />
-
-    <TextView
-        android:id="@+id/widget_updated"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="2dp"
-        android:alpha="0.5"
-        android:maxLines="1"
-        android:textColor="#FFFFFF"
-        android:textSize="9sp"
-        android:visibility="gone" />
-</LinearLayout>
+        android:layout_height="match_parent"
+        android:layout_margin="3dp"
+        android:scaleType="fitCenter"
+        android:visibility="gone"
+        android:contentDescription="@null" />
+</FrameLayout>

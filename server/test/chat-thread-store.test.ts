@@ -4,6 +4,10 @@ import assert from "node:assert/strict";
 import { ChatThreadStore, buildTimestampFreeLlmView, trimPreservingToolPairs } from "../src/external-model/chat-thread-store.js";
 import { readThreadPresentation } from "../src/external-model/chat-thread-presentation.js";
 
+// 本文件覆盖旧的「滑动窗口 + LLM 增量摘要」路径（现为回滚模式 CHAT_CONTEXT_MODE=recap）；
+// 默认硬截断路径见 chat-context-truncate.test.ts。
+process.env.CHAT_CONTEXT_MODE = "recap";
+
 function buildStoreWithTurns(turns: number, maxThreadMessages?: number): ChatThreadStore {
   const store = new ChatThreadStore(null);
   const sessionId = "chat-thread-store-test";

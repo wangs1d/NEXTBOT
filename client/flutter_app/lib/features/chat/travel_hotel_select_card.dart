@@ -14,6 +14,10 @@ import "travel_theme.dart";
 /// 评分/档次/地址/位置卖点/每晚价/总价/飞猪详情页。房型、设施不在列表字段
 /// 里，整页里如实引导「去飞猪看房型」，不编造。价格缺失（体验模式脱敏）
 /// 一律显示「待核价」。
+///
+/// 形态：不套外层容器，酒店各自是一张独立大图卡，左右滑动切换；顶部只留
+/// 「酒店 / 民宿」两个类型按钮和目的地、入住日期。整张卡片任意位置可点进
+/// 详情；只有行程里的住宿选择卡（selectable=true）才在底部出现选店按钮。
 class TravelHotelSelectCard extends StatefulWidget {
   const TravelHotelSelectCard({
     super.key,
@@ -43,14 +47,62 @@ class _TravelHotelSelectCardState extends State<TravelHotelSelectCard> {
   int _selected = 0;
   bool _done = false;
 
+  /// 当前类型页签：hotel（酒店）/ homestay（民宿）。
+  String _category = "hotel";
+  int _pageIndex = 0;
+  PageController? _pageController;
+
+  static const String _catHotel = "hotel";
+  static const String _catHomestay = "homestay";
+
+  static String _categoryOf(TravelHotelOption h) {
+    final String raw = h.category.trim().toLowerCase();
+    if (raw == _catHotel || raw == _catHomestay) return raw;
+    final String label = h.categoryLabel.trim();
+    if (label.contains("民宿") || label.contains("客栈")) return _catHomestay;
+    return _catHotel;
+  }
+
+  List<TravelHotelOption> _visibleHotels(TravelHotelSelectData data) {
+    return <TravelHotelOption>[
+      for (final TravelHotelOption h in data.hotels)
+        if (_categoryOf(h) == _category) h,
+    ];
+  }
+
   @override
   void initState() {
     super.initState();
     final TravelHotelSelectData? data = TravelHotelSelectData.from(widget.data);
     _data = data;
     if (data == null) return;
-    final int planIndex = data.hotels.indexWhere((TravelHotelOption h) => h.fromPlan);
-    _selected = planIndex >= 0 ? planIndex : 0;
+    final int planIndex =
+        data.hotels.indexWhere((TravelHotelOption h) => h.fromPlan);
+    _selected = data.selectable && planIndex >= 0 ? planIndex : 0;
+
+    final bool hasHotel = data.hotels
+        .any((TravelHotelOption h) => _categoryOf(h) == _catHotel);
+    final bool hasHomestay = data.hotels
+        .any((TravelHotelOption h) => _categoryOf(h) == _catHomestay);
+    if (data.selectable && planIndex >= 0) {
+      _category = _categoryOf(data.hotels[planIndex]);
+    } else if (hasHotel) {
+      _category = _catHotel;
+    } else if (hasHomestay) {
+      _category = _catHomestay;
+    }
+    final List<TravelHotelOption> visible = _visibleHotels(data);
+    final TravelHotelOption? current =
+        _selected >= 0 && _selected < data.hotels.length
+            ? data.hotels[_selected]
+            : null;
+    final int idx = current == null ? -1 : visible.indexOf(current);
+    _pageIndex = idx >= 0 ? idx : 0;
+    _pageController = PageController(
+      viewportFraction: .80,
+      initialPage: _pageIndex,
+    );
+
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final List<String> urls = <String>[
         for (final TravelHotelOption h in data.hotels) ...h.gallery,
@@ -58,6 +110,12 @@ class _TravelHotelSelectCardState extends State<TravelHotelSelectCard> {
       if (urls.isEmpty) return;
       MediaDiskCache.instance.warm(urls);
     });
+  }
+
+  @override
+  void dispose() {
+    _pageController?.dispose();
+    super.dispose();
   }
 
   Future<void> _openDetail(TravelHotelOption hotel) async {
@@ -116,76 +174,139 @@ class _TravelHotelSelectCardState extends State<TravelHotelSelectCard> {
     );
   }
 
+  void _switchCategory(TravelHotelSelectData data, String category) {
+    if (_category == category || _done) return;
+    final List<TravelHotelOption> next = <TravelHotelOption>[
+      for (final TravelHotelOption h in data.hotels)
+        if (_categoryOf(h) == category) h,
+    ];
+    if (next.isEmpty) return;
+    setState(() {
+      _category = category;
+      _pageIndex = 0;
+      if (data.selectable) {
+        final int abs = data.hotels.indexOf(next.first);
+        if (abs >= 0) _selected = abs;
+      }
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _pageController == null) return;
+      if (_pageController!.hasClients) _pageController!.jumpToPage(0);
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final TravelHotelSelectData? data = _data;
     if (data == null || data.hotels.isEmpty) return const SizedBox.shrink();
     final ColorScheme cs = widget.cs;
     final TravelPalette palette = TravelPalette.of(context);
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    final List<TravelHotelOption> visible = _visibleHotels(data);
+    if (visible.isEmpty) return const SizedBox.shrink();
+
+    final int hotelCount = data.hotels
+        .where((TravelHotelOption h) => _categoryOf(h) == _catHotel)
+        .length;
+    final int homestayCount = data.hotels
+        .where((TravelHotelOption h) => _categoryOf(h) == _catHomestay)
+        .length;
+
     return Opacity(
       opacity: _done ? 0.66 : 1,
       child: IgnorePointer(
         ignoring: _done,
-        child: Container(
+        child: ConstrainedBox(
           constraints: BoxConstraints(maxWidth: CardMetrics.maxWidth(context)),
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: cs.surfaceContainerHigh,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: cs.outline.withValues(alpha: .22)),
-          ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              _buildHeader(cs, palette, data),
+              _buildHeader(context, cs, palette, data),
               const SizedBox(height: 12),
-              for (int i = 0; i < data.hotels.length; i++) ...<Widget>[
-                _buildRow(cs, palette, data, i),
-                if (i < data.hotels.length - 1) const SizedBox(height: 10),
-              ],
-              if (data.note.isNotEmpty) ...<Widget>[
-                const SizedBox(height: 10),
-                Text(
-                  data.note,
-                  style: TextStyle(fontSize: 10.5, color: cs.onSurfaceVariant),
+              _buildCategoryBar(
+                context,
+                cs,
+                palette,
+                data,
+                hotelCount: hotelCount,
+                homestayCount: homestayCount,
+              ),
+              const SizedBox(height: 12),
+              SizedBox(
+                height: 288,
+                child: PageView.builder(
+                  controller: _pageController,
+                  padEnds: false,
+                  itemCount: visible.length,
+                  onPageChanged: (int i) {
+                    if (!mounted) return;
+                    setState(() {
+                      _pageIndex = i;
+                      if (data.selectable) {
+                        final int abs = data.hotels.indexOf(visible[i]);
+                        if (abs >= 0) _selected = abs;
+                      }
+                    });
+                  },
+                  itemBuilder: (BuildContext context, int i) {
+                    final TravelHotelOption hotel = visible[i];
+                    final int abs = data.hotels.indexOf(hotel);
+                    final bool selected =
+                        data.selectable && abs >= 0 && abs == _selected;
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 12),
+                      child: _buildHotelCard(
+                        context,
+                        cs,
+                        palette,
+                        data,
+                        hotel,
+                        selected: selected,
+                        dark: dark,
+                      ),
+                    );
+                  },
                 ),
-              ],
-              const SizedBox(height: 12),
-              Row(
-                children: <Widget>[
-                  Expanded(
-                    child: FilledButton(
-                      onPressed: _done ? null : _submit,
-                      style: FilledButton.styleFrom(
-                        backgroundColor: palette.accentBg,
-                        foregroundColor: palette.onAccentBg,
-                        minimumSize: const Size(0, 40),
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(10),
+              ),
+              if (data.selectable) ...<Widget>[
+                const SizedBox(height: 12),
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: FilledButton(
+                        onPressed: _done ? null : _submit,
+                        style: FilledButton.styleFrom(
+                          backgroundColor: palette.accentBg,
+                          foregroundColor: palette.onAccentBg,
+                          minimumSize: const Size(0, 42),
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                        child: const Text(
+                          "选这家",
+                          style: TextStyle(
+                              fontSize: 13.5, fontWeight: FontWeight.w700),
                         ),
                       ),
+                    ),
+                    const SizedBox(width: 10),
+                    TextButton(
+                      onPressed: _done ? null : _skip,
+                      style: TextButton.styleFrom(
+                        foregroundColor: cs.onSurfaceVariant,
+                        minimumSize: const Size(0, 42),
+                      ),
                       child: const Text(
-                        "选这家",
-                        style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
+                        "跳过住宿",
+                        style: TextStyle(fontSize: 12.5),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 10),
-                  TextButton(
-                    onPressed: _done ? null : _skip,
-                    style: TextButton.styleFrom(
-                      foregroundColor: cs.onSurfaceVariant,
-                      minimumSize: const Size(0, 40),
-                    ),
-                    child: const Text(
-                      "跳过住宿",
-                      style: TextStyle(fontSize: 12.5),
-                    ),
-                  ),
-                ],
-              ),
+                  ],
+                ),
+              ],
             ],
           ),
         ),
@@ -194,24 +315,14 @@ class _TravelHotelSelectCardState extends State<TravelHotelSelectCard> {
   }
 
   Widget _buildHeader(
+    BuildContext context,
     ColorScheme cs,
     TravelPalette palette,
     TravelHotelSelectData data,
   ) {
     return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.center,
       children: <Widget>[
-        Container(
-          width: 30,
-          height: 30,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: palette.green.withValues(alpha: .12),
-            borderRadius: BorderRadius.circular(9),
-          ),
-          child: Icon(Icons.hotel_rounded, size: 17, color: palette.green),
-        ),
-        const SizedBox(width: 9),
         Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -222,17 +333,22 @@ class _TravelHotelSelectCardState extends State<TravelHotelSelectCard> {
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                   fontSize: 15,
-                  fontWeight: FontWeight.w700,
+                  fontWeight: FontWeight.w800,
                   color: cs.onSurface,
                 ),
               ),
-              const SizedBox(height: 3),
-              Text(
-                data.dateLabel,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
-              ),
+              if (data.dateLabel.isNotEmpty) ...<Widget>[
+                const SizedBox(height: 2),
+                Text(
+                  data.dateLabel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              ],
             ],
           ),
         ),
@@ -240,217 +356,318 @@ class _TravelHotelSelectCardState extends State<TravelHotelSelectCard> {
     );
   }
 
-  Widget _buildRow(
+  Widget _buildCategoryBar(
+    BuildContext context,
+    ColorScheme cs,
+    TravelPalette palette,
+    TravelHotelSelectData data, {
+    required int hotelCount,
+    required int homestayCount,
+  }) {
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    return Container(
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: dark ? const Color(0xFF17191E) : cs.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(
+          color: dark
+              ? const Color(0x1FFFFFFF)
+              : cs.outlineVariant.withValues(alpha: .35),
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          _categoryPill(
+            cs,
+            palette,
+            label: "酒店",
+            count: hotelCount,
+            selected: _category == _catHotel,
+            onTap:
+                hotelCount == 0 ? null : () => _switchCategory(data, _catHotel),
+          ),
+          const SizedBox(width: 2),
+          _categoryPill(
+            cs,
+            palette,
+            label: "民宿",
+            count: homestayCount,
+            selected: _category == _catHomestay,
+            onTap: homestayCount == 0
+                ? null
+                : () => _switchCategory(data, _catHomestay),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _categoryPill(
+    ColorScheme cs,
+    TravelPalette palette, {
+    required String label,
+    required int count,
+    required bool selected,
+    VoidCallback? onTap,
+  }) {
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    final Color bg = selected
+        ? palette.green.withValues(alpha: .18)
+        : Colors.transparent;
+    final Color fg = selected
+        ? palette.green
+        : (dark ? const Color(0xFF9AA1AD) : cs.onSurfaceVariant);
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Opacity(
+        opacity: onTap == null ? .45 : 1,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+          decoration: BoxDecoration(
+            color: bg,
+            borderRadius: BorderRadius.circular(999),
+            border: selected
+                ? Border.all(color: palette.green.withValues(alpha: .45))
+                : null,
+          ),
+          child: Text(
+            "$label $count",
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+              color: fg,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHotelCard(
+    BuildContext context,
     ColorScheme cs,
     TravelPalette palette,
     TravelHotelSelectData data,
-    int index,
-  ) {
-    final TravelHotelOption hotel = data.hotels[index];
-    final bool selected = index == _selected;
-    final String meta = hotel.metaLine;
+    TravelHotelOption hotel, {
+    required bool selected,
+    required bool dark,
+  }) {
+    final Color cardBg =
+        dark ? const Color(0xFF17191E) : cs.surfaceContainerHigh;
+    final Color border = selected
+        ? palette.green.withValues(alpha: .75)
+        : (dark ? const Color(0x1FFFFFFF) : cs.outlineVariant.withValues(alpha: .35));
+    final Color sub = dark ? const Color(0xFF9AA1AD) : cs.onSurfaceVariant;
+    final String label = hotel.categoryLabel.trim();
+    final String addressLine = hotel.address.isNotEmpty
+        ? [hotel.star, hotel.address].where((String s) => s.isNotEmpty).join(" · ")
+        : hotel.metaLine;
+
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: () => setState(() => _selected = index),
+      onTap: () => _openDetail(hotel),
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 140),
+        duration: const Duration(milliseconds: 150),
         curve: Curves.easeOut,
-        padding: const EdgeInsets.all(9),
         decoration: BoxDecoration(
-          color: selected ? cs.surfaceContainerLow : Colors.transparent,
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(
-            color: selected
-                ? cs.onSurface.withValues(alpha: .38)
-                : cs.outlineVariant.withValues(alpha: .35),
-          ),
+          color: cardBg,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: border, width: selected ? 1.5 : 1),
+          boxShadow: dark
+              ? const <BoxShadow>[
+                  BoxShadow(
+                    color: Color(0x33000000),
+                    blurRadius: 14,
+                    offset: Offset(0, 4),
+                  ),
+                ]
+              : null,
         ),
-        child: Row(
+        clipBehavior: Clip.antiAlias,
+        child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            Padding(
-              padding: const EdgeInsets.only(top: 18),
-              child: _radio(cs, selected),
-            ),
-            const SizedBox(width: 9),
-            _buildThumb(cs, hotel),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+            SizedBox(
+              height: 160,
+              child: Stack(
+                fit: StackFit.expand,
                 children: <Widget>[
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      Expanded(
-                        child: Text(
-                          hotel.name,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 14,
-                            height: 1.35,
-                            fontWeight: FontWeight.w700,
-                            color: cs.onSurface,
-                          ),
-                        ),
+                  _buildPhoto(cs, hotel),
+                  const DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: <Color>[
+                          Color(0x22000000),
+                          Color(0x00000000),
+                          Color(0xCC000000),
+                        ],
+                        stops: <double>[0, .45, 1],
                       ),
-                      if (hotel.ratingText.isNotEmpty) ...<Widget>[
-                        const SizedBox(width: 6),
-                        Text(
-                          hotel.ratingText,
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
-                            color: palette.green,
-                          ),
-                        ),
-                      ],
-                    ],
+                    ),
                   ),
-                  const SizedBox(height: 5),
-                  Row(
-                    children: <Widget>[
-                      Expanded(
+                  if (label.isNotEmpty)
+                    Positioned(
+                      left: 10,
+                      top: 10,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: const Color(0xB3000000),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
                         child: Text(
-                          meta,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: cs.onSurfaceVariant,
+                          label,
+                          style: const TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                            color: Colors.white,
                           ),
                         ),
                       ),
-                      const SizedBox(width: 6),
-                      // 详情入口恒在：地址/卖点全缺的酒店也能放大到整页。
-                      GestureDetector(
-                        onTap: () => _openDetail(hotel),
+                    ),
+                  if (hotel.ratingText.isNotEmpty)
+                    Positioned(
+                      right: 10,
+                      top: 10,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: palette.green.withValues(alpha: .92),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
                         child: Text(
-                          "详情",
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
-                            color: cs.onSurfaceVariant,
+                          hotel.ratingText,
+                          style: const TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w800,
+                            color: Color(0xFF06150E),
                           ),
                         ),
                       ),
-                    ],
+                    ),
+                  Positioned(
+                    left: 12,
+                    right: 12,
+                    bottom: 10,
+                    child: Text(
+                      hotel.name,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: hotel.name.length > 15 ? 13.5 : 15.5,
+                        height: 1.28,
+                        fontWeight: FontWeight.w800,
+                        color: Colors.white,
+                      ),
+                    ),
                   ),
                 ],
               ),
             ),
-            const SizedBox(width: 10),
-            _buildPrice(cs, palette, hotel, data.nights),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: <Widget>[
+                      if (hotel.nightly != null) ...<Widget>[
+                        Text(
+                          travelYuan(hotel.nightly!),
+                          style: TextStyle(
+                            fontSize: 21,
+                            height: 1.05,
+                            fontWeight: FontWeight.w800,
+                            color: palette.orange,
+                          ),
+                        ),
+                        Padding(
+                          padding: const EdgeInsets.only(left: 2, bottom: 2),
+                          child: Text(
+                            "/晚",
+                            style: TextStyle(fontSize: 11, color: sub),
+                          ),
+                        ),
+                      ] else
+                        Text(
+                          "待核价",
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                            color: sub,
+                          ),
+                        ),
+                      const Spacer(),
+                      Text(
+                        "详情 ›",
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: sub,
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (hotel.nightly != null && hotel.total != null) ...<Widget>[
+                    const SizedBox(height: 3),
+                    Text(
+                      "${data.nights} 晚约 ${travelYuan(hotel.total!)}",
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w700,
+                        color: palette.orange,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 5),
+                  Text(
+                    addressLine,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      height: 1.42,
+                      color: sub,
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ],
         ),
       ),
     );
   }
 
-  Widget _radio(ColorScheme cs, bool selected) {
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 140),
-      width: 18,
-      height: 18,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        border: Border.all(
-          color: selected ? cs.onSurface : cs.outline,
-          width: 1.5,
-        ),
-      ),
-      child: selected
-          ? Container(
-              width: 9,
-              height: 9,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: cs.onSurface,
-              ),
-            )
-          : null,
-    );
-  }
-
-  Widget _buildThumb(ColorScheme cs, TravelHotelOption hotel) {
+  Widget _buildPhoto(ColorScheme cs, TravelHotelOption hotel) {
     final String url = hotel.image.trim();
-    return GestureDetector(
-      onTap: () => _openDetail(hotel),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(8),
-        child: Container(
-          width: 56,
-          height: 56,
-          color: cs.surfaceContainerLow,
-          child: url.isEmpty
-              ? Icon(Icons.photo_outlined, size: 18, color: cs.outlineVariant)
-              : (widget.photoBuilder?.call(context, url) ??
-                  CachedMediaImage(
-                    url: LinkUtils.resolveMediaUrlForHeaders(url),
-                    fit: BoxFit.cover,
-                    errorBuilder: (BuildContext _, Object __, StackTrace? ___) =>
-                        Icon(
-                      Icons.photo_outlined,
-                      size: 18,
-                      color: cs.outlineVariant,
-                    ),
-                  )),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildPrice(
-    ColorScheme cs,
-    TravelPalette palette,
-    TravelHotelOption hotel,
-    int nights,
-  ) {
-    if (hotel.nightly == null) {
-      return Text(
-        "待核价",
-        style: TextStyle(
-          fontSize: 12.5,
-          fontWeight: FontWeight.w600,
-          color: cs.onSurfaceVariant,
-        ),
+    if (url.isEmpty) {
+      return Container(
+        color: cs.surfaceContainerLow,
+        alignment: Alignment.center,
+        child: Icon(Icons.photo_outlined, size: 28, color: cs.outlineVariant),
       );
     }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.end,
-      children: <Widget>[
-        Text.rich(
-          TextSpan(
-            children: <InlineSpan>[
-              TextSpan(
-                text: travelYuan(hotel.nightly!),
-                style: TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w800,
-                  color: cs.onSurface,
-                ),
-              ),
-              TextSpan(
-                text: "/晚",
-                style: TextStyle(fontSize: 10.5, color: cs.onSurfaceVariant),
-              ),
-            ],
+    final Widget image = widget.photoBuilder?.call(context, url) ??
+        CachedMediaImage(
+          url: LinkUtils.resolveMediaUrlForHeaders(url),
+          fit: BoxFit.cover,
+          errorBuilder: (BuildContext _, Object __, StackTrace? ___) =>
+              Container(
+            color: cs.surfaceContainerLow,
+            alignment: Alignment.center,
+            child:
+                Icon(Icons.photo_outlined, size: 28, color: cs.outlineVariant),
           ),
-        ),
-        const SizedBox(height: 3),
-        Text(
-          hotel.total != null
-              ? "$nights 晚 ${travelYuan(hotel.total!)}"
-              : "待核价",
-          style: TextStyle(
-            fontSize: 10.5,
-            fontWeight: FontWeight.w600,
-            color: palette.orange,
-          ),
-        ),
-      ],
-    );
+        );
+    return SizedBox.expand(child: image);
   }
 }

@@ -73,6 +73,41 @@ if (-not $SkipFreshnessCheck) {
   Write-Host 'dist 新鲜度 OK（src 无未编译产物）'
 }
 
+# ── 0.6 关键回归门禁（2026-12-30 事故加固）──
+# 流式净化吞换行把 Markdown 结构压成一行、粉丝玩笑落成字面配偶事实、短期上下文回潮跑增量摘要
+# ——这三类回归都曾被漏测带上线。部署前强制跑对应回归测试，不过就不打包。
+Write-Host '== [0.6/5] 关键回归门禁 =='
+# 逐文件跑：部分 Node 版本多文件 --test 只打印首个文件结果，会静默漏测其余门禁。
+$gateTests = @(
+  'test/stream-meta-filter.test.ts',
+  'test/chat-context-truncate.test.ts',
+  'test/fandom-fact-grounding.test.ts',
+  'test/render-pipeline-invariants.test.ts',
+  'test/internal-frames.test.ts',
+  'test/reply-envelope.test.ts',
+  'test/next-up-variants.test.ts',
+  'test/render-protocol.test.ts',
+  'test/render-forms-coverage.test.ts',
+  'test/stream-marker-guard.test.ts',
+  'test/stream-segmenter-live.test.ts',
+  'test/chat-thread-store.test.ts',
+  'test/memory-context-compiler.test.ts',
+  'test/memory-slots.test.ts',
+  'test/active-goals-injection.test.ts',
+  'test/reminder-receipt-integration.test.ts'
+)
+$gateFailed = @()
+Push-Location (Join-Path $Repo 'server')
+foreach ($gateTest in $gateTests) {
+  & node --import tsx --test $gateTest *> $null
+  if ($LASTEXITCODE -ne 0) { $gateFailed += $gateTest }
+}
+Pop-Location
+if ($gateFailed.Count -gt 0) {
+  throw ("关键回归测试未通过，禁止部署：" + ($gateFailed -join ', '))
+}
+Write-Host ("关键回归门禁 OK（{0} 项：换行/硬截断/玩笑不落事实/统一渲染金样/流式净化/信封可逆）" -f $gateTests.Count)
+
 # ── 1. 打包（源码无关：dist/配置/锁文件；node_modules 在服务器端按 Linux 重装） ──
 if (-not $SkipPackage) {
   Write-Host '== [1/5] 打包精简产物 =='

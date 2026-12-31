@@ -223,7 +223,6 @@ void main() {
       child: MobileLibraryPage(
         client: _MockJsonHttp(_richLibraryBody()),
         onGoToChat: (_) {},
-        onEditImage: (_, __) async {},
       ),
     ));
     await _settle(tester);

@@ -96,7 +96,7 @@ export function buildRoutingEvalCorpus(): ChatCompletionTool[] {
       type: "function",
       function: {
         name: slot,
-        description: `【${manifest.displayName}·专家入口】${manifest.whenToUse.join("；")}。\n动作：${actionDesc}`,
+        description: `【${manifest.displayName}】${manifest.whenToUse.join("；")}。\n动作：${actionDesc}`,
         parameters: {
           type: "object",
           properties: { action: { type: "string", enum: manifest.entry.actions } },
@@ -111,7 +111,7 @@ export function buildRoutingEvalCorpus(): ChatCompletionTool[] {
       type: "function",
       function: {
         name: "travel.navigate",
-        description: "导航去某地：下发路线导航卡（travel 专家 navigate 动作别名）",
+        description: "导航去某地：下发路线导航卡（travel 的 navigate 动作别名）",
         parameters: { type: "object", properties: {}, additionalProperties: true } as never,
       },
     });

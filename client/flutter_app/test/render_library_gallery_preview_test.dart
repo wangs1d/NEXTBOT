@@ -196,7 +196,6 @@ void main() {
         home: MobileLibraryPage(
           client: _EmptyLibraryHttp(),
           onGoToChat: (_) {},
-          onEditImage: (_, __) async {},
         ),
       ),
     ));

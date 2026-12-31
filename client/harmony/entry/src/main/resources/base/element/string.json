@@ -1,0 +1,40 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "NextBot 鸿蒙伴随壳 + 桌面服务卡片"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "NextBot：绑定管家、刷新桌面卡片"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "NextBot"
+    },
+    {
+      "name": "widget_label",
+      "value": "NextBot 今日卡片"
+    },
+    {
+      "name": "widget_desc",
+      "value": "数字人 + 现在/下一件 + 倒计时 + 快递账单轮播"
+    },
+    {
+      "name": "widget_2x2_name",
+      "value": "今日 · 小"
+    },
+    {
+      "name": "widget_2x2_desc",
+      "value": "数字人 + 正在做的事 / 下一件事 + 倒计时，空闲时说句话"
+    },
+    {
+      "name": "widget_4x2_name",
+      "value": "今日 · 宽"
+    },
+    {
+      "name": "widget_4x2_desc",
+      "value": "数字人 + 现在 / 下一件 + 倒计时 + 快递账单提醒，可点直达"
+    }
+  ]
+}

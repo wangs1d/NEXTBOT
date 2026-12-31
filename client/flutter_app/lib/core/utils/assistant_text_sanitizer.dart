@@ -1,3 +1,48 @@
+/// 统一渲染端不变量（2026-12-30）：空行收敛只作用于围栏代码块之外。
+///
+/// 此前多处 `\n{3,}` 清洗即使没命中任何协议帧也会执行，会把 Markdown 代码块里的
+/// 连续空行压扁。围栏（``` / ~~~）内逐字保留，仅在正文收敛连续空行。
+String collapseBlankLinesOutsideFences(String text) {
+  if (!text.contains("\n")) return text;
+  final RegExp fenceLine = RegExp(r"^[ \t]*(`{3,}|~{3,})");
+  final RegExp closingFence = RegExp(r"^[ \t]*(?:`{3,}|~{3,})[ \t]*$");
+  final List<String> lines = text.split("\n");
+  final List<String> out = <String>[];
+  String fenceChar = "";
+  int fenceLen = 0;
+  bool prevBlank = false;
+  for (final String line in lines) {
+    final RegExpMatch? m = fenceLine.firstMatch(line);
+    if (fenceChar.isNotEmpty) {
+      out.add(line);
+      if (m != null) {
+        final String marker = m.group(1)!;
+        if (marker.startsWith(fenceChar) &&
+            marker.length >= fenceLen &&
+            closingFence.hasMatch(line)) {
+          fenceChar = "";
+          fenceLen = 0;
+        }
+      }
+      prevBlank = false;
+      continue;
+    }
+    if (m != null) {
+      final String marker = m.group(1)!;
+      fenceChar = marker.substring(0, 1);
+      fenceLen = marker.length;
+      out.add(line);
+      prevBlank = false;
+      continue;
+    }
+    final bool blank = line.trim().isEmpty;
+    if (blank && prevBlank) continue;
+    out.add(line);
+    prevBlank = blank;
+  }
+  return out.join("\n");
+}
+
 /// 单个时间戳帧单元：`[ts...]]`（容忍残缺——`[ts` 与 `]` 之间可为任意非 `]` 字符，
 /// 含换行，如模型复述出的 `[ts\n2026-09-03 21:35:07]`），后接可选的星期与
 /// `[now]`/`[3m ago]` 相对时间记号。与服务端 utils/timestamp-frame.ts 保持同构。
@@ -54,23 +99,22 @@ String stripAssistantTimestampFrames(String text) {
 /// 最后收敛空行。用于 done finalText / 历史加载的兜底清洗。
 String stripAllTimestampFrameLines(String text) {
   if (text.isEmpty || !text.contains("[ts")) return text;
-  return text
+  final String next = text
       .replaceAll(_frameLineRe, "")
-      .replaceAll(_lineStartFrameRe, "")
-      .replaceAll(RegExp(r"\n{3,}"), "\n\n")
-      .replaceAll(RegExp(r"[ \t]+\n"), "\n");
+      .replaceAll(_lineStartFrameRe, "");
+  if (next == text) return text;
+  return collapseBlankLinesOutsideFences(next);
 }
 
 String stripDsmlToolCallMarkup(String text) {
   if (text.isEmpty || !text.toLowerCase().contains("dsml")) return text;
-  return text
+  final String next = text
       .replaceAll(_dsmlToolCallsBlockRe, "")
       .replaceAll(_dsmlOpenToolCallsBlockRe, "")
       .replaceAll(_dsmlInvokeOrParameterBlockRe, "")
-      .replaceAll(_dsmlAnyTagRe, "")
-      .replaceAll(RegExp(r"\n{3,}"), "\n\n")
-      .replaceAll(RegExp(r"[ \t]+\n"), "\n")
-      .trim();
+      .replaceAll(_dsmlAnyTagRe, "");
+  if (next == text) return text;
+  return collapseBlankLinesOutsideFences(next).trim();
 }
 
 /// 线程内部帧标签清单（2026-10-08）。
@@ -194,10 +238,10 @@ String stripSystemFrames(String text) {
     out = next;
   }
   out = out.replaceAll(RegExp(r"</?system>", caseSensitive: false), "");
+  if (out == text) return text;
   // 接缝收敛：帧在开头时剥完会留下起首空行（气泡首行空白）。
-  return out
-      .replaceFirst(RegExp(r"^[ \t]*\n+"), "")
-      .replaceAll(RegExp(r"\n{3,}"), "\n\n");
+  out = out.replaceFirst(RegExp(r"^[ \t]*\n+"), "");
+  return collapseBlankLinesOutsideFences(out);
 }
 
 /// 整条文本是否「只是一个/多个 `<system>` 控制帧」（剥完为空 → 不该显示）。
@@ -325,10 +369,11 @@ String stripRecapEchoBlocks(String text) {
       !text.contains("（本块为历史摘要")) {
     return text;
   }
-  return text
+  final String next = text
       .replaceAll(_recapEchoHintRe, "")
-      .replaceAll(_recapEchoTitleLineRe, "")
-      .replaceAll(RegExp(r"\n{3,}"), "\n\n");
+      .replaceAll(_recapEchoTitleLineRe, "");
+  if (next == text) return text;
+  return collapseBlankLinesOutsideFences(next);
 }
 
 /// 文本开头的连续内部帧（可能连着多个），剥帧留正文。
@@ -339,7 +384,7 @@ final RegExp _internalFrameLeadingRe = RegExp(
 
 /// 剥离文本中的线程内部帧，返回可以展示的正文；剥完为空返回空串
 /// （调用方据此判断本条不该落气泡）。与服务端 `stripInternalFrames` 同构。
-String stripInternalFrames(String text) {
+String stripInternalFrames(String text, {bool preserveWhitespaceOnly = false}) {
   if (text.isEmpty) return text;
   String out = stripSystemReminderBlocks(text)
       .replaceAll(_fenceBlockRe, "")
@@ -351,7 +396,14 @@ String stripInternalFrames(String text) {
     if (next == out) break;
     out = next;
   }
-  out = out.replaceAll(RegExp(r"\n{3,}"), "\n\n");
+  // 没命中任何内部帧就原样返回：旧实现无条件压 \n{3,}，会改坏正常 Markdown。
+  // 整段纯空白在完整文本口径归一为空串；流式逐 chunk 调用保留纯空白 chunk，
+  // 否则换行/缩进 chunk 会被吞掉导致代码块与段落结构塌缩。
+  if (out == text) {
+    if (out.trim().isEmpty && !preserveWhitespaceOnly) return "";
+    return text;
+  }
+  out = collapseBlankLinesOutsideFences(out);
   if (out.trim().isEmpty) return "";
   return out;
 }
@@ -400,17 +452,24 @@ String _stripNextUpProtocolBlocks(String text) {
   if (hasBareEnd) {
     out = out.replaceAll(_bareEndTokenLineRe, "").replaceAll(_bareEndTokenRe, "");
   }
-  return out.replaceAll(RegExp(r"\n{3,}"), "\n\n");
+  if (out == text) return text;
+  return collapseBlankLinesOutsideFences(out);
 }
 
-String stripAssistantProtocolFrames(String text) {
+String stripAssistantProtocolFrames(
+  String text, {
+  bool preserveWhitespaceOnly = false,
+}) {
   // 先剥 recap 回显块，再剥线程内部帧（整块围栏 / 帧整行 / 开头连续帧），
   // 再剥行首时间戳帧、删整行时间戳帧，最后剥 DSML 工具调用标记。
   return stripDsmlToolCallMarkup(
     stripAllTimestampFrameLines(
       stripAssistantTimestampFrames(
         _stripNextUpProtocolBlocks(
-          stripInternalFrames(stripRecapEchoBlocks(text)),
+          stripInternalFrames(
+            stripRecapEchoBlocks(text),
+            preserveWhitespaceOnly: preserveWhitespaceOnly,
+          ),
         ),
       ),
     ),
@@ -428,7 +487,7 @@ class AssistantTextSanitizer {
   String ingest(String chunk) {
     if (chunk.isEmpty) return "";
     if (_resolvedLeadingFrame) {
-      return stripAssistantProtocolFrames(chunk);
+      return stripAssistantProtocolFrames(chunk, preserveWhitespaceOnly: true);
     }
 
     _pending.write(chunk);

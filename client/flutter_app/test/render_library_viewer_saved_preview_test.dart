@@ -3,7 +3,7 @@
 // 输出 test/goldens/library_viewer_saved.png。
 //
 // 走资料库实际使用的 showImagePreviewFullScreenFromUrls：顶部来源标题 + 「1 / 3」，
-// 中间跟手分页大图，底部渐变动作条：来源说明小字 + 「保存到相册」+ 圆形「分享」/「改图」。
+// 中间跟手分页大图，底部渐变动作条：来源说明小字 + 「保存到相册」+ 圆形「分享」。
 // 图片字节经 MediaDiskCache.debugFetch 注入本地素材（与线上同一条落盘/展示链路）。
 library;
 
@@ -144,7 +144,6 @@ void main() {
         "AI 生成 · 来自 周末露营计划 · 12-20 14:21",
         "AI 生成 · 来自 周末露营计划 · 12-20 14:22",
       ],
-      onEdit: (int i, String url) async {},
     ));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
@@ -153,7 +152,7 @@ void main() {
     expect(find.text("1 / 3"), findsOneWidget);
     expect(find.text("保存到相册"), findsOneWidget);
     expect(find.text("分享"), findsOneWidget);
-    expect(find.text("改图"), findsOneWidget);
+    expect(find.text("改图"), findsNothing);
     await _capture(tester, "saved");
   });
 }

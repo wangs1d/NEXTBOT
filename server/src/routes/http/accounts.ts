@@ -83,11 +83,15 @@ function otpEmailHtml(code: string, ttlMinutes: number): string {
 </body></html>`;
 }
 
-/** 安装包下载地址（发版 manifest 现读；未配置 url 时返回 null）。 */
+/**
+ * 手机安装包下载地址（安卓发版清单 client-manifest.android.json 现读，改版自动跟随；
+ * CDN_URL_AUTH_KEY 配置时 readClientManifest 会现签 dl.nextbot.top 的 auth_key）。
+ * 未配置 url 时返回 null。
+ */
 async function betaDownloadUrl(): Promise<string | null> {
   try {
-    const url = (await readClientManifest()).url;
-    return url ? url : null;
+    const manifest = await readClientManifest(null, "android");
+    return manifest.url ? manifest.url : null;
   } catch {
     return null;
   }

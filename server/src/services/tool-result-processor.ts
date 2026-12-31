@@ -17,6 +17,7 @@ import {
   stripRenderDeclarations,
 } from "../utils/render-declaration.js";
 import { canonicalizeDisplayMarkers, stripUnknownProtocolTags } from "../utils/protocol-markers.js";
+import { collapseExtraBlankLinesOutsideFences } from "../utils/text.js";
 
 /** 摘要折叠字数阈值（与 content-summary-service / render-hint-service 保持一致：800。
  *  2026-10-28 定版：正文须超过 800 字才折叠——400 门槛把日常比价/问答回复也折进卡里，
@@ -82,7 +83,7 @@ export function sanitizeModelCardBlocks(text: string): string {
     }
   }
   out += rest;
-  return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  return collapseExtraBlankLinesOutsideFences(out).trim();
 }
 
 /** 模型卡片 JSON 允许的顶层键（裸 JSON 升级时用于确认「这是卡片而不是普通数据」） */
@@ -786,6 +787,7 @@ function buildTravelItineraryCardFromPlan(
 export function stripMediaCardMarker(text: string): string {
   const START = "[AGENT_RESULT_CARD_START]";
   const END = "[AGENT_RESULT_CARD_END]";
+  if (!text.includes(START)) return text;
   let out = "";
   let rest = text;
   // 循环剥除，直到没有完整的一对开始/结束标记（含搜索等链式注入）
@@ -815,7 +817,8 @@ export function stripMediaCardMarker(text: string): string {
     rest = rest.slice(ei + END.length);
   }
   out += rest;
-  return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  if (out === text) return text;
+  return collapseExtraBlankLinesOutsideFences(out).trim();
 }
 
 /**

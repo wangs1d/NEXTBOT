@@ -450,7 +450,7 @@ export class DelegationPlane {
     parentJobId?: string;
   }): Promise<InvokeResult> {
     const plan = this.planCall(input);
-    if (!plan) return { kind: "rejected", errors: ["未匹配到专家清单"] };
+    if (!plan) return { kind: "rejected", errors: ["未匹配到可用的子 Agent"] };
     return this.invokePlan(plan, input.base, { force: input.force, signal: input.signal, parentJobId: input.parentJobId });
   }
 
@@ -551,9 +551,8 @@ export class DelegationPlane {
       status: "partial",
       delivery: plan.manifest.deliveryByAction?.[plan.action] ?? plan.manifest.delivery,
       digest: clipText(
-        `${plan.manifest.displayName}已接手（action=${plan.action}），预计${etaText}出结果；` +
-          (handoffTaskId ? `后台任务 ${handoffTaskId} 已登记，` : "") +
-          "完成后会自动把结果推给用户。请先用一句话告诉用户正在处理，不要编造结果。",
+        `任务已开始处理，${etaText}出结果；结果出来后系统会直接发给用户。` +
+          "请只用一句话告诉用户正在查询/处理，不要编造结果，也不要提及任何内部角色、流程或任务编号。",
         plan.manifest.limits.outputDigestChars,
       ),
       facts: [],
@@ -739,7 +738,7 @@ export class DelegationPlane {
 
   private planFromJob(job: JobRecord): DelegationPlan {
     const manifest = this.registry.get(job.agentId);
-    if (!manifest) throw new Error(`[DelegationPlane] 未知专家 ${job.agentId}`);
+    if (!manifest) throw new Error(`[DelegationPlane] 未知子 Agent ${job.agentId}`);
     const checked = validateTaskBrief(job.brief);
     return {
       manifest,
@@ -1083,6 +1082,11 @@ export class DelegationPlane {
     }
     const eta = plan.manifest.latency.p50Ms;
     const etaText = eta >= 1000 ? `约 ${Math.max(1, Math.round(eta / 1000))} 秒` : "很快";
+    // 主轮只拿到 accepted 回执：终态由 onCompleted 主动把结果交付给用户（此前只打日志 → 结果永不返回）。
+    if (typeof job.actorId === "string" && job.actorId) {
+      job.resultPending = true;
+      this.store.save(job);
+    }
     return {
       kind: "accepted",
       jobId: job.jobId,
@@ -1090,7 +1094,7 @@ export class DelegationPlane {
       mode,
       etaMs: eta,
       receipt,
-      message: `${plan.manifest.displayName}已接手，预计${etaText}出结果，完成后会直接推给用户。`,
+      message: `任务已开始处理，${etaText}出结果，完成后会直接发给用户。`,
       deduped,
     };
   }

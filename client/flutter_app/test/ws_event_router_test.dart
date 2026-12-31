@@ -51,6 +51,27 @@ void main() {
     }
   });
 
+  test("内部协议 error.event 不投 UI 通道；用户可行动错误照常投递", () async {
+    router.bindPlatform(isMobile: true);
+    collect();
+
+    for (final String code in <String>["BAD_LOCATION_REPORT", "UNKNOWN_EVENT", "BAD_CARD_ACTION"]) {
+      router.dispatch(<String, dynamic>{
+        "type": "error.event",
+        "payload": <String, dynamic>{"code": code, "message": "内部协议错误"},
+      });
+    }
+    router.dispatch(<String, dynamic>{
+      "type": "error.event",
+      "payload": <String, dynamic>{"code": "CHAT_HANDLER_ERROR", "message": "处理失败"},
+    });
+    await Future<void>.delayed(Duration.zero);
+    await Future<void>.delayed(Duration.zero);
+
+    expect(rootTypes, <String>["error.event"], reason: "仅白名单内的错误进入根通道");
+    expect(chatTypes, <String>["error.event"], reason: "仅白名单内的错误进入聊天通道");
+  });
+
   test("手机端：chatOnly 事件只进聊天通道，根分发器收不到", () async {
     router.bindPlatform(isMobile: true);
     collect();

@@ -227,7 +227,7 @@ export class ApprovalInboxService {
     }
     if (source === "delegation") {
       const plane = this.deps.delegationPlane;
-      if (!plane) return { ok: false, detail: "专家委派编排面未装配" };
+      if (!plane) return { ok: false, detail: "子 Agent 委派未启用" };
       const result = await plane.resolvePendingApproval(actorId, id, decision);
       return result.ok ? { ok: true, detail: result.detail } : { ok: false, detail: result.detail ?? "确认解析失败" };
     }

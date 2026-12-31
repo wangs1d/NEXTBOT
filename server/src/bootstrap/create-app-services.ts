@@ -16,10 +16,8 @@ import { PictureKitRegistry } from "../services/picture-kit-registry.js";
 import { getChatThreadPersistence } from "../external-model/chat-thread-persist.js";
 import { initThinkingBudget, describeThinkingBudgetForStartup } from "../external-model/thinking-policy.js";
 import { createRecommendationCatalog } from "../recommendation/index.js";
-import { buildCommitmentPrompt, getActiveCommitments } from "../services/commitment-prompt-provider.js";
-import { settleScheduleCommitment, upsertScheduleCommitment } from "../services/commitment-store.js";
 import { pushReminderDirectly, reminderStableMessageId } from "../services/reminder-redelivery-service.js";
-import { ReminderDeliveryLedger, renderDeliveryReceiptBlock } from "../services/reminder-delivery-ledger.js";
+import { ReminderDeliveryLedger } from "../services/reminder-delivery-ledger.js";
 import { buildReminderCardFired } from "../services/reminder-card-state.js";
 import {
   taskCompletionPushSummary,
@@ -36,7 +34,6 @@ import { AgentMemorySyncService } from "../services/agent-memory-sync-service.js
 import { createAgentCore } from "../agent/agent-runtime.js";
 import { DirectRuntimeAdapter, type RuntimeFacade } from "../runtime/runtime-facade.js";
 import { PromptContextBuilder, buildClientSurfacesBlock } from "../agent/prompt-context-builder.js";
-import { buildActiveGoalsPromptBlock } from "../agent/active-goals-prompt.js";
 import { getTaskPlanStore, initTaskPlanStore } from "../agent/task-plan-store.js";
 import { BrowserRuntime, requestBrowserHumanHandoff } from "../services/browser-runtime/index.js";
 import { TaskPlanProbeRunner } from "../agent/task-plan-probe-runner.js";
@@ -1334,6 +1331,10 @@ export async function createAppServices(
 
   // 初始化手机桥接协调器（须在智能提醒系统之前，供智能提醒调度振铃）
   let phoneDataServiceRef: PhoneDataService | null = null;
+  // 手机桥 onSync 节流状态：上次上报的授权组合 + 上次「重连兜底补齐」时间。
+  // 用于把「每次重连都拉两个 Provider」收敛为「授权变化才拉该路 + 10 分钟兜底一次」。
+  const phoneBridgeLastGrant = new Map<string, { sms: boolean; call: boolean }>();
+  const phoneBridgeLastCatchupAt = new Map<string, number>();
   // 手机本机会员短信直读（2026-12-08）：手机上线/绑定后自动回溯订阅扣款短信。
   // 服务在装配后段才创建，这里先声明晚绑定，避免为它调整启动顺序。
   let subscriptionDeviceScanRef: SubscriptionDeviceScanService | null = null;
@@ -1343,25 +1344,45 @@ export async function createAppServices(
         actorId,
         JSON.stringify({ type: ServerEventType.PhoneBridgeSync, payload }),
       );
-      if (payload.phoneBridgeOnline) {
-        // 同步完成后告知客户端刷新「动态」页（2026-12-03）：用户刚授权短信时，
-        // 服务端 register → syncActor 拉到数据，短信卡不必等切 tab 才出现。
-        // 事件走聊天 WS，客户端动态页订阅后静默重拉（hook 驱动，无定时轮询）。
-        void phoneDataServiceRef
-          ?.syncActor(actorId)
-          .then(() => {
-            // 手机刚绑定/上线：设备直读会员短信（非强制，6 小时内不重复扫）
-            void subscriptionDeviceScanRef?.scanActor(actorId);
-            wsConnectionRegistry.trySend(
-              actorId,
-              JSON.stringify({
-                type: ServerEventType.DynamicsUpdated,
-                payload: { source: "phone", at: new Date().toISOString() },
-              }),
-            );
-          })
-          .catch(() => {});
-      }
+      if (!payload.phoneBridgeOnline) return;
+      // 手机桥重连非常频繁（切前台/网络抖动/WS 重建都会触发 onSync）。此前每次重连都
+      // 无条件 pull 短信 + 通话记录，导致手机隐私面板里大量「访问通话记录/短信」记录却
+      // 毫无新数据（2026-12-30 排查）。现在只在两种情况下同步：
+      //   ① 授权状态发生变化 → 只拉刚授权的那一路（不顺手查另一路）；
+      //   ② 距上次重连补齐超过 10 分钟 → 一次兜底补齐（平时由 phone.data.changed hook 驱动）。
+      const info = payload.deviceInfo;
+      const smsGranted = info?.smsReadGranted === true;
+      const callGranted = info?.callLogReadGranted === true;
+      const prevGrant = phoneBridgeLastGrant.get(actorId);
+      phoneBridgeLastGrant.set(actorId, { sms: smsGranted, call: callGranted });
+      const changedKinds: Array<"sms" | "call_log"> = [];
+      if (smsGranted && (!prevGrant || !prevGrant.sms)) changedKinds.push("sms");
+      if (callGranted && (!prevGrant || !prevGrant.call)) changedKinds.push("call_log");
+      const lastCatchup = phoneBridgeLastCatchupAt.get(actorId) ?? 0;
+      const now = Date.now();
+      const catchupDue = changedKinds.length === 0 && now - lastCatchup >= 10 * 60_000;
+      if (changedKinds.length === 0 && !catchupDue) return;
+      phoneBridgeLastCatchupAt.set(actorId, now);
+      // 同步完成后告知客户端刷新「动态」页（2026-12-03）：用户刚授权短信时，
+      // 服务端 register → syncActor 拉到数据，短信卡不必等切 tab 才出现。
+      // 事件走聊天 WS，客户端动态页订阅后静默重拉（hook 驱动，无定时轮询）。
+      const run =
+        changedKinds.length > 0
+          ? Promise.all(changedKinds.map((kind) => phoneDataServiceRef?.syncKind(actorId, kind)))
+          : phoneDataServiceRef?.syncActor(actorId);
+      void Promise.resolve(run)
+        .then(() => {
+          // 手机刚绑定/上线：设备直读会员短信（非强制，6 小时内不重复扫）
+          if (catchupDue) void subscriptionDeviceScanRef?.scanActor(actorId);
+          wsConnectionRegistry.trySend(
+            actorId,
+            JSON.stringify({
+              type: ServerEventType.DynamicsUpdated,
+              payload: { source: "phone", at: new Date().toISOString() },
+            }),
+          );
+        })
+        .catch(() => {});
     },
   });
   // 站内消息的 sms 平台经手机桥真发（SmsManager + 手机确认窗）
@@ -1472,31 +1493,8 @@ export async function createAppServices(
         ? scheduleWsPayloadDeleted(task.sessionId, task.taskId)
         : scheduleWsPayloadFromTask(task, action),
     );
-    // 待办权威源写路径（2026-11-12 根修）：此前 commitments 表只读不写，
-    // 【待办与承诺】块恒空——提醒在对话面只有 scheduleSnapshot 一条命。
-    // created/active → upsert；completed → fulfilled；cancelled/failed/deleted → cancelled。
-    if (task.kind === "reminder") {
-      try {
-        if (action === "created" || (action === "updated" && task.status === "active")) {
-          upsertScheduleCommitment({
-            actorId: task.sessionId,
-            taskId: task.taskId,
-            text: `提醒：${task.shortTitle || task.reminderMessage || task.title || task.description}`,
-            deadline: task.nextRunAt ?? task.runAt,
-            category: task.category,
-          });
-        } else if (action === "updated" && task.status === "completed") {
-          settleScheduleCommitment(task.sessionId, task.taskId, "fulfilled");
-        } else if (
-          action === "deleted" ||
-          (action === "updated" && (task.status === "cancelled" || task.status === "failed"))
-        ) {
-          settleScheduleCommitment(task.sessionId, task.taskId, "cancelled");
-        }
-      } catch {
-        /* 待办同步失败不影响提醒主链路（commitment-store 内部已兜底告警） */
-      }
-      // 提醒结果写回对话线程（2026-11-12 根修「一分钟后就会提醒你」复读事故）：
+    // 2026-12-31：待办/承诺/日程类注入整体下线，不再把日程任务镜像进 commitments 表。
+    // 提醒的权威数据只在 schedule-task-service，需要时由日程工具按需查询。
       // 任务完成/失败时落一条 [后台任务记录] system 帧，下一轮对话天然携带
       // 「这条提醒已触发/没触发」的权威状态，模型不再只能复读历史轮原话。
       if (action === "updated" && (task.status === "completed" || task.status === "failed")) {
@@ -1519,7 +1517,6 @@ export async function createAppServices(
           resultText,
         );
       }
-    }
   });
 
   // 到点提醒手机不在场时的晚绑定回调（2026-11-24 起直接走手机系统推送，
@@ -1848,6 +1845,7 @@ export async function createAppServices(
     subscriptionAuditService,
     billManagementService,
     codeSandboxService,
+    imageGenerationService,
     shoppingOrderService,
     shoppingCompareService,
     agentBrowserService,
@@ -6304,6 +6302,8 @@ export async function createAppServices(
         }
       }
     },
+    // 观测：手机端返回空/报错时在 journal 里留痕（此前只有静默 sync 心跳，无法区分原因）。
+    logger: (level, message) => app.log[level](message),
   });
   phoneDataServiceRef = phoneDataService;
 
@@ -6588,8 +6588,9 @@ export async function createAppServices(
   // 对话历史」都走 getHistoryLanding() 这同一个实例，幂等与「进不进模型线程」的
   // 口径只在这一处管。这里接入模型对话线程写入器（Agent 主动说过的话才进线程）。
   attachHistoryThread((entry) => {
+    // 线程归属以显式 threadId 为准（旁聊 = side:<actor>:<id>），缺省才回落主会话。
     getChatThreadStore().appendAssistantFollowup(
-      resolvePrimaryChatSessionId(entry.actorId),
+      entry.threadId?.trim() || resolvePrimaryChatSessionId(entry.actorId),
       undefined,
       entry.text,
     );
@@ -6799,26 +6800,11 @@ export async function createAppServices(
   goalPlanner.reconcile(getTaskHub());
   capabilityModuleDeps.goalPlanner = goalPlanner;
 
-  // ─── 在办目标进对话面（2026-10-19 三层尺度架构 · P0-A）───
-  // 此前 goal 只在 proactivity 侧存在，prompt 层 grep 零命中：用户在对话里说
-  // "下周去三亚"，当轮答完就蒸发；用户问"那事怎么样了"只能靠记忆模糊召回。
-  // 这里把活跃目标摘要（前 3 条）接进动态层，每轮 ≈100 tokens。
-  agentCore.setActiveGoalsProvider((actorId) =>
-    buildActiveGoalsPromptBlock({ goalBoard, goalPlanner, actorId }),
-  );
-
-  // ─── 待办的权威读取（2026-11-12 写入收敛配套）───
-  // 待办权威源是 agentic_memory.db#commitments（状态机 + 截止时间）；
-  // 原先读的 KV memory_open_loops / memory_commitments 已停写，这里换掉读路径。
-  agentCore.setCommitmentsProvider((actorId) => buildCommitmentPrompt(actorId) ?? null);
-
-  // ─── 提醒触达回执（统一回执层，2026-11-30）───
-  // 弹窗/推送已送达的提醒从台账渲染成回执块进对话 prompt：待办块说"还有什么没办"，
-  // 回执块说"哪些已经送达过"，主动推送/对话都不再把已触达提醒当未完成事项重提。
-  agentCore.setDeliveryReceiptProvider(
-    (actorId) =>
-      renderDeliveryReceiptBlock(reminderDeliveryLedger.recentDeliveredLines(actorId)) ?? null,
-  );
+  // ─── 2026-12-31：待办/承诺/在办/日程/提醒回执不再进每轮 prompt ───
+  // 原先 setActiveGoalsProvider / setCommitmentsProvider / setDeliveryReceiptProvider
+  // 每轮注入【在办】【待办与承诺】【待触发日程】【提醒触达回执】；现已整体下线。
+  // 数据仍留在 GoalBoard / commitments(follow_up) / schedule-task-service / 触达台账，
+  // 由相应工具按需查询，历史事项由 memory.recall 回忆，不再常驻上下文。
 
   // ─── 会话级任务计划（2026-10-19 三层尺度架构 · P0-B）───
   // TaskPlan 是三层尺度里的中间层：单次多步任务、会话内可续跑、完成即归档。
@@ -8237,7 +8223,7 @@ export async function createAppServices(
       listPendingApprovals: (actorId) => agentCore.getDelegationPlane()?.listPendingApprovals(actorId) ?? [],
       resolvePendingApproval: async (actorId, jobId, decision) => {
         const plane = agentCore.getDelegationPlane();
-        if (!plane) return { ok: false, detail: "专家委派编排面未装配" };
+        if (!plane) return { ok: false, detail: "子 Agent 委派未启用" };
         return plane.resolvePendingApproval(actorId, jobId, decision);
       },
     },
@@ -8748,6 +8734,8 @@ export async function createAppServices(
     memorySync: agentMemorySyncService,
     wsRegistry: wsConnectionRegistry,
     now: () => Date.now(),
+    // 未绑定模型 API Key 的账号：开场白照发，但用户发话时不抽任何名字/称呼（回复吃绑定引导文案）。
+    hasModelBinding: (actorId) => Boolean(resolveChatProvider(actorId)?.isEnabled()),
   });
   setOnboardingHintRuntime(onboardingIntroService);
 

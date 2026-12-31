@@ -54,6 +54,12 @@ class MessageBridgeForegroundService : Service() {
         } catch (e: Exception) {
             Log.w(TAG, "sms observer start failed", e)
         }
+        // 通话记录变化监听（2026-12-30）：与短信同一套 hook 机制，新通话即增量同步。
+        try {
+            CallLogChangeObserver.start(this)
+        } catch (e: Exception) {
+            Log.w(TAG, "call log observer start failed", e)
+        }
     }
 
     override fun onDestroy() {
@@ -63,6 +69,11 @@ class MessageBridgeForegroundService : Service() {
             SmsChangeObserver.stop(this)
         } catch (e: Exception) {
             Log.w(TAG, "sms observer stop failed", e)
+        }
+        try {
+            CallLogChangeObserver.stop(this)
+        } catch (e: Exception) {
+            Log.w(TAG, "call log observer stop failed", e)
         }
         Log.i(TAG, "foreground service destroyed")
         super.onDestroy()

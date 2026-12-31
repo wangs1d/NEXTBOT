@@ -1,0 +1,28 @@
+import { chromium } from "../node_modules/playwright/index.mjs";
+import { createRequire } from "node:module";
+import { readFileSync, writeFileSync } from "node:fs";
+const require = createRequire(import.meta.url);
+const pdfjsPath = require.resolve("pdfjs-dist/legacy/build/pdf.js");
+const workerPath = require.resolve("pdfjs-dist/legacy/build/pdf.worker.js");
+const b64 = readFileSync("scratch/test-slides.pdf").toString("base64");
+const browser = await chromium.launch({ args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"] });
+const page = await browser.newPage({ viewport: { width: 960, height: 600 } });
+await page.setContent('<html><body style="margin:0;background:#0b1020;display:flex;align-items:center;justify-content:center;width:960px;height:600px;overflow:hidden"><canvas id="c"></canvas></body></html>');
+await page.addScriptTag({ path: workerPath });
+await page.addScriptTag({ path: pdfjsPath });
+const info = await page.evaluate(async (b64) => {
+  const pdfjs = window.pdfjsLib;
+  const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+  const doc = await pdfjs.getDocument({ data: bytes, useSystemFonts: true }).promise;
+  const p = await doc.getPage(1);
+  const base = p.getViewport({ scale: 1 });
+  const scale = Math.min(920 / base.width, 560 / base.height);
+  const vp = p.getViewport({ scale });
+  const canvas = document.getElementById("c");
+  canvas.width = vp.width; canvas.height = vp.height;
+  await p.render({ canvasContext: canvas.getContext("2d"), viewport: vp }).promise;
+  return { pages: doc.numPages, w: vp.width, h: vp.height };
+}, b64);
+console.log("info", info);
+await page.screenshot({ path: "scratch/test-pdfjs-shot.png" });
+await browser.close();

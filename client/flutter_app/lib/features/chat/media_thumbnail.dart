@@ -21,6 +21,7 @@ class MediaThumbnail extends StatelessWidget {
     this.height,
     this.borderRadius = 8,
     this.fit = BoxFit.cover,
+    this.alignment = Alignment.center,
     this.errorIcon = Icons.broken_image_outlined,
     this.loadingStrokeWidth = 2,
     this.qr = false,
@@ -33,6 +34,7 @@ class MediaThumbnail extends StatelessWidget {
   final double? height;
   final double borderRadius;
   final BoxFit fit;
+  final AlignmentGeometry alignment;
   final IconData errorIcon;
   final double loadingStrokeWidth;
 
@@ -103,6 +105,7 @@ class MediaThumbnail extends StatelessWidget {
         child: CachedMediaImage(
           url: displayUrl,
           fit: fit,
+          alignment: alignment,
           width: width,
           height: height,
           cacheWidth: cacheWidth,

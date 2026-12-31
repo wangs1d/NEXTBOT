@@ -11,6 +11,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { decideRender } from "../src/render/decide.js";
+import { applyDeterministicCards } from "../src/services/deterministic-card-chain.js";
 import { applyBodyForm } from "../src/render/body.js";
 import { applyCards, collectCardPayloads } from "../src/render/cards.js";
 import { getToolResultProcessor } from "../src/services/tool-result-processor.js";
@@ -292,4 +293,33 @@ test("各形态出口：块与路由声明成对出现，可见正文无 JSON", 
     assert.ok(c.out.length > 0, `${c.name}：出口不应为空`);
     assertNoBareJson(c.out, c.name);
   }
+});
+
+test("跨域并行：同轮多个通用列表卡（酒店+机票）各自保留，不再互撞成一张", () => {
+  const hotel = {
+    ok: true,
+    scene: "hotel",
+    sceneLabel: "酒店",
+    count: 2,
+    items: [{ name: "禾木山庄", price: 680 }, { name: "禾木民宿", price: 320 }],
+  };
+  const flight = {
+    ok: true,
+    scene: "flight",
+    sceneLabel: "机票",
+    count: 1,
+    items: [{ name: "阿勒泰-乌鲁木齐", price: 480, departTime: "10:20" }],
+  };
+  const out = applyDeterministicCards({
+    actorId: "u1",
+    text: "已查到酒店和机票。",
+    registryResults: [
+      { toolName: "flyai", result: hotel },
+      { toolName: "flyai", result: flight },
+    ],
+  });
+  assert.equal(out.cards.length, 2, `应保留 2 张卡，实际 ${out.cards.length}`);
+  assert.equal(out.cards[0].cardType, "travel_hotel_select", "酒店结果走带主图的住宿卡");
+  assert.match(String(out.cards[0].title), /住哪/);
+  assert.match(String(out.cards[1].title), /机票实时检索 · 1 条/);
 });

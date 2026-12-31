@@ -138,8 +138,27 @@ class PhoneBridgePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         }
     }
 
-    private fun jsonToList(array: org.json.JSONArray): List<Any?> =
-        (0 until array.length()).map { array.opt(it) }
+    /**
+     * org.json.JSONArray → Flutter StandardMessageCodec 可编码的 List<Map>。
+     *
+     * 注意：不能直接返回 `JSONObject` 列表——StandardMessageCodec 不认识
+     * org.json.JSONObject，非空时会抛 Unsupported value，方法回执直接失败，
+     * 表现为「有短信/通话记录也永远同步不上来」（空列表时该问题被掩盖）。
+     */
+    private fun jsonToList(array: org.json.JSONArray): List<Map<String, Any?>> {
+        val out = ArrayList<Map<String, Any?>>(array.length())
+        for (i in 0 until array.length()) {
+            val obj = array.optJSONObject(i) ?: continue
+            val row = HashMap<String, Any?>(obj.length())
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                if (!obj.isNull(key)) row[key] = obj.get(key)
+            }
+            out.add(row)
+        }
+        return out
+    }
 
     // ─── dial：确认后拨出 ───
 

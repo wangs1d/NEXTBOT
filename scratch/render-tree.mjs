@@ -1,0 +1,11 @@
+import { chromium } from "../node_modules/playwright/index.mjs";
+import { readFileSync } from "node:fs";
+const html = readFileSync("scratch/xmas-tree-canvas.html", "utf8");
+const browser = await chromium.launch({ args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"] });
+const ctx = await browser.newContext({ viewport: { width: 800, height: 1000 }, deviceScaleFactor: 2 });
+const page = await ctx.newPage();
+await page.setContent(html, { waitUntil: "load" });
+await page.waitForTimeout(400);
+await page.screenshot({ path: "scratch/xmas-tree-canvas-render.png", type: "png" });
+await browser.close();
+console.log("ok");

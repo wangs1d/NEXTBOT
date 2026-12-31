@@ -1,0 +1,9 @@
+{
+  "name": "entry",
+  "version": "0.1.0",
+  "description": "NextBot entry module: pairing shell + 2x2 / 4x2 home-screen cards",
+  "main": "",
+  "author": "",
+  "license": "",
+  "dependencies": {}
+}

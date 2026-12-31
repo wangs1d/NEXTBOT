@@ -8,6 +8,7 @@ import "package:video_player/video_player.dart";
 
 import "../../core/config/media_url.dart";
 import "../../core/services/video_preview_launcher.dart";
+import "../../core/utils/assistant_text_sanitizer.dart";
 import "media_disk_cache.dart";
 
 /// 视频媒体数据模型（对应后端 [VIDEO_MEDIA_START] 标记中的 JSON）。
@@ -60,10 +61,12 @@ class VideoMediaData {
     return (media: null, cleaned: text);
   }
   final int endIdx = text.indexOf(end, startIdx);
-  final String cleaned = text.replaceFirst(
-    RegExp(RegExp.escape(start) + r"[\s\S]*?" + RegExp.escape(end)),
-    "",
-  ).replaceAll(RegExp(r"\n{3,}"), "\n\n").trim();
+  final String cleaned = collapseBlankLinesOutsideFences(
+    text.replaceFirst(
+      RegExp(RegExp.escape(start) + r"[\s\S]*?" + RegExp.escape(end)),
+      "",
+    ),
+  ).trim();
 
   if (endIdx <= startIdx) {
     return (media: null, cleaned: cleaned);

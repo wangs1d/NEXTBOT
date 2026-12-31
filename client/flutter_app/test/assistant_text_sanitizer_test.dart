@@ -1,6 +1,7 @@
 import "package:flutter_test/flutter_test.dart";
 
 import "package:nextbot/core/utils/assistant_text_sanitizer.dart";
+import "package:nextbot/core/utils/content_summary_parser.dart";
 
 void main() {
   test("strips leading timestamp frame from full text", () {
@@ -148,5 +149,35 @@ void main() {
       sanitizer.ingest("[NEXT_UPSTART]\n- 帮我订酒店\n[NEXT_UP_END]"),
       "",
     );
+  });
+
+  const String markdownGolden = "## 代码示例\n\n```js\nfunction render() {\n  const a = 1;\n\n\n  return a;   \n}\n```\n\n参考 [链接](https://example.com) 和 \\(a^2+b^2=c^2\\)。";
+
+  test("preserves markdown golden text and fenced code blank lines", () {
+    expect(stripAssistantProtocolFrames(markdownGolden), markdownGolden);
+    final AssistantTextSanitizer sanitizer = AssistantTextSanitizer();
+    final StringBuffer out = StringBuffer();
+    for (int i = 0; i < markdownGolden.length; i += 3) {
+      final int end = (i + 3 < markdownGolden.length) ? i + 3 : markdownGolden.length;
+      out.write(sanitizer.ingest(markdownGolden.substring(i, end)));
+    }
+    out.write(sanitizer.drainPending());
+    expect(out.toString(), markdownGolden);
+  });
+
+  test("does not collapse blank lines when text only mentions up/dsml/render/tool_call", () {
+    const String sample = "group up dsml tool_call render\n\n\n```txt\nA\n\n\nB\n```";
+    expect(stripAssistantProtocolFrames(sample), sample);
+    expect(ContentSummaryParser.stripSummaryBlocks(sample), sample);
+  });
+
+  test("stream ingest preserves whitespace-only chunks inside code fences", () {
+    final AssistantTextSanitizer sanitizer = AssistantTextSanitizer();
+    final StringBuffer out = StringBuffer();
+    for (final String chunk in <String>["```js\nconst a = 1;", "\n\n  ", "const b = 2;", "   \n", "```"]) {
+      out.write(sanitizer.ingest(chunk));
+    }
+    out.write(sanitizer.drainPending());
+    expect(out.toString(), "```js\nconst a = 1;\n\n  const b = 2;   \n```");
   });
 }

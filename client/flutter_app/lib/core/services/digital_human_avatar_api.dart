@@ -5,6 +5,7 @@ import "package:http/http.dart" as http;
 
 import "../config/api_config.dart";
 import "digital_human_avatar_store.dart";
+import "digital_human_service_gate.dart";
 
 /// 数字人服务引擎状态（/api/health）。
 ///
@@ -196,8 +197,11 @@ class DigitalHumanAvatarSync {
   }
 
   static Future<void> _run() async {
+    // 按需生命周期的服务默认不常驻：没有界面在占用名额时直接返回，不空等 120s。
+    if (!DigitalHumanServiceGate.hasHolders) return;
     // 冷启动时本地头像扫描是异步的：先等它，避免误判「没换过头像」。
     await DigitalHumanAvatarStore.instance.ready;
+    if (!DigitalHumanServiceGate.hasHolders) return;
     final String? path = DigitalHumanAvatarStore.instance.currentPath;
     if (path == null) return; // 没换过头像：保持内置静态形象
     final File file = File(path);
@@ -209,6 +213,8 @@ class DigitalHumanAvatarSync {
       DigitalHumanEngineState state = DigitalHumanEngineState.unreachable;
       final DateTime deadline = DateTime.now().add(_serviceWait);
       while (DateTime.now().isBefore(deadline)) {
+        // 使用名额已释放（界面关闭/退后台）：立刻停止空等，服务随后会被回收。
+        if (!DigitalHumanServiceGate.hasHolders) return;
         state = await api.engineState();
         if (state != DigitalHumanEngineState.unreachable) break;
         await Future<void>.delayed(const Duration(seconds: 1));

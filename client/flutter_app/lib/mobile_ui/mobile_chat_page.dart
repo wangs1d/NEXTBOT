@@ -247,7 +247,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
     // 上滑加载更早的历史（2026-12-21，对齐主流 IM）：反向列表里更早的消息在
     // 滚动正方向尽头（extentAfter 趋近 0），提前一屏预取下一页，滚到底不空等。
     _scroll.addListener(_maybeLoadOlderHistory);
-    // 资料库空态示例指令 / 全屏看图「改图」的外部预填（2026-12-20）：
+    // 资料库空态示例指令等外部预填（2026-12-20）：
     // 控制器上的两个一次性信号 → 写进输入框 / 待发图片，并立刻清空信号。
     _controller.composerPrefill.addListener(_applyComposerPrefill);
     _controller.composerAttachments.addListener(_applyComposerAttachments);
@@ -283,7 +283,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
   }
 
   /// 外部预填文字 → 输入框（不覆盖用户正在输入的内容优先？这里是明确点击
-  /// 示例指令/改图触发，直接替换输入框并聚焦，用户可改后再发）。
+  /// 示例指令触发，直接替换输入框并聚焦，用户可改后再发）。
   void _applyComposerPrefill() {
     if (!mounted) return;
     final MobileChatController c = _controller;
@@ -298,7 +298,7 @@ class _MobileChatPageState extends State<MobileChatPage> {
     setState(() => _canSend = _canSendNow());
   }
 
-  /// 外部附带图片（改图带原图）→ 待发图片列表，上限与相册选图一致。
+  /// 外部附带图片 → 待发图片列表，上限与相册选图一致。
   void _applyComposerAttachments() {
     if (!mounted) return;
     final MobileChatController c = _controller;
@@ -1255,8 +1255,9 @@ class _MobileChatPageState extends State<MobileChatPage> {
     if (m.role == "user") return core;
     final List<String> followUps = m.followUpPrompts ?? const <String>[];
     if (followUps.isEmpty) return core;
-    // 接续建议：不进助手气泡，逐条渲染成助手侧小泡挂在消息正下方
-    //（左对齐，点击即发送）。
+    // 接续建议（2026-12-29 定稿）：归入输入辅助层，不再做成助手侧气泡——
+    // 顶部「猜你想做」小字 + 竖直轻描边胶囊，与 Agent 回复一眼区分；
+    // 主体点击直接发送，右端 ↓ 只填入输入框（不发送）。
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1265,9 +1266,20 @@ class _MobileChatPageState extends State<MobileChatPage> {
         FollowUpBubbles(
           prompts: followUps,
           onTap: (String prompt) => unawaited(_controller.send(prompt)),
-          bubbleColor: p.assistantBubble,
-          textColor: p.assistantBubbleText,
-          bubbleRadius: MobileTheme.bubbleRadius,
+          bubbleColor: Colors.transparent,
+          textColor: p.textSecondary,
+          borderColor: p.divider,
+          mutedColor: p.textMuted,
+          composerChips: true,
+          onInsert: (String prompt) {
+            _closeAttachPanel();
+            if (_voiceMode) setState(() => _voiceMode = false);
+            _input.value = TextEditingValue(
+              text: prompt,
+              selection: TextSelection.collapsed(offset: prompt.length),
+            );
+            FocusScope.of(context).requestFocus(_composerFocus);
+          },
         ),
       ],
     );

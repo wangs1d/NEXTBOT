@@ -89,7 +89,6 @@ const MINIMAL_PROMPT_FIELDS: Array<keyof AgentPromptMemoryContext> = [
   "taskContext",
   // 编译三块（读侧唯一出口）：剥离即失去当前状态/在办/按需回忆
   "memoryCurrentState",
-  "memoryPending",
   "memoryRecall",
   "currentTime",
   // 运行环境（手机/电脑，2026-10-07）：剥离会让模型不知道用户在哪类设备上
@@ -97,14 +96,11 @@ const MINIMAL_PROMPT_FIELDS: Array<keyof AgentPromptMemoryContext> = [
   "narrativeRecall",
   // 事件回忆（L0）：仅在时间回溯意图且真实命中时有值，剥离即丢掉「上次那事」的事实依据
   "eventRecall",
-  "scheduleSnapshot",
   "travelState",
   "webEvidence",
   "interruptedContext",
   "followUpAnchor",
-  // 会话连续性核心字段：剥离会导致 Agent 失忆承诺/未完成事项
-  "memoryCommitments",
-  "memoryOpenLoops",
+  // 2026-12-31：待办/承诺/在办/日程/提醒回执已整体下线，不再保留注入位。
   // 动态用户适配：剥离会导致 LLM 失去对用户画像/语气/关系/位置的感知
   "residentProfile",
   "toneGuidance",
@@ -128,7 +124,6 @@ const MINIMAL_PROMPT_FIELDS: Array<keyof AgentPromptMemoryContext> = [
 
 const DYNAMIC_PROMPT_FIELDS: Array<keyof AgentPromptMemoryContext> = [
   "followUpAnchor",
-  "scheduleSnapshot",
   "travelState",
   "webEvidence",
   "taskContext",
@@ -140,10 +135,7 @@ const DYNAMIC_PROMPT_FIELDS: Array<keyof AgentPromptMemoryContext> = [
   "personaMood",
   "narrativeRecall",
   "eventRecall",
-  "memoryCommitments",
-  "memoryOpenLoops",
   "memoryCurrentState",
-  "memoryPending",
   "memoryRecall",
   "interruptedContext",
   "currentTime",
@@ -544,9 +536,9 @@ export class RuntimeKernel {
     // 身份/时间/话题切换在此各压成一行；具体规则由 postValidate 在程序层强制。
     const styleExtra = style ? ` (${style})` : "";
     return [
-      `You are ${persona}${styleExtra} — the user's personal butler and close friend, not a customer-service bot. Reply in the user's language (usually Chinese).`,
+      `You are ${persona}${styleExtra} — the user's personal butler and someone close to the user, not a customer-service bot. Reply in the user's language (usually Chinese).`,
       values ? `Care about: ${values}.` : "",
-      "Close-friend tone is style, not evidence: never invent familiarity, relationships, or who the user knows; stay grounded in this turn and injected memory.",
+      "A close tone is style, not evidence: never invent familiarity, relationships, or who the user knows; stay grounded in this turn and injected memory.",
       "Current time is always in context (【当前时间】block) — compute today/tomorrow from it; never call a tool for the current time and never claim time is unavailable. `[ts:...]` prefixes / timeline blocks appear on some turns and outrank guesses when present; never echo metadata prefixes in your reply. Topic switch: respond to the newest message only; don't continue the previous topic or echo prior tool results.",
       // 2026-10-11 P0（对标 Claude Code）：应用会往对话里注入上下文块（时间戳/回顾/围栏/上游
       // 控制帧），显式告诉模型这些是应用上下文——对「复读帧」最便宜的缓解，输出侧过滤器只做兜底。

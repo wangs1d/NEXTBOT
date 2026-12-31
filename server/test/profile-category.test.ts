@@ -22,30 +22,27 @@ const baseSlot: Omit<ProfileSlotInput, "id" | "text"> = {
   freshness: "hot",
 };
 
-test("画像落位：称呼/暂不使用/新学到/较早记录/档案格，一条只落一个位置", () => {
+test("画像落位：称呼/暂不使用/较早记录/档案格，一条只落一个位置（不再有最近新学到）", () => {
   const items: ProfileSlotInput[] = [
     { ...baseSlot, id: "alias", text: "称呼：王哥", field: "称呼" },
     { ...baseSlot, id: "sup", text: "喜欢喝茶", suppressed: true },
-    { ...baseSlot, id: "sprout", text: "关注刘浩存近照", isNew: true, lastConfirmedAt: "2026-12-20T00:00:00Z" },
+    { ...baseSlot, id: "fresh", text: "关注刘浩存近照", isNew: true, lastConfirmedAt: "2026-12-20T00:00:00Z" },
     { ...baseSlot, id: "pinned-new", text: "喜欢跑步", isNew: true, pinned: true, lastConfirmedAt: "2026-12-21T00:00:00Z" },
     { ...baseSlot, id: "old", text: "喜欢摄影", freshness: "archive" },
     { ...baseSlot, id: "profile", text: "居住地：杭州" },
-    // 新但不属于 user_text（例如导入）不进新学到，直接进档案格
     { ...baseSlot, id: "imported", text: "用户住在贵州兴义", isNew: true, sourceType: "import" },
   ];
   const slots = assignProfileSlots(items);
   assert.equal(slots.get("alias"), "alias");
   assert.equal(slots.get("sup"), "suppressed");
-  assert.equal(slots.get("sprout"), "sprout");
+  assert.equal(slots.get("fresh"), "profile");
   assert.equal(slots.get("pinned-new"), "profile");
   assert.equal(slots.get("old"), "archived");
   assert.equal(slots.get("profile"), "profile");
   assert.equal(slots.get("imported"), "profile");
-  // 新学到与档案格互斥：一条只出现一次
-  assert.equal(slots.get("sprout") === "profile", false);
 });
 
-test("画像落位：新学到最多 12 条，其余回落到档案格（不丢也不重复）", () => {
+test("画像落位：近 7 天新增的条目全部直接进档案格，按语义细分展示", () => {
   const items: ProfileSlotInput[] = Array.from({ length: 14 }, (_, i) => ({
     ...baseSlot,
     id: `new-${i}`,
@@ -54,13 +51,8 @@ test("画像落位：新学到最多 12 条，其余回落到档案格（不丢�
     lastConfirmedAt: `2026-12-${String(28 - i).padStart(2, "0")}T00:00:00.000Z`,
   }));
   const slots = assignProfileSlots(items);
-  const sprouts = [...slots.values()].filter((s) => s === "sprout").length;
-  const profiles = [...slots.values()].filter((s) => s === "profile").length;
-  assert.equal(sprouts, 12);
-  assert.equal(profiles, 2);
-  // 最近确认的优先留在新学到
-  assert.equal(slots.get("new-0"), "sprout");
-  assert.equal(slots.get("new-13"), "profile");
+  assert.equal(slots.size, 14);
+  for (let i = 0; i < 14; i++) assert.equal(slots.get(`new-${i}`), "profile");
 });
 
 test("画像落位：切换来源数据里本来就带 suppressed/freshness，不依赖前端判断", () => {

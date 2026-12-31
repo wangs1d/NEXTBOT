@@ -234,3 +234,87 @@ test("attachWeatherFromExecuted: 无天气回执/正文已带标记 → 原文�
     marked,
   );
 });
+
+test("flyai hotel: 酒店列表 → 带主图的住宿卡（图/价/评分/档次/详情链接/只读浏览）", () => {
+  const p = buildToolCard("flyai", {
+    ok: true,
+    scene: "hotel",
+    sceneLabel: "酒店",
+    city: "阿勒泰",
+    keyword: "禾木",
+    checkInDate: "2026-12-30",
+    checkOutDate: "2026-12-31",
+    count: 2,
+    items: [
+      {
+        name: "新疆喀纳斯禾木山庄",
+        price: 573,
+        rating: 4.8,
+        rankLabel: "舒适型",
+        address: "禾木景区内",
+        brandName: "禾木品牌",
+        decorationTime: "2023-11-01",
+        interestsPoi: "近喀纳斯禾木山庄",
+        latitude: 48.57691,
+        longitude: 87.5312,
+        image: "https://img.alicdn.com/a.jpg",
+        bookingUrl: "https://router.feizhu.com/multi/webview?url=x",
+      },
+      { name: "阿勒泰禾木康莱德酒店", price: 5236, image: "https://img.alicdn.com/b.jpg" },
+    ],
+  });
+  assert.ok(p);
+  assert.equal(p.cardType, "travel_hotel_select", "酒店结果走富住宿卡而不是通用列表卡");
+  assert.match(p.title, /住哪 · 阿勒泰 禾木/);
+  const hs = (p.extra as { hotelSelect: Record<string, unknown> }).hotelSelect as {
+    selectable: boolean;
+    nights: number;
+    dateLabel: string;
+    pricePending: boolean;
+    hotels: Array<Record<string, unknown>>;
+  };
+  assert.equal(hs.selectable, false, "查价结果没有选店流程");
+  assert.equal(hs.nights, 1);
+  assert.equal(hs.dateLabel, "12月30日入住 · 12月31日退房 · 1 晚");
+  assert.equal(hs.pricePending, false);
+  assert.equal(hs.hotels.length, 2);
+  assert.equal(hs.hotels[0]!.image, "https://img.alicdn.com/a.jpg");
+  assert.equal(hs.hotels[0]!.nightly, 573);
+  assert.equal(hs.hotels[0]!.total, 573);
+  assert.equal(hs.hotels[0]!.rating, 4.8);
+  assert.equal(hs.hotels[0]!.star, "舒适型");
+  assert.equal(hs.hotels[0]!.latitude, 48.57691);
+  assert.equal(hs.hotels[0]!.longitude, 87.5312);
+  assert.equal(hs.hotels[0]!.brandName, "禾木品牌");
+  assert.equal(hs.hotels[0]!.decorationTime, "2023-11-01");
+  assert.equal(hs.hotels[0]!.interestsPoi, "近喀纳斯禾木山庄");
+  // 名称语义分组：禾木山庄归民宿/客栈且排在酒店前，康莱德归酒店
+  assert.equal(hs.hotels[0]!.category, "homestay");
+  assert.equal(hs.hotels[0]!.categoryLabel, "民宿/客栈");
+  assert.equal(hs.hotels[1]!.name, "阿勒泰禾木康莱德酒店");
+  assert.equal(hs.hotels[1]!.category, "hotel");
+  assert.equal(hs.hotels[1]!.categoryLabel, "酒店");
+  assert.equal(hs.hotels[0]!.bookingUrl, "https://router.feizhu.com/multi/webview?url=x");
+});
+
+test("flyai hotel: 缺日期按单晚起价展示；无主图时 items 仍有兜底清单", () => {
+  const p = buildToolCard("flyai", {
+    ok: true,
+    scene: "hotel",
+    sceneLabel: "酒店",
+    city: "阿勒泰",
+    count: 1,
+    items: [{ name: "某民宿", price: 320 }],
+  });
+  assert.ok(p);
+  const hs = (p.extra as { hotelSelect: Record<string, unknown> }).hotelSelect as {
+    nights: number;
+    dateLabel: string;
+    hotels: Array<Record<string, unknown>>;
+  };
+  assert.equal(hs.nights, 1);
+  assert.match(hs.dateLabel, /单晚起价/);
+  assert.equal(hs.hotels[0]!.total, 320);
+  assert.equal(p.items.length, 1);
+  assert.match(p.items[0]!.text, /¥320 起 某民宿/);
+});

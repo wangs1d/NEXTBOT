@@ -26,6 +26,11 @@ export interface StoredModelKey {
    * 一起读回。缺省/ null = 未实测（回落模型名白名单判断）。
    */
   supportsVision?: boolean | null;
+  /**
+   * 原生 function calling 实测位（2026-12-28 触发源治理）：false = 弱模型/网关把
+   * 调用退化到正文 → 走 lite 工具面。缺省/ null = 未实测（保持完整工具面）。
+   */
+  supportsNativeTools?: boolean | null;
 }
 
 function isStoredModelKey(v: unknown): v is StoredModelKey {
@@ -54,6 +59,7 @@ export function saveModelKey(
   actorId: string,
   binding: { baseUrl: string; apiKey: string; model: string },
   supportsVision?: boolean | null,
+  supportsNativeTools?: boolean | null,
 ): boolean {
   return vault.save(actorId, {
     actorId: String(actorId ?? "").trim(),
@@ -62,6 +68,7 @@ export function saveModelKey(
     model: binding.model,
     savedAt: new Date().toISOString(),
     supportsVision: typeof supportsVision === "boolean" ? supportsVision : null,
+    supportsNativeTools: typeof supportsNativeTools === "boolean" ? supportsNativeTools : null,
   });
 }
 

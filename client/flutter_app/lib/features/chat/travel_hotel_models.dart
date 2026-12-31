@@ -21,6 +21,11 @@ class TravelHotelOption {
     this.star = "",
     this.address = "",
     this.near = "",
+    this.brandName = "",
+    this.decorationTime = "",
+    this.interestsPoi = "",
+    this.category = "",
+    this.categoryLabel = "",
     this.latitude,
     this.longitude,
     this.distanceKm,
@@ -50,6 +55,11 @@ class TravelHotelOption {
       star: json["star"]?.toString() ?? "",
       address: json["address"]?.toString() ?? "",
       near: json["near"]?.toString() ?? "",
+      brandName: json["brandName"]?.toString() ?? "",
+      decorationTime: json["decorationTime"]?.toString() ?? "",
+      interestsPoi: json["interestsPoi"]?.toString() ?? "",
+      category: json["category"]?.toString() ?? "",
+      categoryLabel: json["categoryLabel"]?.toString() ?? "",
       latitude: d("latitude"),
       longitude: d("longitude"),
       distanceKm: d("distanceKm"),
@@ -69,6 +79,20 @@ class TravelHotelOption {
 
   /// 位置卖点（如「近宽窄巷子景区」）
   final String near;
+
+  /// 酒店品牌（飞猪 brandName，平台给了才有）
+  final String brandName;
+
+  /// 酒店装修/开业时间原文（飞猪 decorationTime）
+  final String decorationTime;
+
+  /// 飞猪周边卖点（interestsPoi，如「近喀纳斯禾木山庄」）
+  final String interestsPoi;
+
+  /// 住宿类型：homestay（民宿/客栈）/ hotel（酒店）
+  final String category;
+  final String categoryLabel;
+
   final double? latitude;
   final double? longitude;
 
@@ -110,6 +134,18 @@ class TravelHotelOption {
   /// 「4.8 分」；平台没给评分就不显示。
   String get ratingText =>
       rating != null && rating! > 0 ? "${rating!.toStringAsFixed(1)} 分" : "";
+
+  /// 装修时间展示：`2025-11-12` → `2025年11月`；`2021` → `2021年`。
+  String get decorationText {
+    final String raw = decorationTime.trim();
+    if (raw.isEmpty) return "";
+    final RegExpMatch? m = RegExp(r"^(\d{4})(?:-(\d{1,2}))?").firstMatch(raw);
+    if (m == null) return raw;
+    final String month = m.group(2) ?? "";
+    return month.isEmpty ? "${m.group(1)}年" : "${m.group(1)}年${int.parse(month)}月";
+  }
+
+  bool get hasCoordinates => latitude != null && longitude != null;
 }
 
 class TravelHotelSelectData {
@@ -122,6 +158,7 @@ class TravelHotelSelectData {
     required this.pricePending,
     required this.note,
     required this.hotels,
+    this.selectable = true,
   });
 
   factory TravelHotelSelectData.fromJson(Map<String, dynamic> json) {
@@ -133,6 +170,8 @@ class TravelHotelSelectData {
       dateLabel: json["dateLabel"]?.toString() ?? "",
       pricePending: json["pricePending"] == true,
       note: json["note"]?.toString() ?? "",
+      // 缺省 true（行程定稿后的住宿选择卡）；查价结果卡显式 false = 只读浏览
+      selectable: json["selectable"] != false,
       hotels: <TravelHotelOption>[
         for (final Object? h in (json["hotels"] as List<dynamic>? ?? const <dynamic>[]))
           if (h is Map<String, dynamic>) TravelHotelOption.fromJson(h),
@@ -148,6 +187,9 @@ class TravelHotelSelectData {
   final bool pricePending;
   final String note;
   final List<TravelHotelOption> hotels;
+
+  /// 是否进入「选这家/跳过住宿」回传流程；false 时只浏览看价、可进详情页
+  final bool selectable;
 
   /// 来自卡片载荷；载荷缺失（历史消息/旧服务端）返回 null。
   static TravelHotelSelectData? from(AgentResultData data) {

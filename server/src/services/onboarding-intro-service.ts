@@ -49,6 +49,8 @@ export type OnboardingIntroDeps = {
   memorySync: AgentMemorySyncService;
   wsRegistry: WsConnectionRegistry | null;
   now: () => number;
+  /** 该账号是否已绑定可用的模型 API Key（BYOK）。未绑定：照常发开场白，但用户发话时不抽任何名字/称呼。 */
+  hasModelBinding?: (actorId: string) => boolean;
 };
 
 /** 用户明确拒绝起新名字（「先不用」「就这样」等）：放行阶段，不再追问。 */
@@ -141,14 +143,35 @@ export class OnboardingIntroService {
     }
   }
 
+  /** 账号是否已绑定可用的模型 API Key；未注入（测试/旧装配）按已绑定处理。 */
+  private hasModelBinding(actorId: string): boolean {
+    const check = this.deps.hasModelBinding;
+    if (!check) return true;
+    try {
+      return check(actorId);
+    } catch {
+      return true;
+    }
+  }
+
   /**
    * 用户消息入站时调用（在 prompt 装配之前）：按当前阶段确定性抽取答案并落库。
    * 抽不到答案就保持阶段不变，由 onboardingTurnHint 让模型自然地再问一句。
+   *
+   * 未绑定模型 API Key：照常收开场白，但用户发话时一句都不抽（「嗯嗯」「好的」
+   * 这类应答词不是名字也不是称呼）；这一轮的回复由主链路吃「模型服务还没配置好，
+   * 请到设置→模型绑定 API Key」的绑定引导文案（2026-12-28 定）。
    */
-  async onUserText(actorId: string, text: string): Promise<void> {
+  async onUserText(actorId: string, text: string, deviceClass?: string): Promise<void> {
     const { memorySync, now } = this.deps;
+    if (!this.hasModelBinding(actorId)) return;
     const state = readOnboardingState(memorySync, actorId);
-    if (!state || state.stage === "done") return;
+    if (!state) {
+      // 绑定模型后的第一条消息（此前开场白还没送达成功）：补发开场白，这条不抽。
+      if (deviceClass === "mobile") await this.maybeStart(actorId, "mobile");
+      return;
+    }
+    if (state.stage === "done") return;
 
     if (state.stage === "awaiting_alias") {
       // legacy：改版（2026-11-09）前已开跑的账号仍按旧两步流程走完。
@@ -205,7 +228,7 @@ export class OnboardingIntroService {
           }
         } else {
           nameCandidate =
-            explicitAgentName(numbered[1]) ?? extractAgentName(numbered[1]);
+            explicitAgentName(numbered[1]) ?? extractAgentName(numbered[1], { fromSlot: true });
         }
       }
       if (numbered[2] !== undefined) {
@@ -215,7 +238,7 @@ export class OnboardingIntroService {
             changed = true;
           }
         } else {
-          aliasCandidate = extractUserAlias(numbered[2]);
+          aliasCandidate = extractUserAlias(numbered[2], { fromSlot: true });
         }
       }
       if (numbered[3] !== undefined) {
@@ -266,16 +289,11 @@ export class OnboardingIntroService {
               changed = true;
             }
           }
-        } else if (!explicitAlias && !personality) {
-          nameCandidate = extractAgentName(trimmed);
         }
-      } else if (!aliasDone && !explicitAlias && !personality) {
-        // 名字已经定了：短句优先当作用户称呼的答复（「阿哲」「阿哲就行」）。
-        // 带「你/我」或超过 6 字的短句是任务/答复，不误收成称呼。
-        if (trimmed.length <= 6 && !/[你我他她它]/u.test(trimmed)) {
-          aliasCandidate = extractUserAlias(trimmed);
-        }
+        // 2026-12-28 起：普通消息不再做短句兜底（一句「嗯嗯」曾被当成 Agent 名）。
+        // 只认显式句式（「叫你X」「叫我X」）与编号分点答复；其余交给模型自然确认。
       }
+      // 称呼同理：不再把裸短句兜底成称呼（名字未定时收名字，名字已定后短句也不收）。
     }
 
     // 称呼 → 结构化事实库「称呼」（与画像/人设/prompt 同源）

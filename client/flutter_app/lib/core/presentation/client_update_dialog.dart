@@ -1,4 +1,4 @@
-import "dart:io";
+import "dart:async";
 
 import "package:flutter/material.dart";
 
@@ -35,6 +35,111 @@ Future<void> showClientUpdateDialog({
       forced: forced,
     ),
   );
+}
+
+/// 安装完成后重启应用的「安装完成」提示（安卓）：读取启动时消费的待安装
+/// 标记，当前版本已达标即弹打勾动画，约 2.6s 自动关闭（也可点「完成」）。
+Future<void> showUpdateCompletedDialog({
+  required BuildContext context,
+  required String version,
+  Duration autoCloseAfter = const Duration(milliseconds: 2600),
+}) {
+  return showDialog<void>(
+    context: context,
+    barrierDismissible: true,
+    barrierColor: Colors.black54,
+    builder: (BuildContext ctx) => _UpdateCompletedDialogBody(
+      version: version,
+      autoCloseAfter: autoCloseAfter,
+    ),
+  );
+}
+
+class _UpdateCompletedDialogBody extends StatefulWidget {
+  const _UpdateCompletedDialogBody({
+    required this.version,
+    required this.autoCloseAfter,
+  });
+
+  final String version;
+  final Duration autoCloseAfter;
+
+  @override
+  State<_UpdateCompletedDialogBody> createState() =>
+      _UpdateCompletedDialogBodyState();
+}
+
+class _UpdateCompletedDialogBodyState extends State<_UpdateCompletedDialogBody> {
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _timer = Timer(widget.autoCloseAfter, () {
+      if (mounted) Navigator.of(context).maybePop();
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    return Dialog(
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+        side: BorderSide(color: cs.outline),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 320),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(24, 26, 24, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              UpdateSuccessCheck(
+                size: 56,
+                ink: cs.onSurface,
+                checkColor: cs.surface,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                "安装完成",
+                style: TextStyle(
+                  fontSize: 17,
+                  height: 1.3,
+                  fontWeight: FontWeight.w700,
+                  color: cs.onSurface,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                "已更新到 v${widget.version}",
+                style: TextStyle(
+                  fontSize: 13,
+                  height: 1.4,
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 16),
+              FilledButton(
+                onPressed: () => Navigator.of(context).maybePop(),
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(96, 34),
+                  shape: const StadiumBorder(),
+                ),
+                child: const Text("完成"),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _ClientUpdateDialogBody extends StatefulWidget {
@@ -78,121 +183,218 @@ class _ClientUpdateDialogBodyState extends State<_ClientUpdateDialogBody> {
 
   @override
   Widget build(BuildContext context) {
-    // 配色走主题 ColorScheme：深色/暖米白两套主题各自成立，
-    // 不再写死深色 locationDialog 常量（暖色主题下弹窗不再变成深灰）
     final ColorScheme cs = Theme.of(context).colorScheme;
-    final bool android = Platform.isAndroid;
-    // 手机端标题直接带版本号，正文只放简洁更新说明（不再展示版本箭头与
-    // 安装包直链——手机上那两行对用户没有操作价值）。
-    final String title = widget.forced
-        ? "版本过旧，需要升级"
-        : android
-            ? "发现新版本 v${widget.manifest.latest}"
-            : "发现新版本";
     final List<String> conciseNotes = _conciseNotes(widget.manifest.notes);
-    final String notesBlock =
-        conciseNotes.map((String line) => "· $line").join("\n");
-    final String applyHint = android
-        ? "点击立即升级将在应用内下载新版，完成后按系统提示安装。"
-        : "点击立即升级将在应用内下载新版，完成后重启即完成更新。";
-    final String body;
-    if (widget.forced) {
-      final String reason =
-          "当前版本 v${widget.localVersion} 已不可用，请升级到 v${widget.manifest.latest} 后继续使用。";
-      body = !android
-          ? "$reason\n$applyHint"
-          : notesBlock.isEmpty
-              ? reason
-              : "$reason\n\n$notesBlock";
-    } else if (android) {
-      body = notesBlock.isEmpty
-          ? "建议升级到最新版本，获得更好的使用体验。"
-          : notesBlock;
-    } else {
-      body = "当前 v${widget.localVersion} → 最新 v${widget.manifest.latest}"
-          "${widget.manifest.notes.isEmpty ? "" : "\n\n${widget.manifest.notes}"}";
-    }
+    final String fallbackNote = widget.forced
+        ? "当前版本 v${widget.localVersion} 已不可用，请升级到 v${widget.manifest.latest} 后继续使用。"
+        : "建议升级到最新版本，获得更好的使用体验。";
+    final List<String> notes =
+        conciseNotes.isEmpty ? <String>[fallbackNote] : conciseNotes;
 
-    return PopScope(
-      canPop: !widget.forced,
-      child: Dialog(
-        // 底色/surfaceTint 继承主题 dialogTheme，这里只自带圆角描边
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(14),
-          side: BorderSide(color: cs.outline),
-        ),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 400),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(22, 20, 22, 16),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                Text(
-                  title,
-                  style: TextStyle(
-                    color: cs.onSurface,
-                    fontSize: 18,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  body,
-                  style: TextStyle(
-                    color: cs.onSurfaceVariant.withValues(alpha: 0.92),
-                    fontSize: 15,
-                    height: 1.5,
-                  ),
-                ),
-                if (!android) ...<Widget>[
-                  const SizedBox(height: 12),
-                  // 手动出口（仅桌面）：极端失败场景可复制链接去别处下载
-                  SelectableText(
-                    widget.manifest.url,
-                    style: TextStyle(
-                      color: cs.onSurfaceVariant.withValues(alpha: 0.8),
-                      fontSize: 12,
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 20),
-                if (_flow == null)
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
+    return ListenableBuilder(
+      listenable: _flow ?? const _NeverNotifies(),
+      builder: (BuildContext context, _) {
+        final ClientUpdatePhase? phase = _flow?.phase;
+        final bool canPop =
+            !widget.forced && !(_flow?.blocksDismissal ?? false);
+        final String headline = switch (phase) {
+          null => widget.forced ? "版本过旧，需要升级" : "发现新版本",
+          ClientUpdatePhase.completed => "更新完成",
+          ClientUpdatePhase.downloaded => "准备安装",
+          ClientUpdatePhase.failed => "更新失败",
+          _ => "正在更新",
+        };
+        return PopScope(
+          canPop: canPop,
+          child: Dialog(
+            insetPadding: const EdgeInsets.symmetric(horizontal: 26),
+            backgroundColor: cs.surfaceContainerHigh,
+            surfaceTintColor: Colors.transparent,
+            elevation: 12,
+            shadowColor: Colors.black.withValues(alpha: 0.45),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(26),
+              side: BorderSide(
+                color: cs.onSurface.withValues(alpha: 0.07),
+              ),
+            ),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 380),
+              child: AnimatedSize(
+                duration: const Duration(milliseconds: 220),
+                curve: Curves.easeOutCubic,
+                alignment: Alignment.topCenter,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 24, 24, 18),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: <Widget>[
-                      if (!widget.forced) ...<Widget>[
-                        TextButton(
-                          autofocus: true,
-                          onPressed: () => Navigator.pop(context),
-                          style: TextButton.styleFrom(
-                            foregroundColor: cs.onSurfaceVariant,
+                      // 头部：品牌小标 + 标题（版本号做成轻量胶囊），不加应用图标
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Text(
+                            "NEXTBOT",
+                            style: TextStyle(
+                              fontSize: 11,
+                              height: 1.2,
+                              letterSpacing: 0.8,
+                              fontWeight: FontWeight.w700,
+                              color: cs.onSurfaceVariant
+                                  .withValues(alpha: 0.85),
+                            ),
                           ),
-                          child: const Text("暂不更新"),
-                        ),
-                        const SizedBox(width: 8),
-                      ],
-                      // 主按钮继承主题 filledButtonTheme（含暖色配色）
-                      FilledButton(
-                        onPressed: _startFlow,
-                        child: const Text("立即升级"),
+                          const SizedBox(height: 4),
+                          Row(
+                            children: <Widget>[
+                              Flexible(
+                                child: Text(
+                                  headline,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: cs.onSurface,
+                                    fontSize: 20,
+                                    height: 1.25,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 3,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: cs.onSurface.withValues(alpha: 0.08),
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Text(
+                                  "v${widget.manifest.latest}",
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    height: 1.2,
+                                    fontWeight: FontWeight.w700,
+                                    color:
+                                        cs.onSurface.withValues(alpha: 0.75),
+                                    fontFeatures: const <FontFeature>[
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
                       ),
+                      const SizedBox(height: 20),
+                      if (_flow == null) ...<Widget>[
+                        for (int i = 0; i < notes.length; i += 1) ...<Widget>[
+                          if (i > 0) const SizedBox(height: 8),
+                          _NoteLine(text: notes[i], color: cs.onSurfaceVariant),
+                        ],
+                        const SizedBox(height: 24),
+                        // 主按钮整宽胶囊，次操作作为下方文字按钮（主流更新弹窗布局）
+                        FilledButton(
+                          onPressed: _startFlow,
+                          style: FilledButton.styleFrom(
+                            minimumSize: const Size.fromHeight(46),
+                            shape: const StadiumBorder(),
+                          ),
+                          child: const Text(
+                            "立即升级",
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                        if (!widget.forced) ...<Widget>[
+                          const SizedBox(height: 4),
+                          TextButton(
+                            autofocus: true,
+                            onPressed: () => Navigator.pop(context),
+                            style: TextButton.styleFrom(
+                              foregroundColor: cs.onSurfaceVariant,
+                              minimumSize: const Size.fromHeight(40),
+                              shape: const StadiumBorder(),
+                            ),
+                            child: const Text(
+                              "暂不更新",
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ] else
+                        ClientUpdateFlowView(
+                          controller: _flow!,
+                          showCancel: !widget.forced,
+                          onDismiss: () => Navigator.pop(context),
+                        ),
                     ],
-                  )
-                else
-                  ClientUpdateFlowView(
-                    controller: _flow!,
-                    showCancel: !widget.forced,
-                    onDismiss: () => Navigator.pop(context),
                   ),
-              ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// 单条更新说明：小圆点 + 文本，避免「· 」符号在窄卡里显得粗糙
+class _NoteLine extends StatelessWidget {
+  const _NoteLine({required this.text, required this.color});
+
+  final String text;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        Padding(
+          padding: const EdgeInsets.only(top: 7),
+          child: Container(
+            width: 4,
+            height: 4,
+            decoration: BoxDecoration(
+              color: color.withValues(alpha: 0.55),
+              shape: BoxShape.circle,
             ),
           ),
         ),
-      ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Text(
+            text,
+            style: TextStyle(
+              color: color.withValues(alpha: 0.92),
+              fontSize: 13.5,
+              height: 1.55,
+            ),
+          ),
+        ),
+      ],
     );
   }
+}
+
+/// 占位 Listenable（_flow 为 null 时给 ListenableBuilder 用）
+class _NeverNotifies implements Listenable {
+  const _NeverNotifies();
+  @override
+  void addListener(VoidCallback listener) {}
+  @override
+  void removeListener(VoidCallback listener) {}
 }
 
 /// 更新说明拆成弹窗短行：清单 notes 里用换行或中英文分号分隔的条目逐条展示

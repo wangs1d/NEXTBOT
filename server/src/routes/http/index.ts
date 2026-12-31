@@ -69,6 +69,7 @@ import { registerVoiceRealtimeRoutes } from "./voice-realtime.js";
 import { registerUserPreferencesRoutes } from "./user-preferences.js";
 import { registerUserSettingsRoutes } from "./user-settings.js";
 import { registerAgentAvatarRoutes } from "./agent-avatar.js";
+import { registerDigitalHumanRoutes } from "./digital-human.js";
 import { registerFeedbackRoutes } from "./feedback.js";
 import { registerAdminAuthRoutes } from "./admin-session-auth.js";
 import { installAdminConsoleLoopbackGate } from "./admin-console-gate.js";
@@ -94,6 +95,7 @@ import { registerVoiceMessageRoutes } from "./voice-messages.js";
 import { registerImageFileRoutes } from "./image-files.js";
 import { registerPictureRoutes } from "./picture.js";
 import { registerGalleryWallRoutes } from "./gallery-wall.js";
+import { registerCodeArtifactRoutes } from "./code-artifacts.js";
 import { registerVideoProxyRoutes } from "./video-files.js";
 import { registerMediaStreamProxyRoutes, registerMediaLyricRoutes } from "./media.js";
 import { registerUserFileRoutes } from "./user-files.js";
@@ -208,6 +210,8 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
   registerPictureRoutes(app, { pictureKits: deps.pictureKits });
   // 3D 照片墙（自包含页面 + 贴墙布局 + 视觉分析触发；见 gallery-wall.ts）
   registerGalleryWallRoutes(app, { pictureKits: deps.pictureKits });
+  // 代码作品预览（Agent 用 HTML/SVG 画图 → 真实渲染 + 截图 + 卡片）
+  registerCodeArtifactRoutes(app);
   registerVideoProxyRoutes(app);
   registerMediaStreamProxyRoutes(app);
   registerMediaLyricRoutes(app);
@@ -383,6 +387,8 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
   registerUserSettingsRoutes(app);
   // 数字人头像账号级持久化（跨设备/重装恢复 + 启动预加载）
   registerAgentAvatarRoutes(app);
+  // 数字人服务（uvicorn :8765）按需生命周期：ensure 拉起 / release 释放端口 / status 查询
+  registerDigitalHumanRoutes(app);
   registerAgentHomepageRoutes(app, {
     agentActivityStore: deps.agentActivityStore,
     agentMemorySyncService: deps.agentMemorySyncService,
@@ -446,8 +452,13 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
     // 想法建议（动态页顶部想法卡；2026-12-21 从主对话改回动态页）
     ideas: deps.ideasService ?? null,
   });
-  // 今日看板（常驻通知 + 桌面小组件共用；2026-12-12 起只出一句安心话）
-  registerTodayBoardRoutes(app);
+  // 今日看板 v2（2026-12-30）：常驻通知 + 桌面小组件（2×2 / 4×2）共用；
+  // 日程槽 + 快递/账单/重要日子轮播，数据源缺哪个少哪档。
+  registerTodayBoardRoutes(app, {
+    scheduleTasks: deps.scheduleTaskService,
+    ledger: deps.billParcelLedger ?? null,
+    importantDates: deps.importantDateService ?? null,
+  });
   // Body Center 路由（bodyCenter 为 null 时端点返回 503 not enabled）
   registerBodyRoutes(app, deps);
   // 购物建议能力（runtime 内置；商品图/商品库只读端点）

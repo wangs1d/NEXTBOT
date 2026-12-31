@@ -44,6 +44,13 @@ export class UserByokProvider extends AbstractChatProvider {
    * null = 未测出（旧落盘绑定 / 探针网络抖动），回落模型名白名单判断。
    */
   private visionCapability: boolean | null;
+  /**
+   * 原生 function calling 能力实测位（2026-12-28 触发源治理）。
+   * false = 绑定探针实测该模型 200 但把工具调用退化到正文（弱模型/网关降级）：
+   * 走 lite 档（小工具集 + 低温度 0.4），不再给 25 个工具 + 0.85 高采样。
+   * true / null = 未命中（保持完整工具面，行为不变）。
+   */
+  private nativeToolsCapability: boolean | null;
 
   constructor(params: {
     baseUrl: string;
@@ -51,10 +58,13 @@ export class UserByokProvider extends AbstractChatProvider {
     model: string;
     /** 绑定校验时的视觉能力实测结论；缺省 = 未实测 */
     supportsVision?: boolean | null;
+    /** 绑定校验时的原生 function calling 实测结论；缺省 = 未实测 */
+    supportsNativeTools?: boolean | null;
   }) {
     super();
     this.model = params.model;
     this.visionCapability = params.supportsVision ?? null;
+    this.nativeToolsCapability = params.supportsNativeTools ?? null;
     this.client = new OpenAI({
       apiKey: params.apiKey,
       baseURL: params.baseUrl,
@@ -68,6 +78,18 @@ export class UserByokProvider extends AbstractChatProvider {
     if (typeof supportsVision === "boolean") {
       this.visionCapability = supportsVision;
     }
+  }
+
+  /** 绑定复用路径补充原生工具能力实测位（只进不退：null/undefined 不覆盖已有结论）。 */
+  setNativeToolsCapability(supportsNativeTools: boolean | null | undefined): void {
+    if (typeof supportsNativeTools === "boolean") {
+      this.nativeToolsCapability = supportsNativeTools;
+    }
+  }
+
+  /** 弱模型 lite 档判定：仅当探针实测「不回原生 tool_calls」时为 true。 */
+  liteToolProfile(): boolean {
+    return this.nativeToolsCapability === false;
   }
 
   /** BYOK 视觉判据：实测能力位优先，未实测才回落模型名白名单。 */
@@ -101,7 +123,15 @@ export class UserByokProvider extends AbstractChatProvider {
     ) {
       out.fastProfile = true;
     }
-    const merged = { ...this.chatSamplingBoostExtraBody(effectiveStreamOpts), ...out };
+    const merged: Record<string, unknown> = {
+      ...this.chatSamplingBoostExtraBody(effectiveStreamOpts),
+      ...out,
+    };
+    // lite 档（弱模型）：压低采样温度，减少胡言/复读/吐非结构化 JSON 的概率。
+    // 覆盖对话面默认的 0.85 高采样（放在最后，确保优先生效）。
+    if (this.liteToolProfile()) {
+      merged.temperature = 0.4;
+    }
     return Object.keys(merged).length > 0 ? merged : undefined;
   }
 

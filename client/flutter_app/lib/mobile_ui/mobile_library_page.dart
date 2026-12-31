@@ -42,7 +42,7 @@ import "startup_media_prefetch.dart";
 ///   行程 = 封面大卡（看行程）；图片 = 相册卡（点缩略图直接全屏、点底栏进图集）；
 ///   文件 = 后缀字标行卡（打开）；笔记 = 便签卡（正文预览，点开看全文）；
 /// - 图片：按日期分段的 3 列图库，右上「选择」进入多选，批量保存到相册；
-/// - 全屏看图：顶部来源标题 + 张数，底部来源小字 + 保存到相册 / 分享 / 改图；
+/// - 全屏看图：顶部来源标题 + 张数，底部来源小字 + 保存到相册 / 分享；
 /// - 空态：插画 + 说明 + 2×2 示例指令 + 「去对话」主按钮（可预填指令）。
 ///
 /// 数据源：GET /api/library/items（groups 字段由服务端按 sessionId / turnId 聚）。
@@ -51,7 +51,6 @@ class MobileLibraryPage extends StatefulWidget {
     super.key,
     this.client,
     this.onGoToChat,
-    this.onEditImage,
   });
 
   /// 注入 http client(测试用)。
@@ -60,9 +59,6 @@ class MobileLibraryPage extends StatefulWidget {
   /// 空态示例指令 / 「去对话」入口：切到对话 tab 并把示例文案预填进输入框
   /// （空串 = 只切 tab）。
   final void Function(String prompt)? onGoToChat;
-
-  /// 全屏看图「改图」：把当前图（url + 文件名）带回对话并预填改图指令。
-  final Future<void> Function(String url, String fileName)? onEditImage;
 
   @override
   State<MobileLibraryPage> createState() => MobileLibraryPageState();
@@ -829,10 +825,6 @@ class MobileLibraryPageState extends State<MobileLibraryPage> {
       index: index.clamp(0, urls.length - 1),
       source: title,
       captions: captions,
-      onEdit: widget.onEditImage == null
-          ? null
-          : (int i, String url) =>
-              widget.onEditImage!(url, photos[i].fileName),
     ));
   }
 

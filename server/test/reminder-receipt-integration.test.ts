@@ -76,7 +76,8 @@ test("集成链：到点触发 → 弹窗送达记账 → 任务收口 → 回�
     const instanceKey = reminderInstanceKey(created.taskId, runAt, false);
     assert.equal(ledger.wasDelivered(instanceKey), true, "弹窗送达必须进台账");
 
-    // ③ 对话面：回执块渲染 + 装配器出【提醒触达回执】家族块
+    // ③ 对话面：2026-12-31 起提醒回执不再进每轮 prompt（对话面不注入该块）；
+    // 主动性面仍保留「已触达」回执事实。
     const lines = ledger.recentDeliveredLines(session);
     assert.equal(lines.length, 1);
     assert.match(lines[0]!, /已弹窗送达「产品评审会」/);
@@ -84,14 +85,13 @@ test("集成链：到点触发 → 弹窗送达记账 → 任务收口 → 回�
     assert.match(receipt!, /禁止再当作未完成事项提起/);
     const dialogPrompt = buildLayeredSystemPrompt("你是用户的私人 Agent。", {
       reminderDeliveryReceipt: receipt,
-      // 对照：待办块此刻应为空（任务已 completed，commitments 已收口）
     });
-    assert.match(dialogPrompt, /【提醒触达回执】/);
-    assert.match(dialogPrompt, /已弹窗送达「产品评审会」/);
+    assert.doesNotMatch(dialogPrompt, /【提醒触达回执】/);
+    assert.doesNotMatch(dialogPrompt, /已弹窗送达「产品评审会」/);
     assert.doesNotMatch(
       dialogPrompt,
-      /【待办与承诺】/,
-      "已办结提醒不得再以待办/未完成事项块形态出现",
+      /【待办与承诺】|未完成事项/,
+      "待办/未完成事项类块不得进入对话 prompt",
     );
 
     // ④ 主动性面：pulse 材料拿到同一份回执，纪律行封死重提角度

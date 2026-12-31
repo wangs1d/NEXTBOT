@@ -11,6 +11,8 @@ import "package:path_provider/path_provider.dart";
 import "package:record/record.dart";
 import "package:sherpa_onnx/sherpa_onnx.dart" as sherpa;
 
+import "voice_noise_suppressor.dart";
+
 /// 手机端输入框「按住说话」的语音识别（2026-12-18 换 SenseVoice，端侧离线）。
 ///
 /// 链路：`record` 取 16k / 单声道 / PCM16 的实时流 → **UI isolate 只做转发**
@@ -154,7 +156,10 @@ class MobileVoiceInput {
           sampleRate: kMobileVoiceSampleRate,
           numChannels: 1,
           // 默认 MIC 音源：VOICE_RECOGNITION 在部分国产 ROM 上会被系统语音
-          // 服务占用/静音或改采样率，导致整句识别为空；不开 autoGain/echoCancel。
+          // 服务占用/静音或改采样率，导致整句识别为空。只开系统自带的降噪
+          // 效果（机型支持才生效，不支持则无操作），不开 autoGain/echoCancel；
+          // 更重的降噪在识别 isolate 里做 GTCRN + 谱减，不依赖 ROM 实现。
+          noiseSuppress: true,
         ),
       );
       _audioSub = audio.listen(
@@ -596,6 +601,12 @@ const int kTailSilenceMs = 600;
 const double kVoiceRms = 0.010;
 const double kSilenceRms = 0.003;
 
+/// RMS 幅度转 dBFS（仅诊断统计用，夹住 -100dB 防 log(0)）。
+double _rmsToDb(double rms) {
+  final double v = rms < 1e-5 ? 1e-5 : rms;
+  return 20 * log(v) / ln10;
+}
+
 /// 提前定稿后仍可能继续说（用户按住只是停顿了一下）。若静音定稿后又检测到
 /// 足够长的语音，就开新段继续识别，把文本续写在定稿后面，不吞字。
 const int kResumeVoiceMs = 320;
@@ -657,13 +668,17 @@ const String _kAsrAssetDir = "assets/asr/sense-voice";
 const String _kModelDirName = "sense-voice";
 
 /// 缓存标记版本：换模型时改这里，旧的磁盘缓存会被整份重抄。
+/// 2026-12-30：加入 GTCRN 流式 AI 降噪模型（denoise_gtcrn.onnx，约 0.5MB）。
 const String _kModelVersion =
-    "sense-voice-zh-en-ja-ko-yue-2024-07-17-int8-2026-12-18";
+    "sense-voice-zh-en-ja-ko-yue-2024-07-17-int8-2026-12-30-denoise";
 
-/// SenseVoice int8 模型两件套（模型 + tokens）。
+/// SenseVoice int8 模型两件套（模型 + tokens）+ GTCRN 降噪模型。
+/// GTCRN 来自 sherpa-onnx `speech-enhancement-models` 发布的 gtcrn_simple.onnx
+/// （16k 单声道、约 33 万参数，Apache-2.0）。
 const List<String> _kModelFiles = <String>[
   "model.int8.onnx",
   "tokens.txt",
+  "denoise_gtcrn.onnx",
 ];
 
 /// 识别 worker isolate：独占 sherpa-onnx 离线识别器，音频 DSP、采样率实测、
@@ -720,6 +735,35 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
   int firstTextAtUs = 0;
   final BytesBuilder segmentPcm = BytesBuilder(copy: false); // 当前段 16k PCM16
   final BytesBuilder postSettleBuf = BytesBuilder(copy: false); // 定稿后续说的语音
+  // 与上面两路原始 PCM 同步攒的「已降噪 PCM」（GTCRN 流式或纯 Dart 谱减），
+  // 用于送识别前的静音门禁与作为 ASR 输入；原始 PCM 保留作回退。
+  final BytesBuilder segmentDenoisePcm = BytesBuilder(copy: false);
+  final BytesBuilder postSettleDenoiseBuf = BytesBuilder(copy: false);
+
+  // 实时降噪链路：GTCRN 流式（OnlineSpeechDenoiser，按帧喂保持状态）优先，
+  // 模型缺失/加载失败/运行异常时降级为纯 Dart 流式谱减 [dspSuppressor]。
+  sherpa.OnlineSpeechDenoiser? onlineDenoiser;
+  int denoiseFrameShift = 256;
+  bool denoiseBroken = false;
+  final List<double> denoiseInput = <double>[];
+  final List<double> denoiseOutput = <double>[];
+  final VoiceNoiseSuppressor dspSuppressor = VoiceNoiseSuppressor();
+  // 原始信号与降噪后信号的滑动底噪：把固定 VAD 门限按环境噪声自适应抬高，
+  // 安静环境仍落回 kVoiceRms/kSilenceRms 原阈值（行为不变）。
+  final AdaptiveNoiseFloor rawFloor = AdaptiveNoiseFloor(
+    baseVoiceRms: kVoiceRms,
+    baseSilenceRms: kSilenceRms,
+  );
+  final AdaptiveNoiseFloor cleanFloor = AdaptiveNoiseFloor(
+    baseVoiceRms: kVoiceRms,
+    baseSilenceRms: kSilenceRms,
+    maxFloorRms: 0.03,
+    voiceFactor: 2.2,
+    silenceFactor: 1.8,
+  );
+  double lastAgcGain = 1.0;
+  int denoisedSegments = 0;
+  String lastDenoiseEngine = "off";
 
   void resetSession(int id, int tUs) {
     currentId = id;
@@ -756,17 +800,122 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
     firstTextAtUs = 0;
     segmentPcm.clear();
     postSettleBuf.clear();
+    segmentDenoisePcm.clear();
+    postSettleDenoiseBuf.clear();
+    denoiseInput.clear();
+    denoiseOutput.clear();
+    dspSuppressor.reset();
+    rawFloor.reset();
+    cleanFloor.reset();
+    lastAgcGain = 1.0;
+    denoisedSegments = 0;
+    lastDenoiseEngine = "off";
+    try {
+      onlineDenoiser?.reset();
+    } catch (_) {}
   }
 
-  /// 检测本片 RMS 并推进 VAD 状态。返回本片是否含语音。
-  bool updateVad(Float32List samples) {
-    if (samples.isEmpty) return false;
-    double sq = 0;
-    for (int i = 0; i < samples.length; i++) {
-      final double v = samples[i];
-      sq += v * v;
+  /// 流式降噪：在线 GTCRN 优先，缺失/异常时退回纯 Dart 谱减。
+  /// 返回本次能取到的降噪样本（可能少于输入，差值是模型内部延迟，收尾由
+  /// [flushDenoise] 补齐）。
+  Float32List streamDenoise(Float32List raw) {
+    final sherpa.OnlineSpeechDenoiser? d = onlineDenoiser;
+    if (d == null || denoiseBroken) {
+      lastDenoiseEngine = "dsp";
+      return dspSuppressor.process(raw);
     }
-    final double rms = sqrt(sq / samples.length);
+    try {
+      for (int i = 0; i < raw.length; i++) {
+        denoiseInput.add(raw[i]);
+      }
+      final int shift = denoiseFrameShift > 0 ? denoiseFrameShift : 256;
+      int consumed = 0;
+      while (denoiseInput.length - consumed >= shift) {
+        final Float32List chunk = Float32List(shift);
+        for (int i = 0; i < shift; i++) {
+          chunk[i] = denoiseInput[consumed + i];
+        }
+        consumed += shift;
+        final sherpa.DenoisedAudio res = d.run(
+          samples: chunk,
+          sampleRate: kMobileVoiceSampleRate,
+        );
+        if (res.samples.isNotEmpty) {
+          for (int i = 0; i < res.samples.length; i++) {
+            denoiseOutput.add(res.samples[i]);
+          }
+        }
+      }
+      if (consumed > 0) denoiseInput.removeRange(0, consumed);
+      lastDenoiseEngine = "gtcrn";
+      if (denoiseOutput.isEmpty) return Float32List(0);
+      final Float32List out = Float32List(denoiseOutput.length);
+      for (int i = 0; i < out.length; i++) {
+        out[i] = denoiseOutput[i];
+      }
+      denoiseOutput.clear();
+      return out;
+    } catch (e) {
+      denoiseBroken = true;
+      denoiseInput.clear();
+      denoiseOutput.clear();
+      lastDenoiseEngine = "dsp";
+      debugPrint("[voice-hold] GTCRN 流式降噪异常，降级纯 Dart 谱减: $e");
+      return dspSuppressor.process(raw);
+    }
+  }
+
+  /// 收尾：补喂不足一帧的残留样本并 flush 出模型内部延迟的尾部，返回降噪
+  /// PCM16（可能为空）。
+  Uint8List flushDenoise() {
+    final sherpa.OnlineSpeechDenoiser? d = onlineDenoiser;
+    if (d == null || denoiseBroken) return Uint8List(0);
+    try {
+      final int shift = denoiseFrameShift > 0 ? denoiseFrameShift : 256;
+      if (denoiseInput.isNotEmpty) {
+        final Float32List chunk = Float32List(shift);
+        for (int i = 0; i < denoiseInput.length && i < shift; i++) {
+          chunk[i] = denoiseInput[i];
+        }
+        denoiseInput.clear();
+        final sherpa.DenoisedAudio res = d.run(
+          samples: chunk,
+          sampleRate: kMobileVoiceSampleRate,
+        );
+        if (res.samples.isNotEmpty) {
+          for (int i = 0; i < res.samples.length; i++) {
+            denoiseOutput.add(res.samples[i]);
+          }
+        }
+      }
+      final sherpa.DenoisedAudio tail = d.flush();
+      if (tail.samples.isNotEmpty) {
+        for (int i = 0; i < tail.samples.length; i++) {
+          denoiseOutput.add(tail.samples[i]);
+        }
+      }
+      if (denoiseOutput.isEmpty) return Uint8List(0);
+      final Float32List out = Float32List(denoiseOutput.length);
+      for (int i = 0; i < out.length; i++) {
+        out[i] = denoiseOutput[i];
+      }
+      denoiseOutput.clear();
+      return float32ToPcm16(out);
+    } catch (e) {
+      denoiseBroken = true;
+      return Uint8List(0);
+    }
+  }
+
+  /// 用本片降噪后的样本推进 VAD 状态（同时参考原始片 RMS），返回是否含语音。
+  ///
+  /// 门限两路取「或 / 与」：噪声环境下原始底噪被 [rawFloor] 抬高、降噪后
+  /// 底噪被 [cleanFloor] 抬高，任一路判到语音就算有声；只有两路都落到底噪
+  /// 以下才累计静音，中间滞回带维持原语义不切换。安静房间两个 floor 都接近
+  /// 0，阈值退化回 kVoiceRms / kSilenceRms，与原行为一致。
+  bool updateVad(Float32List samples, double rawRms) {
+    if (samples.isEmpty) return false;
+    final double rms = computeRms(samples);
     if (!released) {
       final int nowUs = DateTime.now().microsecondsSinceEpoch;
       if (nowUs - lastLevelSentAtUs >= 33000) {
@@ -778,12 +927,15 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
         });
       }
     }
-    final bool voiced = rms >= kVoiceRms;
+    final bool voiced =
+        rawRms >= rawFloor.voiceThreshold || rms >= cleanFloor.voiceThreshold;
+    final bool quiet = rawRms <= rawFloor.silenceThreshold &&
+        rms <= cleanFloor.silenceThreshold;
     if (voiced) {
       voiceSeen = true;
       voiceMs += (samples.length * 1000) ~/ kMobileVoiceSampleRate;
       silenceMs = 0;
-    } else if (rms <= kSilenceRms && voiceSeen) {
+    } else if (quiet && voiceSeen) {
       silenceMs += (samples.length * 1000) ~/ kMobileVoiceSampleRate;
       voiceMs = 0;
     }
@@ -791,31 +943,60 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
   }
 
   /// 把一段 16k PCM16 整段送 SenseVoice 识别，返回去空白后的文本。
-  /// 每段独立 16k 短音频，非自回归一次 decode 出文本。
-  String recognizePcm(Uint8List pcm) {
+  /// [denoisedPcm] 是同段经 GTCRN/谱减处理的音频（可选）：用于静音门禁和
+  /// 优先作为识别输入。每段独立 16k 短音频，非自回归一次 decode 出文本。
+  String recognizePcm(Uint8List pcm, {Uint8List? denoisedPcm}) {
     final sherpa.OfflineRecognizer? r = recognizer;
     if (r == null || pcm.isEmpty) return "";
-    final int n = pcm.length ~/ 2;
-    final ByteData bd = ByteData.sublistView(pcm);
     // 静音幻觉门禁：SenseVoice 是生成式模型，喂纯静音/底噪会"幻觉"出
-    // 「yeah」等填充词——按住不说话再松手就会误发。送识别前先算整段 RMS，
-    // 低于静音门限（连 VAD 都判静音的能量）直接返回空，根本不进模型。
-    double sum = 0;
-    for (int i = 0; i < n; i++) {
-      final double v = bd.getInt16(i * 2, Endian.little) / 32768.0;
-      sum += v * v;
-    }
-    final double segRms = n == 0 ? 0 : sqrt(sum / n);
+    // 「yeah」等填充词——按住不说话再松手就会误发。嘈杂环境里原始 RMS 会被
+    // 底噪顶过线，所以用同段「降噪后」的音频判：整段 RMS 低于静音门限直接
+    // 返回空，根本不进模型；再要求有足够时长的有效语音帧（≥80ms），拦住
+    // 开头未收敛的噪声尖峰和偶然的底噪波动。
+    final Uint8List gatePcm =
+        (denoisedPcm != null && denoisedPcm.isNotEmpty) ? denoisedPcm : pcm;
+    final Float32List gateSamples = pcm16ToFloat32(gatePcm);
+    final double segRms = computeRms(gateSamples);
     if (segRms < kSilenceRms) return "";
+    final double activeGate =
+        (cleanFloor.floorRms * 1.8).clamp(kSilenceRms * 2.0, kVoiceRms * 2.5);
+    if (!hasSpeechActivity(
+      gateSamples,
+      activeRms: activeGate,
+      sampleRate: kMobileVoiceSampleRate,
+      minActiveMs: 80,
+    )) {
+      return "";
+    }
     try {
-      // 尾部补静音：给句尾一个干净上下文，防切段太紧丢字。
-      final Float32List smp = Float32List(n + kTailPadSamples);
-      for (int i = 0; i < n; i++) {
-        smp[i] = bd.getInt16(i * 2, Endian.little) / 32768.0;
+      // 优先用降噪后的语音送识别；降噪把它压得过狠（大概率环境里并没有语音
+      // 或模型误伤）时退回原声，宁可让 ASR 自己判也不吞字。
+      Float32List smp = pcm16ToFloat32(pcm);
+      if (denoisedPcm != null && denoisedPcm.isNotEmpty) {
+        final Float32List clean = pcm16ToFloat32(denoisedPcm);
+        final double cleanRms = computeRms(clean);
+        final double rawRms = computeRms(smp);
+        if (cleanRms >= rawRms * 0.12) {
+          smp = clean;
+          denoisedSegments++;
+        }
       }
+      // 识别前 AGC：把远讲/小声的语音拉回模型熟悉的电平（目标 RMS 0.08），
+      // 峰值限幅不削波；已够响的信号不会被推过满量程。
+      lastAgcGain = applyVoiceAgc(
+        smp,
+        targetRms: 0.08,
+        maxGain: 6.0,
+        minGain: 0.5,
+        peakCeiling: 0.95,
+      );
+      // 尾部补静音：给句尾一个干净上下文，防切段太紧丢字。
+      final Float32List smpPadded = Float32List(smp.length + kTailPadSamples);
+      smpPadded.setRange(0, smp.length, smp);
       final sherpa.OfflineStream s = r.createStream();
       try {
-        s.acceptWaveform(samples: smp, sampleRate: kMobileVoiceSampleRate);
+        s.acceptWaveform(
+            samples: smpPadded, sampleRate: kMobileVoiceSampleRate);
         final Stopwatch sw = Stopwatch()..start();
         r.decode(s);
         sw.stop();
@@ -841,8 +1022,9 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
   void settleSegmentNow() {
     if (settled) return;
     final Uint8List pcm = segmentPcm.takeBytes();
+    final Uint8List denoised = segmentDenoisePcm.takeBytes();
     segmentMs = 0;
-    final String text = recognizePcm(pcm);
+    final String text = recognizePcm(pcm, denoisedPcm: denoised);
     if (text.isNotEmpty) {
       settledText = settledText.isEmpty ? text : "$settledText$text";
       settledAtUs = DateTime.now().microsecondsSinceEpoch;
@@ -867,37 +1049,54 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
     voiceMs = 0;
   }
 
-  /// 归一后的 16k PCM：累计音量统计/诊断音频 → 转 Float32 → 推 VAD →
-  /// 攒进当前段，静音达标或长句到时即整段定稿。
+  /// 归一后的 16k PCM：累计音量统计/诊断音频 → 实时降噪（GTCRN/谱减）→
+  /// 用降噪后信号推进 VAD → 原始 PCM 与降噪 PCM 同步攒进当前段，静音达标
+  /// 或长句到时即整段定稿（识别优先吃降噪后的音频）。
   void feedNormalized(Uint8List pcm16) {
     if (pcm16.isEmpty) return;
     pcmDiag.add(pcm16);
     final int count = pcm16.length ~/ 2;
-    final Float32List out = Float32List(count);
+    final Float32List out = pcm16ToFloat32(pcm16);
+    // 音量统计保持原始麦信号口径（诊断/电平兼容旧口径）。
     final ByteData data = ByteData.sublistView(pcm16);
     for (int i = 0; i < count; i++) {
       final int s = data.getInt16(i * 2, Endian.little);
-      out[i] = s / 32768.0;
       final int a = s.abs();
       if (a > peak) peak = a;
       sumSq += s * s;
     }
     sampleTotal += count;
-    final bool voiced = updateVad(out);
+    final double rawRms = computeRms(out);
+    rawFloor.push(rawRms, count);
+
+    // 实时降噪：GTCRN 流式优先，模型缺失/异常时自动降级纯 Dart 谱减。
+    final Float32List clean = streamDenoise(out);
+    final double cleanRms = computeRms(clean);
+    final Uint8List cleanBytes =
+        clean.isEmpty ? Uint8List(0) : float32ToPcm16(clean);
+    final bool voiced = clean.isNotEmpty ? updateVad(clean, rawRms) : false;
+    // 降噪后的底噪只在「非语音帧」更新：持续说话时不能让 p15 被语音抬高，
+    // 否则嘈杂/小声说话时 cleanFloor 会跟着涨、把门限抬到语音头上。
+    if (clean.isNotEmpty && !voiced) {
+      cleanFloor.push(cleanRms, clean.length);
+    }
 
     // 已定稿：静音片不攒不识别；持续说话则视为「按住中途停顿后又开口」，
-    // 缓存的语音接上、开新段继续识别，文本续写在已定稿后面。
+    // 缓存的语音（原始+降噪两路）接上、开新段继续识别，文本续写在已定稿后面。
     if (settled) {
       if (voiced) {
         postSettleBuf.add(pcm16);
+        if (cleanBytes.isNotEmpty) postSettleDenoiseBuf.add(cleanBytes);
         if (voiceMs >= kResumeVoiceMs) {
           final Uint8List resumed = postSettleBuf.takeBytes();
+          final Uint8List resumedClean = postSettleDenoiseBuf.takeBytes();
           settled = false;
           settledAtUs = 0;
           voiceMs = 0;
           silenceMs = 0;
           segmentMs = 0;
           segmentPcm.add(resumed);
+          segmentDenoisePcm.add(resumedClean);
           segmentMs += resumed.length ~/ 2 ~/ 16;
         }
       }
@@ -905,6 +1104,7 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
     }
 
     segmentPcm.add(pcm16);
+    if (cleanBytes.isNotEmpty) segmentDenoisePcm.add(cleanBytes);
     segmentMs += count ~/ 16;
     // 说过话 + 连续静音满阈值 → 提前定稿，把收尾工作摊到说话过程中。
     if (voiceSeen && silenceMs >= kTailSilenceMs) {
@@ -1013,6 +1213,57 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
           rec.decode(warm);
           warm.free();
         } catch (_) {}
+        // GTCRN 流式 AI 降噪（与识别同一个 sherpa-onnx 原生库，单线程即可）。
+        // 放在识别器之后加载：模型缺失/加载失败只降级（不会挡住语音输入），
+        // 运行时由纯 Dart 谱减兜底。
+        try {
+          String denoiseFile = "";
+          for (final String f in files) {
+            if (f.contains("denoise")) {
+              denoiseFile = f;
+              break;
+            }
+          }
+          final String denoisePath = "$dir/$denoiseFile";
+          if (denoiseFile.isNotEmpty && File(denoisePath).existsSync()) {
+            sherpa.initBindings();
+            onlineDenoiser?.free();
+            final sherpa.OnlineSpeechDenoiser den = sherpa.OnlineSpeechDenoiser(
+              sherpa.OnlineSpeechDenoiserConfig(
+                model: sherpa.OfflineSpeechDenoiserModelConfig(
+                  gtcrn: sherpa.OfflineSpeechDenoiserGtcrnModelConfig(
+                    model: denoisePath,
+                  ),
+                  numThreads: 1,
+                  debug: false,
+                ),
+              ),
+            );
+            try {
+              final int shift = den.frameShiftInSamples;
+              if (shift > 0) denoiseFrameShift = shift;
+            } catch (_) {}
+            // 预热一帧：把 ORT 内存池/算子内核初始化摊到页面预热阶段。
+            try {
+              den.run(
+                samples: Float32List(denoiseFrameShift),
+                sampleRate: kMobileVoiceSampleRate,
+              );
+              den.reset();
+            } catch (_) {}
+            onlineDenoiser = den;
+            denoiseBroken = false;
+            debugPrint(
+              "[voice-hold] GTCRN 流式降噪就绪（frameShift=$denoiseFrameShift）",
+            );
+          } else {
+            debugPrint("[voice-hold] 未找到 GTCRN 降噪模型，使用纯 Dart 谱减兜底");
+          }
+        } catch (e) {
+          onlineDenoiser?.free();
+          onlineDenoiser = null;
+          debugPrint("[voice-hold] GTCRN 降噪初始化失败，降级纯 Dart 谱减: $e");
+        }
         lastSentPartial = "";
         mainPort.send(<String, dynamic>{"type": "ready"});
       } catch (e) {
@@ -1067,12 +1318,28 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
         // 尾段：当前未定稿段 + 定稿后续说的语音，合并整段识别一次。
         // 整段从没检测到语音（按住不说话）直接跳过：既省一次无谓 decode，
         // 也杜绝生成式模型对纯静音幻觉出「yeah」导致误发。
+        // 先把流式降噪模型内部缓着的尾部样本冲出来，补进对应缓冲。
+        final Uint8List flushClean = flushDenoise();
+        if (flushClean.isNotEmpty) {
+          if (settled) {
+            postSettleDenoiseBuf.add(flushClean);
+          } else {
+            segmentDenoisePcm.add(flushClean);
+          }
+        }
         final BytesBuilder tail = BytesBuilder(copy: false);
         tail.add(segmentPcm.takeBytes());
         tail.add(postSettleBuf.takeBytes());
+        final BytesBuilder tailClean = BytesBuilder(copy: false)
+          ..add(segmentDenoisePcm.takeBytes())
+          ..add(postSettleDenoiseBuf.takeBytes());
         final Uint8List tailBytes = tail.toBytes();
+        final Uint8List tailCleanBytes = tailClean.toBytes();
         if (tailBytes.isNotEmpty && (voiceSeen || settledText.isNotEmpty)) {
-          final String extra = recognizePcm(tailBytes);
+          final String extra = recognizePcm(
+            tailBytes,
+            denoisedPcm: tailCleanBytes,
+          );
           if (extra.isNotEmpty) {
             text = text.isEmpty ? extra : "$text$extra";
           }
@@ -1121,6 +1388,15 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
             : (settledAtUs - startedAtUs) ~/ 1000,
         "decodeError": lastDecodeError,
         "diagPath": diagPath,
+        "denoise": lastDenoiseEngine,
+        "denoisedSegments": denoisedSegments,
+        "agcGain": double.parse(lastAgcGain.toStringAsFixed(2)),
+        "rawFloorDb": double.parse(
+          _rmsToDb(rawFloor.floorRms).toStringAsFixed(1),
+        ),
+        "cleanFloorDb": double.parse(
+          _rmsToDb(cleanFloor.floorRms).toStringAsFixed(1),
+        ),
       };
       mainPort.send(stats);
       debugPrint(
@@ -1137,6 +1413,10 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
       currentId = (raw["id"] as int?) ?? 0;
       segmentPcm.clear();
       postSettleBuf.clear();
+      segmentDenoisePcm.clear();
+      postSettleDenoiseBuf.clear();
+      denoiseInput.clear();
+      denoiseOutput.clear();
       rawPending.clear();
       pcmDiag.clear();
       rateDecided = true;
@@ -1144,6 +1424,10 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
     } else if (type == "dispose") {
       recognizer?.free();
       recognizer = null;
+      try {
+        onlineDenoiser?.free();
+      } catch (_) {}
+      onlineDenoiser = null;
       rx.close();
       break;
     }

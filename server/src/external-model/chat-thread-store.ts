@@ -55,6 +55,8 @@ import {
  * （避免 store ↔ persist 循环依赖）。这里重新导出，保持既有调用方
  * （abstract-chat-provider、测试）的导入路径不变。
  */
+import { collapseExtraBlankLinesOutsideFences } from "../utils/text.js";
+
 export { PERSISTED_CLIENT_ID_FIELD, tagUserMessageClientId };
 
 /**
@@ -75,6 +77,7 @@ const THREAD_PROTOCOL_ANY_RE =
   /[\[【][^\]】\n]*UP[^\]】\n]*(?:START|END)[^\]】\n]*[\]】]|<\s*\/?\s*system-reminder/i;
 
 function stripProtocolMarkersForThread(text: string): string {
+  const original = text;
   // <system-reminder>（2026-10-08 事故根源）：上游 harness 注入块被模型复读后
   // 落库即成永久上下文污染——下一轮模型看到「自己说过」，再复读，自我维持。
   // 线程是 LLM 上下文的唯一事实源，必须在写入前剥干净。
@@ -88,7 +91,9 @@ function stripProtocolMarkersForThread(text: string): string {
   out = stripRenderDeclarations(out, ["HINT", "AS"]);
   // 模型自造协议标签（[REMEDY] 等）也不能写进线程历史，否则下一轮继续被模仿
   out = stripUnknownProtocolTags(out);
-  return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  // 没有协议标记时逐字节保留正文（不压代码块空行、不 trim 尾空白）
+  if (out === original) return original;
+  return collapseExtraBlankLinesOutsideFences(out).trim();
 }
 
 function findUserMessageByClientId(
@@ -149,6 +154,20 @@ const DEFAULT_SMART_TRIM_CONFIG = {
   maxTokens: parseInt(process.env.MAX_CONTEXT_TOKENS ?? "6000", 10),
   preserveRecentTurns: 3,
 };
+
+/**
+ * 短期上下文策略（2026-12-30 用户拍板）：
+ * - "truncate"（默认）：按条数硬截断，只保留最近 maxMessages 条原文；超出即丢，
+ *   不再跑 LLM 增量摘要、不再生成 [session-recap] / [unsummarized] / [关键钉]。
+ *   滑出窗口的旧内容仍完整留在 turn WAL / daily journal / memory-primary，需要时由
+ *   memory.recall_episodic / memory.recall_history / brain.recall 按需回忆。
+ *   动机：增量摘要把模型自己反复说的同一件事再次写进摘要，每轮注入后模型又说一遍，
+ *   形成自我放大的复读循环；直接截断从结构上切断这条回路，也省掉折叠时的摘要 LLM 调用。
+ * - "recap"：旧的滑动窗口 + LLM 增量摘要（保留作回滚开关，CHAT_CONTEXT_MODE=recap）。
+ */
+function chatContextMode(): "truncate" | "recap" {
+  return process.env.CHAT_CONTEXT_MODE?.trim().toLowerCase() === "recap" ? "recap" : "truncate";
+}
 
 // ── 滑动窗口裁剪参数（2026-09-05，替代「今天+昨天全文」策略）──
 /** 原样保留的近期消息窗口（≈6 轮 user/assistant 配对）。 */
@@ -663,6 +682,96 @@ function buildRecapLlmViewContent(content: string, now: Date): string {
   return joined === content ? content : joined;
 }
 
+/** 对话消息纯文本（字符串 / 多模态 text part 拼接），用于结构去重比较。 */
+function plainDialogText(msg: ChatCompletionMessageParam | undefined): string {
+  if (!msg) return "";
+  const c = (msg as { content?: unknown }).content;
+  if (typeof c === "string") return c;
+  if (Array.isArray(c)) {
+    return c
+      .map((p) =>
+        p && typeof p === "object" && (p as { type?: string }).type === "text"
+          ? String((p as { text?: string }).text ?? "")
+          : "",
+      )
+      .join("");
+  }
+  return "";
+}
+
+/** 去重比较口径：剥掉时间戳帧前缀、折叠空白（只做确定性结构比较，不做语义“复读判定”）。 */
+function normalizeDialogTextForDedupe(text: string): string {
+  return text
+    .replace(/^\[ts:[^\]]+\]\s*/i, "")
+    .replace(/^\[timeframe:[^\]]+\]\s*/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * 相邻同文 assistant 折叠（结构不变量，2026-12-29）。
+ *
+ * 只认「紧邻 + 规范化后完全相同」的 assistant——同一轮里被回写 + 兜底双写出来的
+ * 重复记录；不做任何相似度/语义判定（正常跨轮相近措辞不受影响：跨轮之间必有
+ * user 消息隔开，不是紧邻）。返回被折叠的条数。
+ */
+function collapseAdjacentDuplicateAssistantMessages(
+  msgs: ChatCompletionMessageParam[],
+): number {
+  let removed = 0;
+  for (let i = 1; i < msgs.length; ) {
+    const prev = msgs[i - 1];
+    const cur = msgs[i];
+    if (prev?.role === "assistant" && cur?.role === "assistant") {
+      const a = normalizeDialogTextForDedupe(plainDialogText(prev));
+      const b = normalizeDialogTextForDedupe(plainDialogText(cur));
+      if (a && a === b) {
+        // 保留带展示快照（__presentation）或先入的那条，元数据不丢
+        const prevHasPres =
+          (prev as { __presentation?: unknown }).__presentation != null;
+        const curHasPres =
+          (cur as { __presentation?: unknown }).__presentation != null;
+        if (!prevHasPres && curHasPres) msgs[i - 1] = cur;
+        msgs.splice(i, 1);
+        removed++;
+        continue;
+      }
+    }
+    i++;
+  }
+  return removed;
+}
+
+/**
+ * 模型可见视图的对话级规范折叠（2026-12-29）：相邻同角色同文的 user/assistant
+ * 只留一条（只作用于视图副本，不改存储/UI）。旧线程里的双写脏数据即使没被
+ * 存量治愈清掉，也不会以「同一句说两遍」的形态回灌给 LLM。
+ */
+function foldAdjacentIdenticalDialogMessages(
+  msgs: ChatCompletionMessageParam[],
+): ChatCompletionMessageParam[] {
+  const out: ChatCompletionMessageParam[] = [];
+  let changed = false;
+  for (const m of msgs) {
+    const prev = out[out.length - 1];
+    if (
+      prev &&
+      m &&
+      (m.role === "assistant" || m.role === "user") &&
+      prev.role === m.role
+    ) {
+      const a = normalizeDialogTextForDedupe(plainDialogText(prev));
+      const b = normalizeDialogTextForDedupe(plainDialogText(m));
+      if (a && a === b) {
+        changed = true;
+        continue;
+      }
+    }
+    out.push(m);
+  }
+  return changed ? out : msgs;
+}
+
 export function buildTimestampFreeLlmView(
   msgs: ChatCompletionMessageParam[],
   options: TimestampFreeLlmViewOptions = {},
@@ -780,7 +889,9 @@ export function buildTimestampFreeLlmView(
     view.push(timelineMsg);
   }
 
-  return { messages: view };
+  // 视图规范化（2026-12-29）：相邻同文 user/assistant 折叠——旧线程双写脏数据
+  // 不以「同一句在上下文里出现两遍」回灌给模型（只动视图副本，不改存储）。
+  return { messages: foldAdjacentIdenticalDialogMessages(view) };
 }
 
 /** 比较一条 user 消息的纯文本是否等于 `incoming`（去时间戳前缀后比较，避免重复追加）。 */
@@ -1835,6 +1946,13 @@ export class ChatThreadStore {
       );
     }
 
+    // 2026-12-30：默认改为硬截断（旧内容交给 recall）；旧摘要路径可通过
+    // CHAT_CONTEXT_MODE=recap 回滚。
+    if (chatContextMode() === "truncate") {
+      this.trimByTruncation(msgs, config, sessionId);
+      return;
+    }
+
     // 优先滑动窗口切分：保留「最近 N 条」原文，窗口外走「增量摘要」（不做挤占式折叠）。
     // 2026-09-05 策略：旧「今天+昨天全文」窗口会让长会话整天背着大历史
     // （受 MAX_CONTEXT_TOKENS 兜底前最多 24 条原样重发）。
@@ -1899,6 +2017,31 @@ export class ChatThreadStore {
     this.enhanceRecap(sessionId ?? "", separated.recapLines, separated.pinLines, separated.pendingLines, trimResult.dropped).catch(() => {});
 
     const totalTokens = msgs.reduce((sum, msg) => sum + estimateMessageTokens(msg), 0);
+    if (totalTokens > config.maxTokens) {
+      this.smartTrimByTokens(msgs, config, sessionId);
+    }
+  }
+
+  /**
+   * 硬截断模式（2026-12-30）：只保留最近 maxMessages 条（成对保留工具链与显式记忆 pin），
+   * 滑出窗口的旧消息直接丢弃，不生成/不保留任何摘要块；超出 token 上限时再走
+   * smartTrimByTokens（同模式下它是纯丢旧组，不调用摘要器）。
+   */
+  private trimByTruncation(
+    msgs: ChatCompletionMessageParam[],
+    config: typeof DEFAULT_SMART_TRIM_CONFIG,
+    sessionId?: string,
+  ): void {
+    if (msgs.length <= 1) return;
+    const sys = msgs[0];
+    // 清掉旧线程遗留的 [session-recap]（以及任何延后待合并的增强结果）：截断模式下不再注入。
+    const { body } = separateRecapMessages(msgs.slice(1));
+    if (sessionId) this.deferredRecapEnhance.delete(sessionId);
+    const truncated = trimPreservingToolPairs(body, config.maxMessages);
+    msgs.length = 0;
+    msgs.push(sys);
+    msgs.push(...sanitizeToolCallMessageChain(truncated.kept, "[chat-thread-store-truncate]"));
+    const totalTokens = this.systemTokensInBudget(sys) + this.historyTokensOf(msgs);
     if (totalTokens > config.maxTokens) {
       this.smartTrimByTokens(msgs, config, sessionId);
     }
@@ -2049,6 +2192,16 @@ export class ChatThreadStore {
       if (currentTokens + groupTokens > config.maxTokens) continue;
       preservedOlder.unshift(...group);
       currentTokens += groupTokens;
+    }
+
+    if (chatContextMode() === "truncate") {
+      // 硬截断模式：不生成摘要、不留给待归纳区，直接只装回预算内的旧组 + 最近几轮。
+      msgs.length = 0;
+      msgs.push(sys);
+      msgs.push(
+        ...sanitizeToolCallMessageChain([...preservedOlder, ...recentMessages], "[chat-thread-store-trim]"),
+      );
+      return;
     }
 
     const droppedMessages = olderMessages.filter((msg) => !preservedOlder.includes(msg));
@@ -2366,7 +2519,42 @@ export class ChatThreadStore {
     // 清理 tool loop 残留在会话中间的 transient system 消息（如「工具调用原则」），
     // 只保留 msgs[0] 的主 system prompt，避免污染后续轮次的对话历史。
     removeTransientSystemMessages(msgs);
+    // 线程不变量（2026-12-29）：相邻同文 assistant 折叠。单写入口 + 正确轮次锚点
+    // 已从源头杜绝双写；这里对存量/异常路径兜底保证「一轮一条 assistant」的存储形态。
+    const collapsed = collapseAdjacentDuplicateAssistantMessages(msgs);
+    if (collapsed > 0) {
+      console.warn(
+        `[chat-thread-store] collapsed ${collapsed} adjacent duplicate assistant message(s) on turn completion`,
+      );
+    }
     this.persistence?.scheduleSave(sessionId, msgs);
+  }
+
+  /**
+   * 本轮助手回复唯一落线程入口（Turn Commit 协议，2026-12-29）。
+   *
+   * 所有分支（工具轮回写定稿 / 兜底补写 / 非工具轮 / 中断保留现场）都不再直接
+   * `msgs.push({role:"assistant"})`，统一走这里：
+   *   - 空正文不落；
+   *   - 线程尾部已是同文 assistant（同轮重复提交）→ 幂等返回既有消息，不新增第二条。
+   * 配合 AbstractChatProvider 的轮次锚点修复（trim 之后再取基界），从结构上
+   * 消除「回写一条 + 兜底又一条」的相邻同文 assistant。
+   */
+  commitAssistantMessage(
+    msgs: ChatCompletionMessageParam[],
+    content: string,
+  ): ChatCompletionMessageParam | null {
+    const trimmed = String(content ?? "").trim();
+    if (!trimmed) return null;
+    const last = msgs[msgs.length - 1];
+    if (last?.role === "assistant") {
+      const a = normalizeDialogTextForDedupe(plainDialogText(last));
+      const b = normalizeDialogTextForDedupe(trimmed);
+      if (a && a === b) return last;
+    }
+    const msg = { role: "assistant", content: trimmed } as ChatCompletionMessageParam;
+    msgs.push(msg);
+    return msg;
   }
 
   /**

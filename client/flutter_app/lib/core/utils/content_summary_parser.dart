@@ -1,5 +1,7 @@
 import "dart:convert";
 
+import "assistant_text_sanitizer.dart";
+
 class ContentSummarySectionInfo {
   const ContentSummarySectionInfo({
     required this.title,
@@ -157,7 +159,9 @@ class ContentSummaryParser {
     final String noBlock = text.replaceAll(_summaryBlockRe, "");
     // 孤儿 details_card 占位行无条件清（与服务端 stripContentSummaryBlock 同语义）
     final String cleaned = noBlock.replaceAll(_orphanDetailsCardRe, "");
-    return cleaned.replaceAll(RegExp(r"\n{3,}"), "\n\n").trim();
+    // 无摘要块时零接触：不能把正常正文的代码块空行/首尾空白改掉
+    if (cleaned == text) return text;
+    return collapseBlankLinesOutsideFences(cleaned).trim();
   }
 
   /// 匹配「{ ... "items": [ ... ] ... }」形式的 JSON 块。

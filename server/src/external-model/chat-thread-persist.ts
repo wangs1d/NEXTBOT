@@ -396,10 +396,15 @@ export class ChatThreadPersistence {
       // 内部提示词被当用户发言灌进主线程后，模型会把它当真实指令再执行一遍；同一句
       // 用户消息相邻重复则会让模型做两遍。两者都是结构性脏数据，启动时一次清掉并写回。
       const poll = sanitizeThreadPollution(row.messages as unknown[]);
-      if (poll.removedInternalCalls > 0 || poll.removedDuplicateUserTurns > 0) {
+      if (
+        poll.removedInternalCalls > 0 ||
+        poll.removedDuplicateUserTurns > 0 ||
+        poll.removedDuplicateAssistantTurns > 0
+      ) {
         console.warn(
           `[chat-thread-persist] Healed session ${sessionId} on load: ` +
-            `内部子调用 ${poll.removedInternalCalls} 轮 / 重复用户消息 ${poll.removedDuplicateUserTurns} 条`,
+            `内部子调用 ${poll.removedInternalCalls} 轮 / 重复用户消息 ${poll.removedDuplicateUserTurns} 条 / ` +
+            `相邻同文 assistant ${poll.removedDuplicateAssistantTurns} 条`,
         );
         row.messages = poll.messages as typeof row.messages;
         row.updatedAt = new Date().toISOString();

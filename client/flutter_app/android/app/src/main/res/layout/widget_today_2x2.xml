@@ -1,73 +1,100 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  桌面小组件 2×2（2026-11-23 主动触达 §5.3）：下一件事 + 倒计时；空闲时显示管家一句话。
-  RemoteViews 只允许有限几种控件（LinearLayout / FrameLayout / TextView / Chronometer /
-  Button / ImageView / …），这里一个自定义 View 都不用，否则渲染期直接抛异常。
-  文字颜色写死在布局里：小组件跑在启动器进程，取不到本 App 的主题属性。
+  2×2 A「今日·下一件」纯提醒 v10：黑白配色，不出现虚拟形象。
+  eyebrow → 「事项 + 右侧放大时间」一行 → 地点 → 剩余时长胶囊。空态由 widget_avatar_full 放大头像撑满。
 -->
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@drawable/widget_bg"
-    android:orientation="vertical"
-    android:padding="12dp">
+    android:background="@drawable/widget_card_bg">
 
-    <TextView
-        android:id="@+id/widget_caption"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:alpha="0.7"
-        android:text="@string/widget_caption_today"
-        android:textColor="#FFFFFF"
-        android:textSize="11sp"
-        android:textStyle="bold" />
-
-    <!-- 下一件事：15:00 牙医 -->
-    <TextView
-        android:id="@+id/widget_next"
+    <LinearLayout
+        android:id="@+id/widget_content"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="6dp"
-        android:ellipsize="end"
-        android:maxLines="2"
-        android:textColor="#FFFFFF"
-        android:textSize="15sp"
-        android:textStyle="bold"
-        android:visibility="gone" />
+        android:layout_height="match_parent"
+        android:orientation="vertical"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp"
+        android:paddingTop="9dp"
+        android:paddingBottom="10dp">
 
-    <!-- 倒计时：Chronometer 原生走字，不靠刷新（§5.3） -->
-    <Chronometer
-        android:id="@+id/widget_countdown"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="2dp"
-        android:textColor="#FFC46B"
-        android:textSize="12sp"
-        android:visibility="gone" />
+        <TextView
+            android:id="@+id/widget_eyebrow"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:letterSpacing="0.08"
+            android:textSize="10sp"
+            android:textStyle="bold"
+            android:textColor="#80FFFFFF"
+            android:singleLine="true"
+            android:ellipsize="end" />
 
-    <!-- 空闲态那一句话（有下一件事时隐藏） -->
-    <TextView
-        android:id="@+id/widget_butler"
+        <LinearLayout
+            android:id="@+id/widget_title_row"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="3dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:id="@+id/widget_title"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:textSize="21sp"
+                android:lineSpacingMultiplier="1.02"
+                android:textStyle="bold"
+                android:textColor="#FFFFFF"
+                android:singleLine="true"
+                android:ellipsize="end" />
+
+            <TextView
+                android:id="@+id/widget_time"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="5dp"
+                android:textSize="20sp"
+                android:textStyle="bold"
+                android:textColor="#FFFFFF"
+                android:singleLine="true" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/widget_sub"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:textSize="12.5sp"
+            android:textColor="#A6FFFFFF"
+            android:singleLine="true"
+            android:ellipsize="end"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/widget_remain_chip"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:paddingStart="9dp"
+            android:paddingEnd="9dp"
+            android:paddingTop="3dp"
+            android:paddingBottom="3dp"
+            android:background="@drawable/widget_pill_neutral"
+            android:textSize="11sp"
+            android:textColor="#D2FFFFFF"
+            android:singleLine="true"
+            android:visibility="gone" />
+    </LinearLayout>
+
+    <!-- 空态：虚拟形象放大撑满整张卡 -->
+    <ImageView
+        android:id="@+id/widget_avatar_full"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="6dp"
-        android:layout_weight="1"
-        android:ellipsize="end"
-        android:maxLines="3"
-        android:textColor="#D8FFFFFF"
-        android:textSize="12sp"
-        android:visibility="gone" />
-
-    <!-- 断网时靠这一行说明「这是最后一次数据，几点拉的」（§5.4） -->
-    <TextView
-        android:id="@+id/widget_updated"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
-        android:alpha="0.55"
-        android:maxLines="1"
-        android:textColor="#FFFFFF"
-        android:textSize="9sp"
-        android:visibility="gone" />
-</LinearLayout>
+        android:layout_height="match_parent"
+        android:layout_margin="3dp"
+        android:scaleType="fitCenter"
+        android:visibility="gone"
+        android:contentDescription="@null" />
+</FrameLayout>

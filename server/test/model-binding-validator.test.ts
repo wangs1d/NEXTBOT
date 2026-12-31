@@ -70,9 +70,63 @@ test("/models 404 → 最小对话探针 200：通过", async () => {
     },
   );
   assert.equal(v.ok, true);
-  // 对话探针 1 次 + 视觉能力探针 1 次（2026-12-13：校验顺手实测收图能力）
-  assert.equal(calls.filter((u) => u.endsWith("/chat/completions")).length, 2);
-  if (v.ok) assert.equal(v.supportsVision, true);
+  // 对话探针 1 次 + 视觉能力探针 1 次 + 原生 function calling 探针 1 次（2026-12-28 触发源治理）
+  assert.equal(calls.filter((u) => u.endsWith("/chat/completions")).length, 3);
+  if (v.ok) {
+    assert.equal(v.supportsVision, true);
+    // 200 但 message 无 tool_calls → 弱模型判定（走 lite 档）
+    assert.equal(v.supportsNativeTools, false);
+  }
+});
+
+test("原生工具探针：返回结构化 tool_calls → supportsNativeTools=true（强模型走完整工具面）", async () => {
+  const v = await validateModelBinding(
+    { baseUrl: BASE, apiKey: "sk-valid-key-0123456789", model: "deepseek-chat" },
+    {
+      fetchImpl: stub((url, init) => {
+        if (url.endsWith("/models")) {
+          return new Response(JSON.stringify({ data: [{ id: "deepseek-chat" }] }), { status: 200 });
+        }
+        const body = String(init?.body ?? "");
+        // 带 tools 的探针请求：返回原生 tool_calls
+        if (body.includes('"tools"')) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                { message: { content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "ping", arguments: '{"v":1}' } }] } },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status: 200 });
+      }),
+    },
+  );
+  assert.equal(v.ok, true);
+  if (v.ok) assert.equal(v.supportsNativeTools, true);
+});
+
+test("原生工具探针：端点 400 明确拒收 tools → supportsNativeTools=false", async () => {
+  const v = await validateModelBinding(
+    { baseUrl: BASE, apiKey: "sk-valid-key-0123456789", model: "weak-free-model" },
+    {
+      fetchImpl: stub((url, init) => {
+        if (url.endsWith("/models")) {
+          return new Response(JSON.stringify({ data: [{ id: "weak-free-model" }] }), { status: 200 });
+        }
+        if (String(init?.body ?? "").includes('"tools"')) {
+          return new Response(
+            JSON.stringify({ error: { message: "tools parameter is not supported for this model" } }),
+            { status: 400 },
+          );
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status: 200 });
+      }),
+    },
+  );
+  assert.equal(v.ok, true);
+  if (v.ok) assert.equal(v.supportsNativeTools, false);
 });
 
 test("视觉探针：端点 400 且报错提及 image → supportsVision=false（非视觉模型的回归）", async () => {

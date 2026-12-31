@@ -213,6 +213,60 @@ export const CODE_SANDBOX_CHAT_TOOLS: ChatCompletionTool[] = [
   {
     type: "function",
     function: {
+      name: "code.preview",
+      description:
+        "把作品发布成聊天里的「作品卡片」（统一 artifact 卡）：代码类给真实运行环境，文档类给下载。\n" +
+        "适用场景（生成/导出后必须调用）：\n" +
+        "1. 用代码画图/做网页/写动画：先 code.write_file 写完整 HTML/SVG 到工作区（或把 HTML 放 html 参数），" +
+        "调用本工具 → 服务端真实渲染截图，用户在手机/桌面端点卡片即可运行同一份 HTML（也可下载源码）；\n" +
+        "2. 工作区里已有任意文件（.pdf/.pptx/.docx/.xlsx/.csv/.md/.png/.zip 等）：传 workspaceId+fileName → 生成可下载文件卡；\n" +
+        "3. HTML 导出文档：format=pdf 导出 A4 PDF；format=pptx 把每页 `.slide`（1280×720）逐页截图打包成 PPTX；" +
+        "做幻灯片时 slides=true（PDF 走 16:9 每页一张，`.slide` 自动分页 + 自动注入打印分页样式）。\n" +
+        "注意：HTML 需自包含（内联 CSS/JS 或可访问外链），不要依赖本地工作区相对路径；单次 HTML 上限 512KB、文件上限 64MB。",
+      parameters: {
+        type: "object",
+        properties: {
+          workspaceId: {
+            type: "string",
+            description: "工作目录标识（与 code.write_file 使用的 workspaceId 一致；用 html 参数时可不传）。",
+          },
+          fileName: {
+            type: "string",
+            description: "工作区中的文件名：.html/.htm/.svg 走预览卡；.pdf/.pptx/.docx/.xlsx/图片/zip 等走下载卡（与 workspaceId 搭配使用）。",
+          },
+          html: {
+            type: "string",
+            description: "直接提供完整 HTML/SVG 文本（与 workspaceId+fileName 二选一）。",
+          },
+          title: {
+            type: "string",
+            description: "作品标题（卡片上显示，如「圣诞树」「年度总结.pdf」）。",
+          },
+          format: {
+            type: "string",
+            enum: ["auto", "preview", "pdf", "pptx"],
+            description: "auto=HTML/SVG 预览、其他文件下载（默认）；preview=强制预览；pdf=HTML 导出 PDF；pptx=HTML 幻灯片导出 PPTX。",
+          },
+          slides: {
+            type: "boolean",
+            description: "幻灯片模式（配合 format=pdf）：16:9 横向、每页 .slide 一张。",
+          },
+          width: {
+            type: "integer",
+            description: "截图视口宽度（可选，默认 900，范围 320~1200）。",
+          },
+          height: {
+            type: "integer",
+            description: "截图视口高度（可选，默认 1200，范围 300~1600）。",
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "code.write_file",
       description:
         "把文本内容写入工作目录下的文件（覆盖同名）。写入上限 10MB。\n" +

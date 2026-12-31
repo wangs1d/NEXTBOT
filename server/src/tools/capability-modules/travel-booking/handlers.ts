@@ -187,6 +187,18 @@ export function createTravelDiscoverHandler(runner?: FlyAiRunner): ToolHandler {
     const result = await discoverFlyai(discoverInput, activeRunner);
     if (!result.ok) return { ok: false, error: result.error ?? "飞猪检索失败" };
     const label = FLYAI_DISCOVER_SCENE_LABELS[scene];
+    // 住宿结果卡要用到查询口径（目的地/入住退房日期/关键词）拼标题与晚数；
+    // 这些是本次调用入参原件，原样回带，不补造。
+    const stay =
+      scene === "hotel" || scene === "marriott_hotel"
+        ? {
+            ...(str(input, "city") ? { city: str(input, "city") } : {}),
+            ...(str(input, "keyword") ? { keyword: str(input, "keyword") } : {}),
+            ...(str(input, "hotelName") ? { hotelName: str(input, "hotelName") } : {}),
+            ...(str(input, "checkInDate") ? { checkInDate: str(input, "checkInDate") } : {}),
+            ...(str(input, "checkOutDate") ? { checkOutDate: str(input, "checkOutDate") } : {}),
+          }
+        : {};
     return {
       ok: true,
       scene,
@@ -195,6 +207,7 @@ export function createTravelDiscoverHandler(runner?: FlyAiRunner): ToolHandler {
       count: result.items.length,
       total: result.total ?? result.items.length,
       items: result.items,
+      ...stay,
       ...(result.note ? { note: result.note } : {}),
       summary: `飞猪${label}实时检索：返回 ${result.items.length} 条${result.note ? `（${result.note}）` : ""}`,
     };

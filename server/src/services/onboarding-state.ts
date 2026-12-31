@@ -170,6 +170,12 @@ const TAIL_PARTICLE_RE =
   /(?:就行了|就好|就行|就好了|好了|可以了|即可|吧|呗|啦|嘛|呀|啊|哦|呢)$/u;
 const NON_NAME_RE =
   /(?:帮我|提醒|几点|明天|今天|什么|怎么|吗|谢谢|不用|不了|起床|开会|上班|下班|吃饭|睡觉|天气|查一下|买|订|发|打|去|几点|号|点|周|月|日)/u;
+/**
+ * 纯确认/应答词黑名单（2026-12-28「嗯嗯」事故）：用户在引导里随手回的
+ * 「嗯嗯 / 好的 / 收到」之类应答词不是名字，也不是称呼（编号槽位里也不收）。
+ */
+const CONFIRM_ONLY_RE =
+  /^(?:嗯+|恩+|哦+|噢+|喔+|呃+|额+|啊+|哈+|嘿+|呵+|好|好的|好滴|好吧|好呀|行|行吧|行啊|可以|没问题|ok|okay|收到|知道了?|明白了?|懂了|了解|谢谢(?:你|啦)?|辛苦了?|没事|对|是|是的|嗯呢|嗯哼)[啊呀吗呢吧哦哈嗯~～！!。，,.?？\s]*$/iu;
 
 function cleanName(raw: string, maxLen: number): string | null {
   let value = raw
@@ -183,6 +189,7 @@ function cleanName(raw: string, maxLen: number): string | null {
   }
   if (!value || value.length > maxLen) return null;
   if (NON_NAME_RE.test(value)) return null;
+  if (CONFIRM_ONLY_RE.test(value)) return null;
   return value;
 }
 
@@ -212,32 +219,44 @@ function stripSlotNumber(text: string): string {
   return text.trim().replace(/^[123]\s*[.、:：)）]\s*/u, "").trim();
 }
 
-/** 从用户回复里抽「怎么称呼用户」；没有明确答案就返回 null（保持当前步）。 */
-export function extractUserAlias(text: string): string | null {
+/** 从用户回复里抽「怎么称呼用户」；只认显式句式（「叫我X」「称呼：X」）或编号槽位答复。 */
+export function extractUserAlias(
+  text: string,
+  opts: { fromSlot?: boolean } = {},
+): string | null {
   const trimmed = stripSlotNumber(text);
   const m = ALIAS_RE.exec(trimmed) ?? ALIAS_LABEL_RE.exec(trimmed);
   if (m?.[1]) {
     const value = cleanName(m[1], 12);
     if (value) return value;
   }
-  // 用户直接丢一个短名字过来（「阿哲」）也认；问候语/疑问/任务词一律不认。
-  if (trimmed.length <= 12 && !/[。！？!?；;，,、\n]/.test(trimmed) && !GREETING_RE.test(trimmed)) {
-    return cleanName(trimmed, 12);
+  // 只有分点编号答复（「2. 阿哲」）这种显式语境才接受裸短名；
+  // 普通消息一律不做短句兜底（2026-12-28 起：用户回一句「嗯嗯」曾被兜底成称呼）。
+  if (opts.fromSlot === true) {
+    if (trimmed.length <= 12 && !/[。！？!?；;，,、\n]/.test(trimmed) && !GREETING_RE.test(trimmed)) {
+      return cleanName(trimmed, 12);
+    }
   }
   return null;
 }
 
-/** 从用户回复里抽「给我取的名字」；只有明确命名句式或短名字才认。 */
-export function extractAgentName(text: string): string | null {
+/** 从用户回复里抽「给我取的名字」；只认显式命名句式（「叫你X」）或编号槽位答复。 */
+export function extractAgentName(
+  text: string,
+  opts: { fromSlot?: boolean } = {},
+): string | null {
   const trimmed = stripSlotNumber(text);
+  // 「我的名字叫X」是用户自我介绍，不是给 Agent 取名（AGENT_NAME_RE 的「名字叫」会误伤）。
+  if (/我的?名字(?:叫|是)/.test(trimmed)) return null;
   const m = AGENT_NAME_RE.exec(trimmed);
   if (m?.[1]) {
     const value = cleanName(m[1], 24);
     if (value) return value;
   }
-  if (trimmed.length <= 12 && !/[。！？!?；;，,、\n]/.test(trimmed)) {
-    // 「叫我X」是明确的自我称呼句式（新流程下用户在等取名阶段报称呼很常见），
-    // 绝不能当短名字兜底成 agent 名。
+  // 只有分点编号答复（「1. 小来包」）才接受裸短名；普通消息不做短句兜底
+  // （2026-12-28 起：一句「嗯嗯」曾被兜底成 Agent 名，账号显示名也跟着被改掉）。
+  if (opts.fromSlot === true && trimmed.length <= 12 && !/[。！？!?；;，,、\n]/.test(trimmed)) {
+    // 「叫我X」是明确的自我称呼句式，绝不能当短名字兜底成 agent 名。
     if (ALIAS_RE.test(trimmed) || ALIAS_LABEL_RE.test(trimmed)) return null;
     // 问候语（你好 / 嗨 / 在吗 / hi）也不是名字：2026-12-13 新账号首句
     // 「你好」被兜底成 Agent 名，从此叫「你好」。

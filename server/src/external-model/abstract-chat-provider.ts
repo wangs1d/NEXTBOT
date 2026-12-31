@@ -437,6 +437,23 @@ export abstract class AbstractChatProvider implements ExternalChatProvider {
       this.trimThread(msgs, streamOpts?.maxThreadMessages, sessionId);
     }
 
+    // 本轮「轮次提交」锚点（2026-12-29 根修·相邻同文 assistant 事故）：
+    // trimThread 会把旧消息折叠进 recap、**缩短 msgs**；旧代码拿 trim 之前的
+    // turnStartLen 当数组下标，trim 后 `msgs.slice(turnStartLen)` 为空 →
+    // hasFinalAssistant 误判 false → 回写一条后兜底又 push 一条同文 assistant
+    // （线上相邻同文 assistant 的根因：回写一条 + 裸兜底一条，attachPresentation
+    // 只给 user 后第一条打快照）。锚点必须在 trim 之后取，回滚也按本轮 userMsg
+    // 对象定位而不是旧下标（否则数组被拉长出空槽）。
+    const rollbackTurn = (): void => {
+      const userIdx = msgs.indexOf(userMsg);
+      if (userIdx >= 0) {
+        msgs.length = userIdx;
+        return;
+      }
+      // 极端情况（userMsg 已被裁掉）：只截不伸，禁止稀疏扩展
+      msgs.length = Math.min(turnStartLen, msgs.length);
+    };
+
     const effectiveStreamOpts = this.resolveEffectiveStreamOpts(streamOpts);
     const extraBody = this.buildExtraBody(effectiveStreamOpts, model);
 
@@ -559,29 +576,27 @@ export abstract class AbstractChatProvider implements ExternalChatProvider {
                     `scaffold=${isTurnScaffold(m)} keep=${Boolean(m && !llmViewLiveObjects.has(m) && !isTurnScaffold(m))}`,
                 );
               }
-              if (m && !llmViewLiveObjects.has(m) && !isTurnScaffold(m)) msgs.push(m);
+              if (m && !llmViewLiveObjects.has(m) && !isTurnScaffold(m)) {
+                // 本轮正文 assistant 走统一提交入口（单写者协议：相邻同文幂等）；
+                // 空正文/纯 tool_calls 协议消息不在这里重复落库。带 tool_calls 的
+                // 协议消息与 tool 结果原样回写。
+                if (
+                  m.role === "assistant" &&
+                  !hasToolCallPayload(m)
+                ) {
+                  if (typeof m.content === "string" && m.content.trim()) {
+                    this.threads.commitAssistantMessage(msgs, m.content);
+                  }
+                } else {
+                  msgs.push(m);
+                }
+              }
             }
           }
-          // 中断兜底（2026-09-08）：循环正常返回但回写内容里没有最终 assistant 正文
-          // （如末轮流被中断、循环内部吞掉流异常后返回）时，用已送达的部分文本补一条
-          // assistant 消息，保证「用户看到的」=「thread 记录的」，且 fold 后不留
-          // 「未生成完整回复」空占位。
-          const hasFinalAssistant = msgs
-            .slice(turnStartLen)
-            .some((m) => m.role === "assistant" && !hasToolCallPayload(m));
-          // 兜底第二梯队（2026-10-22 根修·重复回复事故）：最终 assistant 正文
-          // 因极端路径（末轮流被中断、循环内部吞掉流异常）没进 messages 时，
-          // 从返回值 full 补一条——用户亲眼看到的回复必须落 thread（2026-09-08
-          // 契约），否则线程停在 tool 链上被 fold 成「未生成可见回复」台账，
-          // 下一轮模型重复调工具。
-          // 正常路径（最终波 / schema-less 汇总落 messages）hasFinalAssistant
-          // 已为 true，不会走到这里，无双重落库。
-          if (!hasFinalAssistant) {
-            const finalFallback = streamedVisible.trim() || full.trim();
-            if (finalFallback) {
-              msgs.push({ role: "assistant", content: finalFallback });
-            }
-          }
+          // 2026-12-29 删除「无最终 assistant 时用 full/已流文本再补写一条」的兜底：
+          // 该兜底与回写路径构成第二次写入，是线上相邻同文 assistant 的直接来源。
+          // 线程落库只认回写路径里真实产生的最终 assistant（以及异常中断 catch
+          // 里保留的现场）；正常收尾绝不在回写之后再写第二条。
           this.trimThread(msgs, streamOpts?.maxThreadMessages, sessionId);
           this.threads.afterTurnCompleted(sessionId, msgs);
         }
@@ -592,9 +607,9 @@ export abstract class AbstractChatProvider implements ExternalChatProvider {
             // 用户已看到部分回复：保留现场而非整体回滚（用户消息 + 工具记录 +
             // 部分回复一并留存），与客户端所见保持一致。fold 会把工具链折叠到
             // 这条部分回复上，占位符不再出现。
-            msgs.push({ role: "assistant", content: streamedVisible.trim() });
+            this.threads.commitAssistantMessage(msgs, streamedVisible);
           } else {
-            msgs.length = turnStartLen;
+            rollbackTurn();
           }
         }
         throw e;
@@ -633,7 +648,7 @@ export abstract class AbstractChatProvider implements ExternalChatProvider {
         effectiveStreamOpts.signal ? { signal: effectiveStreamOpts.signal } : undefined,
       ) as AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>;
     } catch (e) {
-      msgs.length = turnStartLen;
+      rollbackTurn();
       throw e;
     }
 
@@ -730,13 +745,13 @@ export abstract class AbstractChatProvider implements ExternalChatProvider {
         // 中断记账（2026-09-08）：流异常但用户已看到部分回复 → 保留现场
         // （user 消息 + 部分回复），不整体回滚；e 继续上抛由上层按中断处理。
         if (!ephemeral) {
-          msgs.push({ role: "assistant", content: streamedVisible.trim() });
+          this.threads.commitAssistantMessage(msgs, streamedVisible);
           this.trimThread(msgs, streamOpts?.maxThreadMessages, sessionId);
           this.threads.afterTurnCompleted(sessionId, msgs);
         }
         throw e;
       } else {
-        msgs.length = turnStartLen;
+        rollbackTurn();
         throw e;
       }
     }
@@ -748,7 +763,7 @@ export abstract class AbstractChatProvider implements ExternalChatProvider {
     // 到带工具的任务面重跑同一句用户消息。ephemeral 轮次（应急重生成等）保持
     // 原行为：返回剥离后的文本（可能为空，由上层空响应兜底处理）。
     if (!ephemeral && toolIntentCalls.length > 0) {
-      msgs.length = turnStartLen;
+      rollbackTurn();
       throw new ToolIntentWithoutToolsError({
         providerId: this.id,
         model,
@@ -757,7 +772,7 @@ export abstract class AbstractChatProvider implements ExternalChatProvider {
     }
 
     if (visible.trim()) {
-      msgs.push({ role: "assistant", content: visible });
+      this.threads.commitAssistantMessage(msgs, visible);
     }
     if (!ephemeral) {
       this.trimThread(msgs, streamOpts?.maxThreadMessages, sessionId);

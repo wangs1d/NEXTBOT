@@ -199,6 +199,9 @@ const HTML_PAGE_PATHS = [
   "/shopping/decision-page",
   "/chat/notes",
   "/chat",
+  // 代码作品预览页（2026-12-29）：客户端 WebView 用 ?token= 打开，落 Cookie 后
+  // 页面内资源/脚本请求才会自动带上凭证。
+  "/api/code-artifacts",
 ];
 const ACCESS_COOKIE_NAME = "nb_access";
 

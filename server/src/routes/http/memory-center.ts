@@ -115,7 +115,7 @@ interface MemoryCenterItem {
   readOnly?: boolean;
   /** 画像分格（服务端权威：Agent 语义归类结果；前端不再用关键词猜）。 */
   category?: ProfileCategory;
-  /** 画像唯一落位（服务端权威：alias / sprout / profile / archived / suppressed）。 */
+  /** 画像唯一落位（服务端权威：alias / profile / archived / suppressed）。 */
   slot?: ProfileSlot;
 }
 
@@ -463,10 +463,8 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
     item.category = categoryByItemId.get(item.id) ?? "其他";
   }
 
-  // ── 最近学到（sprout）：与档案格同一权威源，按 slot 派生，不再独立过滤 ──
-  const recent = confirmed
-    .filter((item) => item.slot === "sprout")
-    .sort((a, b) => String(b.lastConfirmedAt ?? "").localeCompare(String(a.lastConfirmedAt ?? "")));
+  // ── 最近学到：已整体移除（不再单列「最近新学到」区块），字段保留空数组仅兼容旧客户端。
+  const recent: Array<Record<string, unknown>> = [];
 
   // ── 待确认：已从架构上移除（学到就默认记下，不再等用户逐条点头）──
   // 字段保留为空数组仅兼容旧客户端解析；旧版积压由写入队列按新策略自动落位。
@@ -1345,8 +1343,6 @@ export function renderMemoryCenterMarkdown(snapshot: Record<string, any>, export
   };
   lines.push("", "## 画像", "", "### 已确认");
   lines.push(...markdownList(profile.confirmed ?? [], renderProfileItem, "暂无已确认画像"));
-  lines.push("", "### 最近学到");
-  lines.push(...markdownList(profile.recent ?? [], renderProfileItem, "最近 7 天没有新学到的内容"));
   lines.push("", "### 历史与变更");
   lines.push(...markdownList(profile.history ?? [], (item) => `${item.label ?? "历史"}：${item.text ?? ""}${item.at ? `（${item.at}）` : ""}`, "暂无历史"));
   if ((profile.observations ?? []).length > 0) {

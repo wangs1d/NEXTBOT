@@ -512,8 +512,7 @@ test("落库：跟进行写在 agentic-memory 的 commitments 里，kind/source 
         )
         .get(id) as Record<string, string | null>;
       assert.ok(row, "行必须落在既有 commitments 表");
-      // commitment-prompt-provider 的 query 用 `source <> 'follow_up'` 排除跟进：
-      // 跟进不能挤掉【待办与承诺】里真正的用户承诺（§3.5 与日程/待办的分工）
+      // 2026-12-31 起待办 prompt 块已下线；follow_up 仅用于事后跟进/记忆中心。
       assert.equal(row.source, "follow_up");
       assert.equal(row.kind, "follow_up");
       assert.equal(row.status, "active");

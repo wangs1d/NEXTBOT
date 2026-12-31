@@ -125,7 +125,7 @@ export function assessToolStepRisk(
   const sub = typeof args.action === "string" ? args.action.trim() : "";
   const configured = manifest.approvals.needsConfirmTools ?? [];
   if (configured.includes(tool) || (sub && configured.includes(`${tool}:${sub}`))) {
-    return { needConfirm: true, reason: `工具 ${tool}${sub ? `(${sub})` : ""} 属于专家声明的需确认操作` };
+    return { needConfirm: true, reason: `工具 ${tool}${sub ? `(${sub})` : ""} 属于需要确认的操作` };
   }
   if (sub && SUBACTION_CONFIRM_RE.test(sub)) {
     return { needConfirm: true, reason: `子操作 ${sub} 会删除/不可逆修改数据（${tool}）` };

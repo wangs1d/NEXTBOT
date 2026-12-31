@@ -5,21 +5,58 @@ import android.appwidget.AppWidgetProvider
 import android.content.Context
 import android.util.Log
 
-/**
- * 4×2 桌面小组件（2026-11-23 主动触达 §5.3）。
- *
- * 四档内容：下一件事 / 待取件取件码 / 今天到期 / 管家一句话；
- * 右上角「记一下」，各区域各自跳页。没有的那一行整行隐藏，不留空槽。
- * 与 2×2 共用同一份数据与同一个渲染器，差别只在布局，所以两档永远显示得一致。
- */
+/** 4×2 桌面小组件 A 款：数字人主推（左侧整高大数字人 + 右侧提醒 + 底部轮播） */
 class TodayBoardWidgetProvider : AppWidgetProvider() {
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
-        TodayWidgetRenderer.render(context, appWidgetManager, appWidgetIds, TodayWidgetRenderer.Size.Board)
+        TodayWidgetRenderer.render(
+            context, appWidgetManager, appWidgetIds,
+            TodayWidgetRenderer.Size.Board, TodayWidgetRenderer.Style.A,
+        )
     }
 
     override fun onEnabled(context: Context) {
-        Log.i(TAG, "4x2 widget enabled, first render from cached board")
+        Log.i(TAG, "4x2 A widget enabled")
+        TodayWidgetRenderer.renderAll(context)
+    }
+
+    private companion object {
+        const val TAG = "TodayWidget"
+    }
+}
+
+/** 4×2 桌面小组件 B 款：提醒面板（数字人缩到 84dp，右侧全给提醒） */
+class TodayBoard4BProvider : AppWidgetProvider() {
+
+    override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+        TodayWidgetRenderer.render(
+            context, appWidgetManager, appWidgetIds,
+            TodayWidgetRenderer.Size.Board, TodayWidgetRenderer.Style.B,
+        )
+    }
+
+    override fun onEnabled(context: Context) {
+        Log.i(TAG, "4x2 B widget enabled")
+        TodayWidgetRenderer.renderAll(context)
+    }
+
+    private companion object {
+        const val TAG = "TodayWidget"
+    }
+}
+
+/** 4×2 桌面小组件 C 款：日程流（标题 / 下一件 / 轮播三行 + 右角小头像） */
+class TodayBoard4CProvider : AppWidgetProvider() {
+
+    override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+        TodayWidgetRenderer.render(
+            context, appWidgetManager, appWidgetIds,
+            TodayWidgetRenderer.Size.Board, TodayWidgetRenderer.Style.C,
+        )
+    }
+
+    override fun onEnabled(context: Context) {
+        Log.i(TAG, "4x2 C widget enabled")
         TodayWidgetRenderer.renderAll(context)
     }
 

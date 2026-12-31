@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 小组件主卡片：纯黑半透明玻璃（中性黑，无磨砂/噪点/内部高光）+ 1dp 白色细描边 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <gradient
+        android:angle="270"
+        android:startColor="#C2000000"
+        android:endColor="#EB000000"
+        android:type="linear" />
+    <corners android:radius="22dp" />
+    <stroke android:width="1dp" android:color="#33FFFFFF" />
+</shape>

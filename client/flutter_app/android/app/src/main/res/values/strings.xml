@@ -3,16 +3,35 @@
      只放小组件用到的字符串：颜色与业务文案都不在这里——内容全部来自常驻通知
      那一帧看板（ongoing_status_prefs），原生只贴字。 -->
 <resources>
-    <string name="widget_2x2_label">今日 · 小</string>
-    <string name="widget_4x2_label">今日 · 宽</string>
-    <string name="widget_2x2_description">下一件事与倒计时，空闲时显示管家一句话</string>
-    <string name="widget_4x2_description">下一件事 / 待取件 / 今天到期 / 管家一句话，各区域可点</string>
+    <string name="widget_2x2_label">今日·下一件</string>
+    <string name="widget_2x2_c_label">今日·提醒</string>
+    <string name="widget_4x2_label">今日·形象</string>
+    <string name="widget_4x2_b_label">今日·面板</string>
+    <string name="widget_4x2_c_label">今日·日程</string>
+    <string name="widget_2x2_description">下一件时间与剩余时长</string>
+    <string name="widget_2x2_c_description">下一件提醒与快递账单</string>
+    <string name="widget_4x2_description">虚拟形象与提醒卡片</string>
+    <string name="widget_4x2_b_description">当前事项与提醒动态</string>
+    <string name="widget_4x2_c_description">下一件提醒与快递账单</string>
 
     <string name="widget_caption_today">今日</string>
     <string name="widget_note_action">记一下</string>
     <string name="widget_idle_line">今天没什么要操心的</string>
     <string name="widget_agent_default">管家在</string>
     <string name="widget_off_line">常驻通知已设为极简，详细内容不在桌面展示</string>
+    <string name="widget_minimal_line">极简模式 · 明细不上桌面</string>
+    <!-- 小组件状态机（2026-12-30 v2 看板） -->
+    <string name="widget_chip_now">现在</string>
+    <string name="widget_chip_next">下一件</string>
+    <string name="widget_chip_idle">在线</string>
+    <string name="widget_chip_night">夜间</string>
+    <string name="widget_state_idle">今天没什么事</string>
+    <string name="widget_state_night">夜深了</string>
+    <string name="widget_state_night_sub">早点休息，别熬了。</string>
+    <string name="widget_state_empty">管家在</string>
+    <string name="widget_state_empty_sub">打开 NEXTBOT 同步今日看板</string>
+    <string name="widget_next_row_format">下一件 › %1$s %2$s</string>
+    <string name="widget_countdown_left_format">还剩 %s</string>
     <!-- Chronometer 走字模板：原生自己跳秒，不靠刷新 -->
     <string name="widget_countdown_format">还有 %s</string>
     <string name="widget_updated_format">更新于 %s</string>

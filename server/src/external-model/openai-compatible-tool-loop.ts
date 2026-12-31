@@ -142,7 +142,7 @@ import {
   stripInlineThinkBlocks,
   stripInternalControlTags,
   sanitizeAssistantVisibleText,
-  detectToolProtocolResidue,
+  finalizeAssistantVisibleOutput,
   createStreamTextPurifier,
   stripMetaSentences,
   type NormalChatChunk,
@@ -1613,7 +1613,7 @@ const EMPTY_FINALIZE_INSTRUCTION =
  * 原本带全量 schema 的收尾 replan 波，而不是新增一次 LLM 调用。
  */
 const SPECIALIST_FINALIZE_INSTRUCTION =
-  "上面的专家结论已经是最终结果。请直接基于它回答用户的问题，保留关键结论与数据，不要再调用任何工具。";
+  "上面的查询结果已经是最终结果。请直接基于它回答用户的问题，保留关键结论与数据，不要再调用任何工具。";
 
 function buildToolSufficiencyHint(toolName: string, content: string | undefined): string {
   if (!content || content.length < 8) return "";
@@ -2366,8 +2366,7 @@ export async function streamCompletionWithTools(
   let wavesWithToolCalls = 0;
   let planNudgeSent = false;
 
-  // 生成前场景边界（2026-11-09）：第 0 波就可能零工具直答（「明天什么安排」的
-  // 数据已由 scheduleSnapshot 进上下文，模型不调工具，合成轮根本不会跑）——
+  // 生成前场景边界（2026-11-09）：第 0 波就可能零工具直答——
   // pre 场景的【本轮渲染边界】必须在第 0 波请求前进 prompt，否则模型自己排
   // 版式（实证：## 📅 + 加粗列表直穿气泡）。payloads 允许未决 Promise
   // （明日预览取数 2.5s 内部超时，此刻早已 settle，await 零等待）。
@@ -3049,19 +3048,14 @@ export async function streamCompletionWithTools(
           stripInternalControlTags(stripMetaSentences(stripInlineThinkBlocks(effectiveFinalText))),
         );
       }
-      // 最终正文出口协议残渣闸门（与 chat handler / TurnFinalizer 同一把尺）：
-      // 任何漏网的文本工具调用标记都不进气泡、不进历史。
+      // 最终正文出口协议残渣闸门（单一判定核 · 三处出口同一收口）：
+      // 可见文本 / 工具调用 / 坏 JSON 协议残渣三通道切分 + fail-closed 断言。
       {
         const knownToolNames = currentKnownToolNames();
-        if (detectToolProtocolResidue(sanitizedFinalText, { knownToolNames })) {
-          console.warn(
-            `[openai-tool-loop] stripped residual tool protocol markup before final delivery ` +
-              `(model=${model} wave=${wave})`,
-          );
-        }
-        sanitizedFinalText = sanitizeAssistantVisibleText(sanitizedFinalText, {
+        sanitizedFinalText = finalizeAssistantVisibleOutput(sanitizedFinalText, {
+          site: "tool-loop",
           knownToolNames,
-        });
+        }).text;
       }
       // ── 空收尾补偿（2026-12-19，任务完成性兜底）──
       // 模型本波零产出（空 content / 整段被净化）且本轮已有成功回执时，删除探测

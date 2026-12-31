@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 虚拟形象独立面板：纯色微亮底（比卡片底色亮约 5%），无描边、无分隔线，只靠颜色差区分隔离 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#0EFFFFFF" />
+    <corners
+        android:topLeftRadius="26dp"
+        android:bottomLeftRadius="26dp"
+        android:topRightRadius="0dp"
+        android:bottomRightRadius="0dp" />
+</shape>

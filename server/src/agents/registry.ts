@@ -27,7 +27,7 @@ export class AgentRegistry {
     }
     const manifest = checked.manifest;
     if (this.manifests.has(manifest.id)) {
-      throw new Error(`[AgentRegistry] 专家重复注册：${manifest.id}`);
+      throw new Error(`[AgentRegistry] 子 Agent 重复注册：${manifest.id}`);
     }
     this.manifests.set(manifest.id, manifest);
     return manifest;
@@ -117,7 +117,7 @@ const TRAVEL_ACTIONS = [
 export const TRAVEL_MANIFEST: AgentManifest = {
   id: "travel",
   version: "1.0",
-  displayName: "出行专家",
+  displayName: "出行",
   entry: { slot: "travel", actions: [...TRAVEL_ACTIONS] },
   toolAliases: { "travel.navigate": "navigate" },
   whenToUse: ["多日行程/自由行规划（action=plan）", "改行程（action=edit）", "路程/出发时刻/景点/目的地信息", "票夹与行程查询", "导航（action=navigate）"],
@@ -178,7 +178,7 @@ export const TRAVEL_MANIFEST: AgentManifest = {
 export const RIDE_MANIFEST: AgentManifest = {
   id: "ride",
   version: "1.0",
-  displayName: "叫车专家",
+  displayName: "叫车",
   entry: { slot: "ride_hailing", actions: ["quote", "book", "status", "cancel"] },
   whenToUse: ["叫车报价/下单/查状态/取消"],
   whenNotToUse: ["跨城行程规划（travel）"],
@@ -199,7 +199,7 @@ export const RIDE_MANIFEST: AgentManifest = {
 export const SHOPPING_MANIFEST: AgentManifest = {
   id: "shopping",
   version: "1.0",
-  displayName: "购物专家",
+  displayName: "购物",
   entry: {
     slot: "shopping",
     actions: [
@@ -240,7 +240,7 @@ export const SHOPPING_MANIFEST: AgentManifest = {
 export const FLYAI_MANIFEST: AgentManifest = {
   id: "flyai",
   version: "1.0",
-  displayName: "机酒票务专家",
+  displayName: "机酒",
   entry: {
     slot: "flyai",
     actions: ["search_hotel", "search_flight", "search_train", "search_poi", "keyword_search", "ai_search", "marriott_hotel", "marriott_package"],
@@ -263,7 +263,7 @@ export const FLYAI_MANIFEST: AgentManifest = {
 export const BLUETOOTH_MANIFEST: AgentManifest = {
   id: "bluetooth",
   version: "1.0",
-  displayName: "蓝牙专家",
+  displayName: "蓝牙",
   entry: {
     slot: "bluetooth",
     actions: ["scan", "paired", "info", "read", "write", "notify", "pair", "unpair", "rfcomm", "alias", "aliases", "forget", "presets", "run"],
@@ -288,7 +288,7 @@ export const BLUETOOTH_MANIFEST: AgentManifest = {
 export const HOME_MANIFEST: AgentManifest = {
   id: "home",
   version: "1.0",
-  displayName: "智能家居专家",
+  displayName: "家居",
   entry: {
     slot: "home",
     actions: ["status", "configure", "link", "areas", "entities", "state", "control", "scenes", "run_scene"],
@@ -312,7 +312,7 @@ export const HOME_MANIFEST: AgentManifest = {
 export const ALARM_MANIFEST: AgentManifest = {
   id: "alarm",
   version: "1.0",
-  displayName: "闹钟专家",
+  displayName: "闹钟",
   entry: {
     slot: "alarm",
     actions: ["alarm_list", "alarm_create", "alarm_update", "alarm_cancel", "alarm_snooze", "alarm_dismiss"],
@@ -337,7 +337,7 @@ export const ALARM_MANIFEST: AgentManifest = {
 export const FINANCE_MANIFEST: AgentManifest = {
   id: "finance",
   version: "1.0",
-  displayName: "财务专家",
+  displayName: "财务",
   entry: {
     slot: "finance",
     actions: [
@@ -386,7 +386,7 @@ export const FINANCE_MANIFEST: AgentManifest = {
 export const PAYMENT_MANIFEST: AgentManifest = {
   id: "payment",
   version: "1.0",
-  displayName: "支付专家",
+  displayName: "支付",
   entry: {
     slot: "payment",
     actions: [
@@ -438,6 +438,7 @@ const CODE_TOOLS = [
   "code.read_file",
   "code.write_file",
   "code.workspace_map",
+  "code.preview",
   "shared_browser.navigate",
   "shared_browser.control",
   "shared_browser.click",
@@ -454,7 +455,7 @@ const CODE_TOOLS = [
 export const CODE_MANIFEST: AgentManifest = {
   id: "code",
   version: "1.0",
-  displayName: "代码与浏览器执行专家",
+  displayName: "代码",
   entry: {
     slot: "code",
     actions: [
@@ -464,6 +465,7 @@ export const CODE_MANIFEST: AgentManifest = {
       "read",
       "write",
       "workspace_map",
+      "preview",
       "browser_open",
       "browser_read",
       "browser_click",
@@ -480,6 +482,7 @@ export const CODE_MANIFEST: AgentManifest = {
     "run=跑 Python/Node 代码或计算",
     "shell=沙箱白名单命令",
     "list/read/write/workspace_map=读写沙箱工作区文件",
+    "preview=把作品发布成卡片：工作区 HTML/SVG（或直接传 html）→ 真实运行预览卡；工作区任意文档/图片（pdf/pptx/docx/xlsx/zip…）→ 可下载文件卡；HTML+format=pdf|pptx（slides=true）→ 导出 PDF/PPTX 下载卡。生成/导出后必须调用",
     "browser_open/browser_read/browser_click/browser_type/browser_scroll=在用户可见浏览器里开页并接续操作",
     "browser_sessions=查已配置的电商/OTA 登录态",
     "browser_control=浏览器导航控制（op=back/forward/reload/stop/home）",
@@ -495,7 +498,7 @@ export const CODE_MANIFEST: AgentManifest = {
   latency: { p50Ms: 3_000, p95Ms: 20_000, inlineMaxMs: 10_000 },
   memory: { read: [], write: "none" },
   approvals: {
-    autonomous: ["run", "shell", "list", "read", "write", "workspace_map", "browser_open", "browser_read", "browser_click", "browser_type", "browser_scroll", "browser_export_state", "browser_sessions", "browser_control", "browser_trusted", "browser_fetch"],
+    autonomous: ["run", "shell", "list", "read", "write", "workspace_map", "preview", "browser_open", "browser_read", "browser_click", "browser_type", "browser_scroll", "browser_export_state", "browser_sessions", "browser_control", "browser_trusted", "browser_fetch"],
     needsUserConfirm: [],
     forbidden: ["在用户浏览器代填密码/验证码", "绕过用户确认提交支付"],
   },
@@ -506,7 +509,7 @@ export const CODE_MANIFEST: AgentManifest = {
     // 壳话「代码执行完成」而非真实 stdout。移出 asyncActions 后走内联 + inlineMaxMs
     // 超时自动转 async（不丢进度），长脚本仍由 AUTO_BACKGROUND_TOOL_POLICY 按参数转后台。
     asyncActions: [],
-  deliveryByAction: { browser_open: "card", browser_sessions: "card" },
+  deliveryByAction: { browser_open: "card", browser_sessions: "card", preview: "card" },
   requiredParams: {
     run: ["code"],
     shell: ["command"],
@@ -526,6 +529,7 @@ export const CODE_MANIFEST: AgentManifest = {
     "code.read_file": "code.read_file({workspaceId:str*, fileName:str*, mode:str, offset:num, limit:num})",
     "code.write_file": "code.write_file({workspaceId:str*, fileName:str*, content:str*})",
     "code.workspace_map": "code.workspace_map({workspaceId:str*})",
+    "code.preview": "code.preview({workspaceId:str, fileName:str, html:str, title:str, format:str(auto/preview/pdf/pptx), slides:bool} html 与 workspaceId+fileName 二选一；任意文件→下载卡，HTML→预览环境，format=pdf/pptx→导出文档)",
     "shared_browser.navigate": "shared_browser.navigate({url:str*})",
     "shared_browser.read_page": "shared_browser.read_page({selector:str, includeInteractive:bool, maxChars:num, offset:num})",
     "shared_browser.click": "shared_browser.click({selector:str, text:str, index:num} 三选一)",
@@ -562,6 +566,16 @@ export const CODE_MANIFEST: AgentManifest = {
     workspace_map: {
       workspaceId: { type: "string", description: "工作目录标识" },
     },
+    preview: {
+      workspaceId: { type: "string", description: "工作目录标识（与 fileName 搭配）" },
+      fileName: { type: "string", description: "工作区里的文件名（html/svg → 预览卡；pdf/pptx/docx/xlsx/图片/zip 等 → 下载卡）" },
+      html: { type: "string", description: "直接传入完整 HTML/SVG 文本（与 workspaceId+fileName 二选一）" },
+      title: { type: "string", description: "作品标题" },
+      format: { type: "string", enum: ["auto", "preview", "pdf", "pptx"], description: "auto=预览/下载，preview=强制网页预览，pdf=HTML 导出 PDF，pptx=HTML 幻灯片导出 PPTX" },
+      slides: { type: "boolean", description: "幻灯片模式（配合 format=pdf）：16:9 每页 .slide 一张" },
+      width: { type: "number", description: "截图视口宽（可选）" },
+      height: { type: "number", description: "截图视口高（可选）" },
+    },
     browser_open: { url: { type: "string", description: "要打开的网页 URL" } },
     browser_fetch: { url: { type: "string", description: "要抓取的网页 URL" } },
     browser_trusted: { op: { type: "string", enum: ["click", "type"], description: "操作类型" }, text: { type: "string", description: "点击文本或输入内容" }, selector: { type: "string", description: "元素 CSS 选择器" } },
@@ -573,6 +587,7 @@ export const CODE_MANIFEST: AgentManifest = {
     read: { tool: "code.read_file" },
     write: { tool: "code.write_file" },
     workspace_map: { tool: "code.workspace_map" },
+    preview: { tool: "code.preview" },
     browser_open: { tool: "shared_browser.navigate" },
     browser_read: { tool: "shared_browser.read_page" },
     browser_click: { tool: "shared_browser.click" },
@@ -600,6 +615,7 @@ export const CODE_MANIFEST: AgentManifest = {
     read: "读工作区文件（workspaceId,fileName；可选 mode,offset,limit）",
     write: "写工作区文件（workspaceId,fileName,content）",
     workspace_map: "工作区结构地图（workspaceId）",
+    preview: "发布作品卡：HTML/SVG→真实运行预览卡；工作区任意文件（pdf/pptx/docx/xlsx/图片/zip…）→下载卡；HTML+format=pdf|pptx（slides=true 幻灯片）→导出 PDF/PPTX 下载卡",
     browser_open: "在用户浏览器打开 URL（必填 url）",
     browser_read: "读用户浏览器当前页（可选 selector,includeInteractive,maxChars,offset,elementLimit）",
     browser_click: "点当前页元素（selector/text/index 三选一）",
@@ -628,7 +644,7 @@ const PICTURE_TOOLS = [
 export const PICTURE_MANIFEST: AgentManifest = {
   id: "picture",
   version: "1.0",
-  displayName: "图片图库专家",
+  displayName: "图片",
   entry: {
     slot: "picture",
     actions: ["gallery", "process", "store", "stylize", "evaluate", "housekeeping", "metadata", "memories"],
@@ -771,7 +787,7 @@ const MEMORY_LEGACY_HIDDEN_TOOLS = [
 export const MEMORY_MANIFEST: AgentManifest = {
   id: "memory",
   version: "1.0",
-  displayName: "记忆与技能专家",
+  displayName: "记忆",
   entry: {
     slot: "memory",
     actions: [
@@ -800,7 +816,7 @@ export const MEMORY_MANIFEST: AgentManifest = {
   whenNotToUse: [
     "长期记忆主召回 brain.recall 已常驻主 Agent，不需要转交",
     "用户画像/身份修改（agent）",
-    "任务规划/长期目标（plan 专家）",
+    "任务规划/长期目标（plan 入口）",
     "语音播报（主 Agent 语音能力）",
     "运行时内核/身体模块自检（内部能力，不面向用户）",
   ],
@@ -907,7 +923,7 @@ const PLAN_TOOLS = [
 export const PLAN_MANIFEST: AgentManifest = {
   id: "plan",
   version: "1.0",
-  displayName: "计划专家",
+  displayName: "目标",
   entry: {
     slot: "plan",
     actions: [
@@ -1006,7 +1022,7 @@ const LOCAL_SERVICE_TOOLS = [
 export const LOCAL_SERVICE_MANIFEST: AgentManifest = {
   id: "local_service",
   version: "1.0",
-  displayName: "本地生活预订专家",
+  displayName: "生活",
   entry: {
     slot: "local_service",
     actions: [

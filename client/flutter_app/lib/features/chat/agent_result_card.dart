@@ -11,6 +11,8 @@ import "../../core/services/video_preview_launcher.dart";
 import "media_disk_cache.dart";
 import "../../core/utils/agent_result_parser.dart";
 import "../../core/utils/link_utils.dart";
+import "artifact_card.dart";
+import "code_preview_card.dart";
 import "travel_plan_launcher.dart";
 import "product_pick_card.dart";
 import "shopping/shopping_shipment_card.dart";
@@ -112,6 +114,14 @@ class AgentResultCard extends StatelessWidget {
           displayEffectsCard(data: data, cs: cs, onUserAction: onUserAction);
       if (effect != null) return effect;
       switch (data.cardType) {
+        case "code_preview":
+          // 代码作品卡（2026-12-29，历史 WAL 兼容）：Agent 用 HTML/SVG 画图 →
+          // 真实渲染截图 + 「查看真实效果」进 WebView 跑同一份 HTML。
+          return CodePreviewCard(data: data, cs: cs);
+        case "artifact":
+          // 统一作品卡（2026-12-30）：代码作品（真实运行 + 可下载）与 PDF/幻灯片/
+          // 文档/图片等文件（可下载）共用一张卡，按 kind 切换按钮与图标。
+          return ArtifactCard(data: data, cs: cs);
         case "shopping_candidates":
         case "shopping_spec":
         case "shopping_confirm":

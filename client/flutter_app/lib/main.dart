@@ -45,6 +45,7 @@ import "core/services/agent_name_store.dart";
 import "core/services/agent_avatar_sync.dart";
 import "core/services/app_tray_service.dart";
 import "core/services/client_update_checker.dart";
+import "core/services/client_update_installer.dart";
 import "core/services/desk_pet_session.dart";
 import "package:package_info_plus/package_info_plus.dart";
 import "core/services/local_runtime_config.dart";
@@ -1958,6 +1959,12 @@ class _PrivateAiAppState extends State<PrivateAiApp>
           }
         }
         if (type == "error.event") {
+          // 内部协议噪声（BAD_LOCATION_REPORT / UNKNOWN_EVENT 等）不弹、也不解除「思考中」。
+          final String errCode = payload["code"]?.toString() ?? "";
+          if (!isUserVisibleWsError(errCode)) {
+            debugPrint("[root] ignore internal error.event: $errCode");
+            return;
+          }
           // 与当前chat 轮次无关的错误需立即解除「思考中」；CHAT_HANDLER_ERROR 仍会→ assistant_done←
           final String? traceId = payload["traceId"]?.toString();
           final bool chatTurnError = traceId != null &&
@@ -1969,12 +1976,11 @@ class _PrivateAiAppState extends State<PrivateAiApp>
             _clearAgentProcessingState();
           }
           final String message = payload["message"]?.toString() ?? "服务器处理失败";
-          // 身份绑定类拒收由手机聊天控制器接管（它会把提示文案换成用户能读懂的
-          // 「正在重新同步账号身份」并等重投结果），根分发器不再弹一份技术细节。
-          final String errCode = payload["code"]?.toString() ?? "";
+          // 身份绑定类拒收由客户端身份自愈接管（手机端还会把提示换成用户能读懂的
+          // 「正在重新同步账号身份」并等重投结果），两端都不再弹技术细节。
           final bool identityReject =
               errCode == "FORBIDDEN" || errCode == "SESSION_REQUIRED";
-          if (mounted && !(_isMobile && identityReject)) {
+          if (mounted && !identityReject) {
             ScaffoldMessenger.maybeOf(context)?.showSnackBar(
               SnackBar(content: Text(message)),
             );
@@ -6584,6 +6590,22 @@ class _PrivateAiAppState extends State<PrivateAiApp>
   /// minVersion 的强锁仍走不可关闭弹窗截停。
   Future<void> _checkClientUpdateAtStartup() async {
     if (kIsWeb || !(Platform.isWindows || Platform.isAndroid)) return;
+    // 安卓：上次升级拉起系统安装器并完成（本进程已是新版）→ 弹「安装完成」
+    // 打勾动画；未装成（取消安装）标记保留但不满足版本条件，不打扰。
+    if (Platform.isAndroid) {
+      final String? justInstalled = await consumePendingInstallCompletion();
+      if (justInstalled != null && mounted) {
+        final BuildContext? doneCtx =
+            _mobileMainNavigatorKey.currentContext ??
+                _rootNavigatorKey.currentContext;
+        if (doneCtx != null && doneCtx.mounted) {
+          await showUpdateCompletedDialog(
+            context: doneCtx,
+            version: justInstalled,
+          );
+        }
+      }
+    }
     final ClientUpdateCheckResult? result = await checkClientUpdate();
     if (result == null || !mounted) return;
     unawaited(InstallIdentity.instance.saveChannel(result.manifest.channel));
@@ -8139,6 +8161,10 @@ class _PrivateAiAppState extends State<PrivateAiApp>
     // 等于把上一个账号的密钥绑到 guest / 下一个账号（2026-11-11 审计）。
     // 用户重新登录后如需自有模型，在服务接入页重填一次即可。
     await CloudModelBindingStore.instance.clear();
+    // 登出必须清掉原生后台在场心跳配置（reset 内部会调 clearPresenceHeartbeat）：
+    // 否则常驻前台服务还会拿旧 actorId/token 每 3 分钟上报，服务端会把这个
+    // 已退出的账号一直判为在线。
+    MobilePushRegistrar.reset();
     // 登出同样要重绑（回落默认身份），否则连接上还钉着上一个账号。
     WsChatService.shared.ensureIdentityAnnounced();
     // 常驻通知换回当前身份的看板（§5.2）：这条躲不掉的通知不归切换账号管，

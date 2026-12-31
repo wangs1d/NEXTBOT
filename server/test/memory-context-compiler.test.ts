@@ -44,18 +44,41 @@ test("历史/计划行不进当前状态", () => {
   assert.doesNotMatch(out.memoryCurrentState ?? "", /杭州|三亚/);
 });
 
-test("在办最多 3 条，按紧迫度并带龄期", () => {
+test("待办类字段整体下线：memoryOpenLoops 不再产出在办块", () => {
   const now = Date.parse("2026-11-20T10:00:00Z");
   const memory: AgentPromptMemoryContext = {
     memoryOpenLoops:
       "- 牙医复诊（2026-11-18）\n- 交房租（已逾期 2 天，截止 11/18）\n- 订机票\n- 第四条不该出现",
+    memoryCommitments: "- 答应周五前交合同",
+    activeGoals: "【在办目标】\n· 三亚行程（2/5 步）",
+    memoryPending: "【在办】\n- 旧遗留块",
+    scheduleSnapshot: "【待触发日程】\n- 明天 14:00 开车",
+    reminderDeliveryReceipt: "【提醒触达回执】\n- 已送达",
   };
   const { memory: out } = compileMemoryContext(memory, now);
-  const lines = (out.memoryPending ?? "").split("\n").filter((l) => l.startsWith("- "));
-  assert.equal(lines.length, 3);
-  assert.ok(lines.some((l) => /已逾期 2 天/.test(l)));
-  assert.ok(lines.some((l) => /牙医复诊/.test(l) && /2 天前/.test(l)));
+  assert.equal(out.memoryPending, undefined);
   assert.equal(out.memoryOpenLoops, undefined);
+  assert.equal(out.memoryCommitments, undefined);
+  assert.equal(out.activeGoals, undefined);
+  assert.equal(out.scheduleSnapshot, undefined);
+  assert.equal(out.reminderDeliveryReceipt, undefined);
+  const all = Object.values(out).filter((v): v is string => typeof v === "string").join("\n");
+  for (const forbidden of ["牙医复诊", "交房租", "周五前交合同", "三亚行程", "旧遗留块", "明天 14:00", "已送达"]) {
+    assert.equal(all.includes(forbidden), false, `不得再注入：${forbidden}`);
+  }
+});
+
+test("typed pending 候选同样被丢弃，不产出在办块", () => {
+  const memory: AgentPromptMemoryContext = {};
+  const { memory: out } = compileMemoryContext(memory, Date.now(), undefined, {
+    candidates: [
+      cand({ id: "p1", source: "pending", section: "pending", text: "未完成：交房租" }),
+      cand({ id: "n1", text: "称呼：王哥" }),
+    ],
+  });
+  assert.equal(out.memoryPending, undefined);
+  assert.equal((out.memoryCurrentState ?? "").includes("交房租"), false);
+  assert.match(out.memoryCurrentState ?? "", /称呼：王哥/);
 });
 
 test("按需回忆最多 5 行，总预算 1200", () => {

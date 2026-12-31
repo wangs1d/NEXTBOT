@@ -113,6 +113,25 @@ const WS_HEARTBEAT_INTERVAL_MS = 25_000;
  */
 const WS_HEARTBEAT_GRACE_MS = 26_000;
 
+/**
+ * 允许下发客户端 error.event 的错误码白名单（2026-12-30）。
+ *
+ * 其余 BAD_* / INVALID_* / *_JOB_UNKNOWN / UNKNOWN_EVENT / VALIDATION_ERROR
+ * 等均属内部协议校验或桥接噪声：此前直接推给客户端会被当成对话错误弹出
+ * （如「jobId 与当前连接不匹配或已过期: <uuid>」），污染聊天流、甚至重置
+ * 正在进行的轮次状态。这类错误只在服务端日志留痕，不再展示给用户。
+ */
+const USER_VISIBLE_WS_ERROR_CODES = new Set([
+  "FORBIDDEN",
+  "SESSION_REQUIRED",
+  "TOKEN_INVALID",
+  "AUTH_INVALID",
+  "IDENTITY_REQUIRED",
+  "PHONE_CALL_FAILED",
+  "CHAT_HANDLER_ERROR",
+  "CHAT_MESSAGE_EDIT_FAILED",
+]);
+
 function safeSocketSend(socket: SocketWithHeartbeat, data: string): boolean {
   const open = socket.readyState === undefined || socket.readyState === WS_READY_STATE_OPEN;
   if (!open) return false;
@@ -506,6 +525,13 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
         ws.isAlive = true;
         heartbeatMissedAt = 0;
         const sendUnifiedError = (code: string, message: string, traceId?: string): void => {
+          if (!USER_VISIBLE_WS_ERROR_CODES.has(code)) {
+            console.log(
+              `[WS] 忽略内部协议错误(不下发客户端): code=${code} actor=${boundActorId ?? "-"}` +
+                ` ${message}`,
+            );
+            return;
+          }
           safeSocketSend(
             ws,
             JSON.stringify({
@@ -998,7 +1024,9 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
                   // 「用户的模型实测支持视觉就该看图」，测出后落仓、后续重连不再重测。
                   const unchanged =
                     actorModelBindings.matches(actorId, candidate) &&
-                    actorModelBindings.visionCapabilityOf(actorId) !== null;
+                    actorModelBindings.visionCapabilityOf(actorId) !== null &&
+                    // 原生工具能力位未知的旧绑定也补测一次（弱模型识别 → lite 档）
+                    actorModelBindings.nativeToolsCapabilityOf(actorId) !== null;
                   const cached = unchanged ? null : bindingRejectionCache.get(fingerprint);
                   const verdict =
                     unchanged || cached ? null : await validateModelBinding(candidate);
@@ -1023,9 +1051,10 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
                     !actorModelBindings.set(
                       actorId,
                       candidate,
-                      // 视觉能力实测位（2026-12-13）：校验探针顺手实测用户模型能否收图，
-                      // 未变化短路/拒绝缓存命中时 verdict 为 null → 保留已有结论不覆盖。
+                      // 视觉能力实测位（2026-12-13）/ 原生 function calling 实测位（2026-12-28）：
+                      // 校验探针顺手实测，未变化短路/拒绝缓存命中时 verdict 为 null → 保留已有结论不覆盖。
                       verdict?.ok === true ? verdict.supportsVision : undefined,
+                      verdict?.ok === true ? verdict.supportsNativeTools : undefined,
                     )
                   ) {
                     socket.send(
@@ -1449,16 +1478,18 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
         }
 
         if (event.type === ClientEventType.PhoneDataChanged) {
-          // 手机本地数据源变化（短信库 ContentObserver）→ 立即增量同步并刷新动态页。
-          // 只接受手机桥连接；5s 内同一 actor 的重复事件合并（批量写入去抖）。
+          // 手机本地数据源变化（短信/通话记录 ContentObserver）→ 立即增量同步并刷新动态页。
+          // 只接受手机桥连接；5s 内同一 actor 同一 kind 的重复事件合并（批量写入去抖）。
+          // 节流键必须带 kind：sms 与 call_log 在 5s 内先后到达时不能互相吞掉。
           if (!boundActorId || !initAsPhoneBridge) return;
           if (!deps.onPhoneDataChanged) return;
-          const now = Date.now();
-          const last = lastPhoneDataChangedAt.get(boundActorId) ?? 0;
-          if (now - last < 5_000) return;
-          lastPhoneDataChangedAt.set(boundActorId, now);
           const rawKind = String((event.payload as Record<string, unknown>)?.kind ?? "sms");
           if (!phoneDataKinds.has(rawKind)) return;
+          const now = Date.now();
+          const throttleKey = `${boundActorId}:${rawKind}`;
+          const last = lastPhoneDataChangedAt.get(throttleKey) ?? 0;
+          if (now - last < 5_000) return;
+          lastPhoneDataChangedAt.set(throttleKey, now);
           try {
             deps.onPhoneDataChanged(boundActorId, rawKind as "sms" | "call_log");
           } catch {
@@ -1502,8 +1533,13 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
           const pl = (event.payload ?? {}) as Record<string, unknown>;
           const consumed = locationCoordinator.completeFromSocket(socket, boundActorId, pl);
           if (!consumed) {
+            // 跨 actor、已超时或重复的定位回包属正常并发时序：坐标已在上方写缓存，
+            // 不再给客户端发 BAD_LOCATION_REPORT（此前会污染对话流并重置轮次状态）。
             const jobId = String(pl.jobId ?? "").trim();
-            sendUnifiedError("BAD_LOCATION_REPORT", `jobId 与当前连接不匹配或已过期: ${jobId}`);
+            app.log?.debug?.(
+              { actorId: boundActorId, jobId },
+              "ignore stale/duplicate location report",
+            );
           }
           // 位置管线（方案 A-D）：历史落库 / 围栏 enter-leave / 到达主动触发。
           // fire-and-forget：管线内部各自容错，不影响按需请求主链路。
