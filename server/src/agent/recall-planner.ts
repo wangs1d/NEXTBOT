@@ -15,6 +15,9 @@ export type MemoryRecallChannel =
 
 export type MemoryConflictPolicy = "authority_then_recency" | "latest_wins" | "single_source";
 
+/** 动态记忆 + 统一回忆证据共享的唯一预算（与 memory-context-compiler TOTAL_BUDGET_CHARS 同源口径）。2026-12-31 起为防失控安全网，不再截断正常召回。 */
+export const MEMORY_RECALL_BUDGET_CHARS = 16000;
+
 export interface MemoryRecallPlan {
   trigger: boolean;
   reason: string;
@@ -76,7 +79,7 @@ export function planMemoryRecall(input: MemoryRecallPlanInput): MemoryRecallPlan
       channels: [],
       candidateK: {},
       finalN: 0,
-      budgetChars: 1200,
+      budgetChars: MEMORY_RECALL_BUDGET_CHARS,
       conflictPolicy: "authority_then_recency",
       skipReasons: ["recall_gate_off"],
     };
@@ -94,7 +97,7 @@ export function planMemoryRecall(input: MemoryRecallPlanInput): MemoryRecallPlan
       channels: [channel],
       candidateK: candidateBudgets([channel], 8),
       finalN: 5,
-      budgetChars: 1200,
+      budgetChars: MEMORY_RECALL_BUDGET_CHARS,
       conflictPolicy: "single_source",
       skipReasons: [],
     };
@@ -107,7 +110,7 @@ export function planMemoryRecall(input: MemoryRecallPlanInput): MemoryRecallPlan
       channels: [],
       candidateK: {},
       finalN: 0,
-      budgetChars: 1200,
+      budgetChars: MEMORY_RECALL_BUDGET_CHARS,
       conflictPolicy: "single_source",
       skipReasons: ["working_memory_uses_session_store"],
     };
@@ -124,7 +127,7 @@ export function planMemoryRecall(input: MemoryRecallPlanInput): MemoryRecallPlan
     channels,
     candidateK: candidateBudgets(channels, gate.reason === "memory_cue" ? 8 : 6),
     finalN: gate.reason === "memory_cue" ? 6 : 5,
-    budgetChars: 1200,
+    budgetChars: MEMORY_RECALL_BUDGET_CHARS,
     conflictPolicy: "authority_then_recency",
     skipReasons: [],
   };

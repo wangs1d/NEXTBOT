@@ -17,7 +17,8 @@ import "voice_noise_suppressor.dart";
 ///
 /// 链路：`record` 取 16k / 单声道 / PCM16 的实时流 → **UI isolate 只做转发**
 /// （原始字节零拷贝送后台 isolate）→ 后台 isolate 完成采样率实测/抽取、转
-/// Float32、能量 VAD 切句 → 每个语音段整段喂 sherpa-onnx 的 **SenseVoice**
+/// Float32、流式降噪 → 流式监听 AGC（只抬小声、不抬底噪，供电平条与 VAD）
+/// → 能量 VAD 切句 → 每个语音段整段喂 sherpa-onnx 的 **SenseVoice**
 /// （非自回归，中英日韩粤 + 自带标点，FunASR License）离线识别：段一定稿就
 /// 把文本追加缓存，松手把尾段解完交最终文本（[onFinal]）。全程不联网、不依赖
 /// 系统 ASR。
@@ -595,11 +596,11 @@ const int kMobileVoiceSampleRate = 16000;
 /// 整段送 SenseVoice 定稿，把工作摊在说话过程中，而不是等松手才一次性识别。
 const int kTailSilenceMs = 600;
 
-/// 能量门限（16bit PCM 归一化到 [-1,1] 后的 RMS）：高于 [kVoiceRms] 视为
-/// 有人在说话，低于 [kSilenceRms] 视为静音；中间滞回带不切换，避免气口/底噪
-/// 反复抖动把一句话切碎。
-const double kVoiceRms = 0.010;
-const double kSilenceRms = 0.003;
+/// 能量门限别名（16bit PCM 归一化到 [-1,1] 后的 RMS）：数值与全部语音前端
+/// 门限的唯一来源在 [VoiceFrontEndConfig]（voice_noise_suppressor.dart），
+/// 这里只做转发，供识别静音门禁与诊断引用，不得再写第二份字面量。
+const double kVoiceRms = VoiceFrontEndConfig.voiceRms;
+const double kSilenceRms = VoiceFrontEndConfig.silenceRms;
 
 /// RMS 幅度转 dBFS（仅诊断统计用，夹住 -100dB 防 log(0)）。
 double _rmsToDb(double rms) {
@@ -748,20 +749,12 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
   final List<double> denoiseInput = <double>[];
   final List<double> denoiseOutput = <double>[];
   final VoiceNoiseSuppressor dspSuppressor = VoiceNoiseSuppressor();
-  // 原始信号与降噪后信号的滑动底噪：把固定 VAD 门限按环境噪声自适应抬高，
-  // 安静环境仍落回 kVoiceRms/kSilenceRms 原阈值（行为不变）。
-  final AdaptiveNoiseFloor rawFloor = AdaptiveNoiseFloor(
-    baseVoiceRms: kVoiceRms,
-    baseSilenceRms: kSilenceRms,
-  );
-  final AdaptiveNoiseFloor cleanFloor = AdaptiveNoiseFloor(
-    baseVoiceRms: kVoiceRms,
-    baseSilenceRms: kSilenceRms,
-    maxFloorRms: 0.03,
-    voiceFactor: 2.2,
-    silenceFactor: 1.8,
-  );
+  // 统一语音前端监测器：原始/降噪两路自适应底噪 + 流式监听 AGC + VAD 判定
+  // 全收在 VoiceActivityMonitor 里，参数唯一来源 VoiceFrontEndConfig。
+  // 识别缓冲仍存未放大的降噪音频（识别前由 applyVoiceAgc 做段级归一）。
+  final VoiceActivityMonitor monitor = VoiceActivityMonitor();
   double lastAgcGain = 1.0;
+  double lastStreamAgcGain = 1.0;
   int denoisedSegments = 0;
   String lastDenoiseEngine = "off";
 
@@ -805,9 +798,9 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
     denoiseInput.clear();
     denoiseOutput.clear();
     dspSuppressor.reset();
-    rawFloor.reset();
-    cleanFloor.reset();
+    monitor.reset();
     lastAgcGain = 1.0;
+    lastStreamAgcGain = 1.0;
     denoisedSegments = 0;
     lastDenoiseEngine = "off";
     try {
@@ -907,15 +900,14 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
     }
   }
 
-  /// 用本片降噪后的样本推进 VAD 状态（同时参考原始片 RMS），返回是否含语音。
+  /// 用统一监测器 [VoiceActivityMonitor] 的本片结果推进分段状态并上报电平
+  /// （电平条口径 = 流式 AGC 放大后的 RMS），返回是否含语音。
   ///
-  /// 门限两路取「或 / 与」：噪声环境下原始底噪被 [rawFloor] 抬高、降噪后
-  /// 底噪被 [cleanFloor] 抬高，任一路判到语音就算有声；只有两路都落到底噪
-  /// 以下才累计静音，中间滞回带维持原语义不切换。安静房间两个 floor 都接近
-  /// 0，阈值退化回 kVoiceRms / kSilenceRms，与原行为一致。
-  bool updateVad(Float32List samples, double rawRms) {
-    if (samples.isEmpty) return false;
-    final double rms = computeRms(samples);
+  /// VAD 判定全部在 [VoiceActivity] 里完成（原门限 / 降噪门限 / 连续确认后
+  /// 的软语音三路取或，静音取放大前两路），这里只累计分段状态：
+  /// 语音片清静音计时；静音带（且说过话）累计静音计时，供句尾切段用。
+  bool updateVad(VoiceActivity act) {
+    if (!act.hasSignal) return false;
     if (!released) {
       final int nowUs = DateTime.now().microsecondsSinceEpoch;
       if (nowUs - lastLevelSentAtUs >= 33000) {
@@ -923,23 +915,19 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
         mainPort.send(<String, dynamic>{
           "type": "level",
           "id": currentId,
-          "rms": rms,
+          "rms": act.levelRms,
         });
       }
     }
-    final bool voiced =
-        rawRms >= rawFloor.voiceThreshold || rms >= cleanFloor.voiceThreshold;
-    final bool quiet = rawRms <= rawFloor.silenceThreshold &&
-        rms <= cleanFloor.silenceThreshold;
-    if (voiced) {
+    if (act.voiced) {
       voiceSeen = true;
-      voiceMs += (samples.length * 1000) ~/ kMobileVoiceSampleRate;
+      voiceMs += (act.sampleCount * 1000) ~/ kMobileVoiceSampleRate;
       silenceMs = 0;
-    } else if (quiet && voiceSeen) {
-      silenceMs += (samples.length * 1000) ~/ kMobileVoiceSampleRate;
+    } else if (act.quiet && voiceSeen) {
+      silenceMs += (act.sampleCount * 1000) ~/ kMobileVoiceSampleRate;
       voiceMs = 0;
     }
-    return voiced;
+    return act.voiced;
   }
 
   /// 把一段 16k PCM16 整段送 SenseVoice 识别，返回去空白后的文本。
@@ -958,8 +946,7 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
     final Float32List gateSamples = pcm16ToFloat32(gatePcm);
     final double segRms = computeRms(gateSamples);
     if (segRms < kSilenceRms) return "";
-    final double activeGate =
-        (cleanFloor.floorRms * 1.8).clamp(kSilenceRms * 2.0, kVoiceRms * 2.5);
+    final double activeGate = monitor.segmentActiveRms;
     if (!hasSpeechActivity(
       gateSamples,
       activeRms: activeGate,
@@ -976,20 +963,15 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
         final Float32List clean = pcm16ToFloat32(denoisedPcm);
         final double cleanRms = computeRms(clean);
         final double rawRms = computeRms(smp);
-        if (cleanRms >= rawRms * 0.12) {
+        if (cleanRms >= rawRms * VoiceFrontEndConfig.denoisedRetainRatio) {
           smp = clean;
           denoisedSegments++;
         }
       }
-      // 识别前 AGC：把远讲/小声的语音拉回模型熟悉的电平（目标 RMS 0.08），
-      // 峰值限幅不削波；已够响的信号不会被推过满量程。
-      lastAgcGain = applyVoiceAgc(
-        smp,
-        targetRms: 0.08,
-        maxGain: 6.0,
-        minGain: 0.5,
-        peakCeiling: 0.95,
-      );
+      // 识别前 AGC：把远讲/小声的语音拉回模型熟悉的电平（目标/增益上限/
+      // 峰值限幅取 VoiceFrontEndConfig 统一值），已够响的信号不会被推过
+      // 满量程。
+      lastAgcGain = applyVoiceAgc(smp);
       // 尾部补静音：给句尾一个干净上下文，防切段太紧丢字。
       final Float32List smpPadded = Float32List(smp.length + kTailPadSamples);
       smpPadded.setRange(0, smp.length, smp);
@@ -1066,20 +1048,16 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
       sumSq += s * s;
     }
     sampleTotal += count;
-    final double rawRms = computeRms(out);
-    rawFloor.push(rawRms, count);
 
     // 实时降噪：GTCRN 流式优先，模型缺失/异常时自动降级纯 Dart 谱减。
     final Float32List clean = streamDenoise(out);
-    final double cleanRms = computeRms(clean);
     final Uint8List cleanBytes =
         clean.isEmpty ? Uint8List(0) : float32ToPcm16(clean);
-    final bool voiced = clean.isNotEmpty ? updateVad(clean, rawRms) : false;
-    // 降噪后的底噪只在「非语音帧」更新：持续说话时不能让 p15 被语音抬高，
-    // 否则嘈杂/小声说话时 cleanFloor 会跟着涨、把门限抬到语音头上。
-    if (clean.isNotEmpty && !voiced) {
-      cleanFloor.push(cleanRms, clean.length);
-    }
+    // 统一监测：底噪更新 + 流式监听 AGC + VAD 判定全在 monitor 里完成；
+    // 识别缓冲仍存未放大的降噪音频，由识别前段级 AGC 归一，两条链路互不牵连。
+    final VoiceActivity act = monitor.process(raw: out, clean: clean);
+    lastStreamAgcGain = act.streamAgcGain;
+    final bool voiced = updateVad(act);
 
     // 已定稿：静音片不攒不识别；持续说话则视为「按住中途停顿后又开口」，
     // 缓存的语音（原始+降噪两路）接上、开新段继续识别，文本续写在已定稿后面。
@@ -1391,11 +1369,12 @@ Future<void> _asrWorkerMain(SendPort mainPort) async {
         "denoise": lastDenoiseEngine,
         "denoisedSegments": denoisedSegments,
         "agcGain": double.parse(lastAgcGain.toStringAsFixed(2)),
+        "streamAgcGain": double.parse(lastStreamAgcGain.toStringAsFixed(2)),
         "rawFloorDb": double.parse(
-          _rmsToDb(rawFloor.floorRms).toStringAsFixed(1),
+          _rmsToDb(monitor.rawFloor.floorRms).toStringAsFixed(1),
         ),
         "cleanFloorDb": double.parse(
-          _rmsToDb(cleanFloor.floorRms).toStringAsFixed(1),
+          _rmsToDb(monitor.cleanFloor.floorRms).toStringAsFixed(1),
         ),
       };
       mainPort.send(stats);

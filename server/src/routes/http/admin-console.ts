@@ -10,6 +10,13 @@ import { z } from "zod";
 
 import { renderAdminConsolePage } from "./admin-console-page.js";
 import { adminAudit, readAdminAudit, requireAdmin } from "./admin-auth.js";
+import {
+  getContextTraces,
+  getContextTraceStats,
+  getContextTracePersistDiagnostics,
+  readPersistedContextTrace,
+} from "../../agent/context-trace.js";
+import { getLlmUsageSummary } from "../../services/llm-token-audit.js";
 import { feedbackStatusCounts } from "./feedback.js";
 import { clientTelemetrySummary } from "./client-telemetry.js";
 import { usageAnalyticsSummary } from "./usage-analytics.js";
@@ -276,6 +283,31 @@ export function registerAdminConsoleRoutes(app: FastifyInstance, deps: HttpRoute
 
   app.get("/admin/feedback", async (_request, reply) => {
     return reply.redirect("/admin#feedback");
+  });
+
+  // 短期上下文 / 召回通道只读观测（2026-12-31）：分层 token、窗口裁剪、召回注入/
+  // 丢弃原因，以及主链路 API 真实 prefix cache 命中率（DeepSeek/Kimi/OpenAI usage）。
+  app.get("/api/admin/context-trace", { preHandler: requireAdmin }, async () => {
+    const recent = getContextTraces().slice(-50);
+    const usage = getLlmUsageSummary()
+      .filter((r) => r.stage === "main_chat" || r.stage === "main_chat_tools")
+      .map((r) => ({
+        stage: r.stage,
+        calls: r.calls,
+        apiCalls: r.apiCalls,
+        apiInputTokens: r.apiInputTokens,
+        apiCacheHitTokens: r.apiCacheHitTokens,
+        apiCacheMissTokens: r.apiCacheMissTokens,
+        cacheHitRatePct: r.cacheHitRatePct,
+      }));
+    return {
+      ok: true,
+      stats: getContextTraceStats(),
+      usage,
+      persist: getContextTracePersistDiagnostics(),
+      persisted: readPersistedContextTrace({ maxLines: 5000 }),
+      recent,
+    };
   });
 
   // 主动性 / Muse 链路只属于管理后台：把按 actor 保护的用户诊断转换成

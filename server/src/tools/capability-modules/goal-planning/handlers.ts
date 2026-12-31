@@ -1,6 +1,6 @@
 import type { ToolHandler, ToolContext, ToolRegistry } from "../../tool-registry.js";
 import { resolveActorId } from "../../../agent/actor-id.js";
-import type { GoalPlanner } from "../../../proactivity/goal-planner.js";
+import { autoAdvanceHint, describeAutoAdvance, type GoalPlanner } from "../../../proactivity/goal-planner.js";
 
 /**
  * goal.plan.* 工具 handler + 注册入口。
@@ -37,6 +37,8 @@ export function createPlanCreateHandler(deps: GoalPlanningModuleDeps): ToolHandl
         ? { successCriteria: input.successCriteria.trim() }
         : {}),
       ...(typeof input.note === "string" && input.note.trim() ? { note: input.note.trim() } : {}),
+      // 对话路径：建档即开跑（第一步当轮派发；外部步骤会转等确认）
+      autoAdvance: true,
     });
     if (!result.ok) return result;
     const preferences = (result.goal.payload as { preferences?: string } | undefined)?.preferences;
@@ -46,8 +48,9 @@ export function createPlanCreateHandler(deps: GoalPlanningModuleDeps): ToolHandl
       title: result.goal.title,
       successCriteria: result.goal.successCriteria,
       ...(preferences ? { preferences } : {}),
-      steps: planner.stepsOf(result.goal).map((s) => ({ id: s.id, title: s.title, sensitivity: s.sensitivity })),
-      hint: "已建档并开始推进。向用户复述拆步结果（一两句），外部操作步骤会先征求意见",
+      steps: planner.stepsOf(result.goal).map((s) => ({ id: s.id, title: s.title, status: s.status, sensitivity: s.sensitivity })),
+      ...(result.autoAdvance ? { autoAdvance: describeAutoAdvance(result.autoAdvance) } : {}),
+      hint: autoAdvanceHint(result.autoAdvance),
     };
   };
 }

@@ -544,6 +544,7 @@ export abstract class AbstractChatProvider implements ExternalChatProvider {
             promptCache: promptPlan.promptCache,
             requestSystemMessages: promptPlan.requestSystemMessages,
             tailDynamicContext: promptPlan.tailDynamicContext,
+            cacheBreakpointOnHistory: promptPlan.profile.mode === "explicit-breakpoint",
             maxOutputTokens: effectiveStreamOpts.maxOutputTokens,
             // 工具分支同样透传 AbortSignal：用户发新消息中断旧轮时，
             // 工具循环内的 LLM 流式请求（规划轮 + 总结轮）一并中断，
@@ -626,6 +627,7 @@ export abstract class AbstractChatProvider implements ExternalChatProvider {
           llmView,
           promptPlan.requestSystemMessages,
           promptPlan.tailDynamicContext,
+          { cacheBreakpointOnHistory: promptPlan.profile.mode === "explicit-breakpoint" },
         ),
       );
       const request = {

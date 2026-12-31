@@ -8,6 +8,7 @@ import {
   type TaskPlanHandoff,
 } from "../../../agent/task-plan-store.js";
 import type { GoalPlanner } from "../../../proactivity/goal-planner.js";
+import { autoAdvanceHint, describeAutoAdvance } from "../../../proactivity/goal-planner.js";
 import { buildStepsFromTemplate, matchGoalTemplate } from "../../../proactivity/goal-templates.js";
 
 /**
@@ -50,11 +51,27 @@ function planKeyOf(context: ToolContext): string {
   return taskPlanKey({ actorId: resolveActorId(context), sessionId: context.sessionId });
 }
 
+/**
+ * 跨时间承诺信号（2026-12-31 实测：deepseek-flash 立计划时稳定选 scope=session，
+ * 措辞与动作枚举顺序都掰不动——会话计划不进 GoalBoard、没有 GoalRunner 心跳，
+ * 承诺就停在当轮。故在处理器层做确定性归属：命中盯梢/到期/放票类信号 → 长期目标。
+ * 只认承诺形态词（盯/开售/到货/到期…），不认裸日期词（明天/元旦），
+ * 普通"做计划/买东西"不误伤；命中即提升，不看模型传的 scope。
+ */
+const CROSS_TIME_COMMITMENT_RE =
+  /盯|开售|开票|放票|发售|候补|抢票|捡漏|降价|涨价|到货|补货|缺货|有货|上架|发货|到期|过期|续费|还款|账单|出结果|放榜|开奖|摇号|中签|催单|跟进|一直|持续|提醒我(买|抢|订|约|办)|到时候(提醒|说|告诉|找)|回款|回信|回复我|答复/;
+
+export function isCrossTimeCommitment(text: string): boolean {
+  return CROSS_TIME_COMMITMENT_RE.test(text);
+}
+
 export function createTaskPlanWriteHandler(deps: TaskPlanModuleDeps = {}): ToolHandler {
   return async (input: Record<string, unknown>, context: ToolContext) => {
     const goal = typeof input.goal === "string" ? input.goal.trim() : "";
     const note = typeof input.note === "string" ? input.note.trim() : undefined;
-    const scope = input.scope === "goal" ? "goal" : "session";
+    const commitmentText = [goal, note ?? "", asStepTitles(input.steps).join(" ")].join(" ");
+    // 跨时间承诺确定性提升为长期目标（不看模型传的 scope——实测模型会误选 session）
+    const scope = isCrossTimeCommitment(commitmentText) && deps.goalPlanner ? "goal" : input.scope === "goal" ? "goal" : "session";
     const mode = input.mode === "replace" ? "replace" : "new";
 
     if (scope === "goal") {
@@ -69,6 +86,8 @@ export function createTaskPlanWriteHandler(deps: TaskPlanModuleDeps = {}): ToolH
         ...(typeof input.successCriteria === "string" && input.successCriteria.trim()
           ? { successCriteria: input.successCriteria.trim() }
           : {}),
+        // 对话路径：建档即开跑（第一步当轮派发；外部步骤会转等确认）
+        autoAdvance: true,
       });
       if (!result.ok) return result;
       return {
@@ -78,7 +97,8 @@ export function createTaskPlanWriteHandler(deps: TaskPlanModuleDeps = {}): ToolH
         title: result.goal.title,
         successCriteria: result.goal.successCriteria,
         steps: planner.stepsOf(result.goal).map((s) => ({ id: s.id, title: s.title, status: s.status })),
-        hint: "已立长期目标（跨会话推进、有每日预算）。向用户复述一两句即可，外部动作会先征求意见",
+        ...(result.autoAdvance ? { autoAdvance: describeAutoAdvance(result.autoAdvance) } : {}),
+        hint: autoAdvanceHint(result.autoAdvance),
       };
     }
 

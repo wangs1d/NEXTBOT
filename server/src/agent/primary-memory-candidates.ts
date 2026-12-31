@@ -137,7 +137,7 @@ export function primaryEpisodeCandidate(
 const EN_STOPWORDS = new Set(["when", "what", "where", "who", "whom", "whose", "why", "how", "did", "does", "do", "was", "were", "is", "are", "the", "a", "an", "to", "for", "in", "on", "at", "of", "and", "or", "my", "your", "his", "her", "their", "i", "me", "you", "we", "she", "he", "it", "that", "this", "have", "has", "had", "with", "from", "by", "about"]);
 
 /**
- * 统一召回内核结果 → Prompt typed 候选（prefetchProfileContext / buildTypedProfileCandidates 共用）。
+ * 统一召回内核结果 → Prompt typed 候选（unified-recall 权威入口使用）。
  * 内核已完成槽位约束与绝对相关度门控，这里只做类型转换，不再做二次放大。
  */
 export function recallResultToPromptCandidates(

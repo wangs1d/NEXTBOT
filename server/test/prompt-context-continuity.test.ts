@@ -7,7 +7,11 @@ import {
   finalizeChatSystemPrompt,
   TRUTHFULNESS_SYSTEM_SUFFIX_MARKER,
 } from "../src/agent/prompt-builder.js";
-import { formatNarrativeRecallPrompt } from "../src/agent/prompt-context-builder.js";
+import {
+  buildRecallCandidatesFromBlock,
+  formatNarrativeRecallPrompt,
+} from "../src/agent/prompt-context-builder.js";
+import { compileMemoryContext } from "../src/agent/memory-context-compiler.js";
 import type { AgentPromptMemoryContext } from "../src/external-model/types.js";
 
 const BASE_SYSTEM = "你是用户的私人 Agent。";
@@ -39,47 +43,21 @@ test("finalizeChatSystemPrompt 始终注入事实可靠性约束", () => {
   );
 });
 
-test("buildLayeredSystemPrompt 把 workingMemorySummary 多行状态完整并入【短期上下文】", () => {
-  const workingMemorySummary = [
-    "活跃目标：查询天气",
-    "已知槽位：城市=北京",
-    "补充槽位：城市=上海",
-    "时间范围：后天",
-    "待办：明天出门带伞",
-    "状态：等待用户选择出发地",
-  ].join("\n");
-
-  const memory: AgentPromptMemoryContext = { workingMemorySummary };
-  const prompt = buildLayeredSystemPrompt(BASE_SYSTEM, memory);
-
-  assert.ok(prompt.includes("【短期上下文】"), "应包含【短期上下文】家族块标题");
-  assert.ok(prompt.includes("工作记忆："), "工作记忆应作为独立小节注入");
-  assert.ok(prompt.includes("不构成主动提及许可"), "可见上下文不等于允许主动翻旧话头");
-  for (const line of workingMemorySummary.split("\n")) {
-    assert.ok(prompt.includes(line), `工作记忆状态行应完整保留：${line}`);
-  }
+test("workingMemorySummary 已下线：旧调用方传入也不再渲染【短期上下文】", () => {
+  const legacy = {
+    workingMemorySummary: [
+      "活跃目标：查询天气",
+      "已知槽位：城市=北京",
+      "待办：明天出门带伞",
+    ].join("\n"),
+  } as unknown as AgentPromptMemoryContext;
+  const prompt = buildLayeredSystemPrompt(BASE_SYSTEM, legacy);
+  assert.ok(!prompt.includes("【短期上下文】"), "短期上下文家族块已删除");
+  assert.ok(!prompt.includes("工作记忆："), "自由文本工作记忆不得再注入");
+  assert.ok(!prompt.includes("明天出门带伞"), "工作记忆行不得进入 prompt");
 });
 
-test("buildLayeredSystemPrompt 把 workingMemorySummary 并入【短期上下文】家族块", () => {
-  const workingMemorySummary = [
-    "活跃目标：查询天气",
-    "已知槽位：城市=北京",
-    "待办：明天出门带伞",
-  ].join("\n");
-
-  const memory: AgentPromptMemoryContext = { workingMemorySummary };
-  const prompt = buildLayeredSystemPrompt(BASE_SYSTEM, memory);
-
-  assert.ok(prompt.includes("【短期上下文】"), "应包含【短期上下文】家族块标题");
-  assert.ok(
-    prompt.includes("工作记忆："),
-    "workingMemorySummary 应作为【短期上下文】的「工作记忆」小节注入",
-  );
-  assert.ok(prompt.includes("活跃目标：查询天气"), "工作记忆内容应完整保留");
-  assert.ok(prompt.includes("待办：明天出门带伞"), "工作记忆待办项应完整保留");
-});
-
-test("narrativeRecall 受条目预算约束，workingMemorySummary 不被截断", () => {
+test("统一召回：叙事条目与会话原话都进同一【回忆证据】块（单出口、无重复头）", () => {
   const recallItems = [
     "用户偏好素食",
     "用户下周要出差",
@@ -89,47 +67,74 @@ test("narrativeRecall 受条目预算约束，workingMemorySummary 不被截断"
     "用户周末通常去爬山",
     "用户还有第 7 条会被截断的记忆",
   ].join("\n");
-  const workingMemorySummary = "活跃目标：跟进那个事情\n当前状态：还在处理中";
 
   const formattedRecall = formatNarrativeRecallPrompt(recallItems);
   assert.ok(formattedRecall, "召回格式化后应有内容");
   assert.equal((formattedRecall.match(/- r\d+\|/g) || []).length, 6);
   assert.ok(!formattedRecall.includes("第 7 条"));
 
-  const memory: AgentPromptMemoryContext = {
-    narrativeRecall: formattedRecall,
-    workingMemorySummary,
-  };
-  const prompt = buildLayeredSystemPrompt(BASE_SYSTEM, memory);
+  const compiled = compileMemoryContext({}, Date.now(), 1400, {
+    candidates: [
+      ...buildRecallCandidatesFromBlock(formattedRecall, {
+        prefix: "recall:narrative",
+        reason: "narrative_recall",
+        relevance: 0.76,
+      }),
+      {
+        id: "recall:epi:3",
+        source: "recall",
+        section: "recall",
+        text: "[epi#3 · 12-30 10:00 · 会话片段] 用户：那家酒店叫云栖",
+        relevance: 0.95,
+        reason: "recall_controller:explicit_recall",
+        explicit: true,
+      },
+    ],
+  });
+  const prompt = buildLayeredSystemPrompt(BASE_SYSTEM, compiled.memory);
 
-  assert.ok(prompt.includes("【记忆图联想检索】"));
-  assert.ok(prompt.includes("NR|hits=6"));
-  assert.ok(prompt.includes("【短期上下文】"));
-  assert.ok(prompt.includes("那个事情"));
-  assert.ok(prompt.includes("还在处理中"));
+  assert.ok(prompt.includes("【回忆证据】"), "唯一召回出口进入动态层");
+  assert.equal((prompt.match(/【回忆证据】/g) || []).length, 1, "只能有一个回忆证据块，不能出现第二套通道");
+  assert.ok(!prompt.includes("【记忆图联想检索】"), "旧记忆图联想检索通道已删除");
+  assert.ok(!prompt.includes("【召回证据】"), "旧独立召回证据通道已删除");
+  assert.ok(!prompt.includes("NR|"), "检索序号前缀不进入 prompt");
+  assert.ok(prompt.includes("用户偏好素食"), "叙事条目进入统一回忆块");
+  assert.ok(prompt.includes("云栖"), "会话原话完整保留");
 });
 
-test("buildLayeredSystemPromptSections 把短期上下文家族块归入 dynamicContext", () => {
+test("旧 prose 召回字段不再是注入通道（即使旧调用方传入也不渲染）", () => {
+  const legacy = {
+    persona: "【人格】\n稳定。",
+    narrativeRecall: "【记忆图联想检索】\n- 旧叙事残留",
+    eventRecall: "【事件回忆】\n- 旧事件残留",
+    recallEvidence: "【召回证据】\n- 旧独立证据残留",
+  } as unknown as AgentPromptMemoryContext;
+  const prompt = buildLayeredSystemPrompt(BASE_SYSTEM, legacy);
+  for (const marker of ["旧叙事残留", "旧事件残留", "旧独立证据残留", "记忆图联想检索", "【召回证据】"]) {
+    assert.ok(!prompt.includes(marker), `旧通道不得再渲染：${marker}`);
+  }
+});
+
+test("buildLayeredSystemPromptSections 把统一回忆证据归入 dynamicContext，不污染 stablePrefix", () => {
   const memory: AgentPromptMemoryContext = {
-    workingMemorySummary: "活跃目标：测试",
+    persona: "【人格】\n你是用户的私人管家。",
+    memoryRecall: "【回忆证据】\n[epi#3 · 12-30 10:00 · 会话片段] 用户：那家酒店叫云栖",
   };
   const sections = buildLayeredSystemPromptSections(memory);
 
-  // 人格正文（persona 字段）由上游注入，本用例未设故稳定层应无【人格】块；
-  // 短期上下文仍必须留在 dynamicContext
   assert.equal(
-    sections.stablePrefix.some((s) => s.includes("工作记忆") || s.includes("短期上下文")),
+    sections.stablePrefix.some((s) => s.includes("回忆证据") || s.includes("云栖")),
     false,
-    "短期上下文不应进 stablePrefix（非稳定身份层）",
+    "按轮召回的回忆证据不得进 stablePrefix",
   );
   assert.equal(
     sections.stablePrefix.some((s) => s.startsWith("【人格")),
-    false,
-    "未注入 persona 时稳定层不应出现人格块",
+    true,
+    "persona 属于稳定层",
   );
   assert.ok(
-    sections.dynamicContext.some((s) => s.includes("工作记忆：")),
-    "workingMemorySummary 应在 dynamicContext 的【短期上下文】家族块中",
+    sections.dynamicContext.some((s) => s.includes("【回忆证据】")),
+    "memoryRecall 必须在 dynamicContext",
   );
 });
 

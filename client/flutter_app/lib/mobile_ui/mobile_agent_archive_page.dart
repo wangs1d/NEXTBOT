@@ -471,7 +471,7 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
               ],
             ),
           ),
-          actions: widget.kind == AgentArchiveKind.soul && _data != null
+          actions: widget.kind == AgentArchiveKind.soul && _data != null && _data!.soulDoc
               ? <Widget>[
                   Padding(
                     padding: const EdgeInsets.only(right: 12),
@@ -698,58 +698,19 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
   // ── 01 人设 · 普通用户：不露底层 SOUL，只有一张整卡，内容就是 Agent 的人设条目 ──
 
   List<Widget> _buildPersonaUser(MobilePalette p, MemoryCenterData data) {
-    final List<Widget> doc = <Widget>[];
-    for (final MapEntry<String, String> e in data.settings) {
-      doc.add(Padding(
-        padding: const EdgeInsets.only(top: 9),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Container(
-              width: 3,
-              height: 3,
-              margin: const EdgeInsets.only(top: 10),
-              decoration:
-                  BoxDecoration(color: p.textMuted, shape: BoxShape.circle),
-            ),
-            const SizedBox(width: 8),
-            Text(e.key,
-                style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    height: 1.75,
-                    color: p.textSecondary)),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(e.value,
-                  style: TextStyle(
-                      fontSize: 13.5, height: 1.62, color: p.textPrimary)),
-            ),
-          ],
-        ),
-      ));
-    }
-    if (data.settings.isEmpty) {
-      doc.add(Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8),
-        child:
-            Text("还没有", style: TextStyle(fontSize: 13.5, color: p.textMuted)),
-      ));
-    }
     return <Widget>[
       _pageHead(p, "人设 · PERSONA", "人设", ""),
       MobileGlassPanel(
         radius: BorderRadius.circular(20),
         child: Padding(
           padding: const EdgeInsets.fromLTRB(18, 16, 18, 19),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: doc,
-          ),
+          child: Text("人设由系统维护，不会根据记忆自动改写。",
+              style: TextStyle(fontSize: 13.5, height: 1.6, color: p.textSecondary)),
         ),
       ),
     ];
-  } // ── 01 人设：Muse SOUL 式一份可读、可改的文档（读 → 编辑 → 改动确认）──
+  }
+  // ── 01 人设：Muse SOUL 式一份可读、可改的文档（读 → 编辑 → 改动确认）──
 
   Future<void> _openSoulEditor(MemoryCenterData data) async {
     final bool? saved = await Navigator.of(context).push<bool>(
@@ -874,50 +835,6 @@ class _MobileAgentArchivePageState extends State<MobileAgentArchivePage> {
       }
     }
 
-    if (data.settings.isNotEmpty) {
-      doc.add(Padding(
-        padding: const EdgeInsets.only(top: 17),
-        child: Text(
-          "处事",
-          style: TextStyle(
-              fontSize: 14,
-              fontWeight: FontWeight.w700,
-              height: 1.45,
-              letterSpacing: 0.4,
-              color: p.textPrimary),
-        ),
-      ));
-      for (final MapEntry<String, String> e in data.settings) {
-        doc.add(Padding(
-          padding: const EdgeInsets.only(top: 8),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Container(
-                width: 3,
-                height: 3,
-                margin: const EdgeInsets.only(top: 9),
-                decoration:
-                    BoxDecoration(color: p.textMuted, shape: BoxShape.circle),
-              ),
-              const SizedBox(width: 8),
-              Text(e.key,
-                  style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      height: 1.75,
-                      color: p.textSecondary)),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(e.value,
-                    style: TextStyle(
-                        fontSize: 13, height: 1.62, color: p.textPrimary)),
-              ),
-            ],
-          ),
-        ));
-      }
-    }
 
     final List<Widget> out = <Widget>[
       _pageHead(p, "人设 · PERSONA", "人设", ""),

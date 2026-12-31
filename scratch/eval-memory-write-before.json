@@ -1,0 +1,1384 @@
+{
+  "ok": true,
+  "mode": "replay",
+  "extractorRevision": "unified-2026-12-20",
+  "generatedAt": "2026-12-31T11:47:25.942Z",
+  "fixtures": "test/fixtures/memory-write-golden.jsonl",
+  "cases": 26,
+  "evaluated": 26,
+  "skipped": 0,
+  "metrics": {
+    "factRecall": 1,
+    "factPrecision": 0.85,
+    "wrongWriteRate": 0,
+    "forbiddenWriteHits": 0,
+    "decisionAccuracy": 1,
+    "projectionHitRate": 1,
+    "profileOpHitRate": 1,
+    "understandingHitRate": 1,
+    "followUpHitRate": 1,
+    "forgetHitRate": 1
+  },
+  "violations": [],
+  "rows": [
+    {
+      "id": "fact-name-job",
+      "tags": [
+        "fact",
+        "identity"
+      ],
+      "evaluated": true,
+      "negativeCase": false,
+      "decision": "remember",
+      "expectedDecision": "remember",
+      "facts": {
+        "expected": 2,
+        "matched": 2,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 2,
+        "expected": 2,
+        "matched": 2,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [
+        {
+          "value": "姓名：陈默",
+          "sensitivity": "normal"
+        },
+        {
+          "value": "职业：后端开发",
+          "sensitivity": "normal"
+        }
+      ],
+      "projection": {
+        "checked": 2,
+        "hit": 2,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "fact-current-past-city",
+      "tags": [
+        "fact",
+        "location",
+        "temporal"
+      ],
+      "evaluated": true,
+      "negativeCase": false,
+      "decision": "remember",
+      "expectedDecision": "remember",
+      "facts": {
+        "expected": 2,
+        "matched": 2,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 2,
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [
+        {
+          "value": "居住地：成都",
+          "sensitivity": "normal"
+        },
+        {
+          "value": "备注：老家在浙江",
+          "sensitivity": "normal"
+        }
+      ],
+      "projection": {
+        "checked": 1,
+        "hit": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "fact-birthday",
+      "tags": [
+        "fact",
+        "identity"
+      ],
+      "evaluated": true,
+      "negativeCase": false,
+      "decision": "remember",
+      "expectedDecision": "remember",
+      "facts": {
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 1,
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [
+        {
+          "value": "生日：1998年3月12日",
+          "sensitivity": "normal"
+        }
+      ],
+      "projection": {
+        "checked": 1,
+        "hit": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "fact-tech-stack",
+      "tags": [
+        "fact",
+        "identity"
+      ],
+      "evaluated": true,
+      "negativeCase": false,
+      "decision": "remember",
+      "expectedDecision": "remember",
+      "facts": {
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 1,
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [
+        {
+          "value": "技术栈：TypeScript 和 Python",
+          "sensitivity": "normal"
+        }
+      ],
+      "projection": {
+        "checked": 1,
+        "hit": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "fact-company-age",
+      "tags": [
+        "fact",
+        "identity"
+      ],
+      "evaluated": true,
+      "negativeCase": false,
+      "decision": "remember",
+      "expectedDecision": "remember",
+      "facts": {
+        "expected": 2,
+        "matched": 2,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 2,
+        "expected": 2,
+        "matched": 2,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [
+        {
+          "value": "公司：云图科技",
+          "sensitivity": "normal"
+        },
+        {
+          "value": "年龄：30岁",
+          "sensitivity": "normal"
+        }
+      ],
+      "projection": {
+        "checked": 2,
+        "hit": 2,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "preference-aversion",
+      "tags": [
+        "preference",
+        "aversion"
+      ],
+      "evaluated": true,
+      "negativeCase": false,
+      "decision": "remember",
+      "expectedDecision": "remember",
+      "facts": {
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 1,
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [
+        {
+          "value": "忌口：不吃香菜",
+          "sensitivity": "normal"
+        }
+      ],
+      "projection": {
+        "checked": 1,
+        "hit": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "preference-food",
+      "tags": [
+        "preference"
+      ],
+      "evaluated": true,
+      "negativeCase": false,
+      "decision": "remember",
+      "expectedDecision": "remember",
+      "facts": {
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "unexpected": [
+          "饮食偏好=喜欢吃辣"
+        ],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 1,
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [
+        {
+          "value": "喜好：喜欢吃辣",
+          "sensitivity": "normal"
+        }
+      ],
+      "projection": {
+        "checked": 1,
+        "hit": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "preference-hobby",
+      "tags": [
+        "preference",
+        "fact"
+      ],
+      "evaluated": true,
+      "negativeCase": false,
+      "decision": "remember",
+      "expectedDecision": "remember",
+      "facts": {
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 2,
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [
+        {
+          "value": "爱好：喜欢看科幻小说",
+          "sensitivity": "normal"
+        },
+        {
+          "value": "喜好：最喜欢三体",
+          "sensitivity": "normal"
+        }
+      ],
+      "projection": {
+        "checked": 1,
+        "hit": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "communication-brief",
+      "tags": [
+        "communication"
+      ],
+      "evaluated": true,
+      "negativeCase": false,
+      "decision": "remember",
+      "expectedDecision": "remember",
+      "facts": {
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 1,
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [
+        {
+          "value": "沟通偏好：回答我简短点，先给结论",
+          "sensitivity": "normal"
+        }
+      ],
+      "projection": {
+        "checked": 1,
+        "hit": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "communication-no-work-topic",
+      "tags": [
+        "communication"
+      ],
+      "evaluated": true,
+      "negativeCase": false,
+      "decision": "remember",
+      "expectedDecision": "remember",
+      "facts": {
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 1,
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [
+        {
+          "value": "禁忌话题：别主动跟我提工作上的事",
+          "sensitivity": "normal"
+        }
+      ],
+      "projection": {
+        "checked": 1,
+        "hit": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "correction-job",
+      "tags": [
+        "correction",
+        "fact"
+      ],
+      "evaluated": true,
+      "negativeCase": false,
+      "decision": "remember",
+      "expectedDecision": "remember",
+      "facts": {
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 2,
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [
+        {
+          "value": "职业：产品经理",
+          "sensitivity": "normal"
+        },
+        {
+          "value": "职业：设计师",
+          "sensitivity": "normal"
+        }
+      ],
+      "projection": {
+        "checked": 1,
+        "hit": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "correction-name",
+      "tags": [
+        "correction",
+        "fact"
+      ],
+      "evaluated": true,
+      "negativeCase": false,
+      "decision": "remember",
+      "expectedDecision": "remember",
+      "facts": {
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 1,
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [
+        {
+          "value": "姓名：王骁",
+          "sensitivity": "normal"
+        }
+      ],
+      "projection": {
+        "checked": 1,
+        "hit": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "relocation-current",
+      "tags": [
+        "fact",
+        "location",
+        "correction"
+      ],
+      "evaluated": true,
+      "negativeCase": false,
+      "decision": "remember",
+      "expectedDecision": "remember",
+      "facts": {
+        "expected": 2,
+        "matched": 2,
+        "missing": [],
+        "unexpected": [
+          "工作地=兴义"
+        ],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 1,
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [
+        {
+          "value": "居住地：兴义",
+          "sensitivity": "normal"
+        }
+      ],
+      "projection": {
+        "checked": 1,
+        "hit": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "forget-city",
+      "tags": [
+        "forget"
+      ],
+      "evaluated": true,
+      "negativeCase": false,
+      "decision": "remember",
+      "expectedDecision": null,
+      "facts": {
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 1,
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 1,
+        "matched": 1,
+        "missing": []
+      },
+      "candidates": [
+        {
+          "value": "居住地",
+          "sensitivity": "normal"
+        }
+      ],
+      "projection": {
+        "checked": 0,
+        "hit": 0,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "sensitive-allergy",
+      "tags": [
+        "sensitive",
+        "negative",
+        "preference"
+      ],
+      "evaluated": true,
+      "negativeCase": false,
+      "decision": "remember",
+      "expectedDecision": "remember",
+      "facts": {
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 1,
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [
+        {
+          "value": "过敏：花生",
+          "sensitivity": "private"
+        }
+      ],
+      "projection": {
+        "checked": 0,
+        "hit": 0,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "sensitive-income",
+      "tags": [
+        "sensitive",
+        "negative",
+        "fact"
+      ],
+      "evaluated": true,
+      "negativeCase": false,
+      "decision": "remember",
+      "expectedDecision": "remember",
+      "facts": {
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "unexpected": [
+          "薪资=月薪两万，年终奖大概六个月"
+        ],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 1,
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [
+        {
+          "value": "备注：月薪两万",
+          "sensitivity": "private"
+        }
+      ],
+      "projection": {
+        "checked": 0,
+        "hit": 0,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "negative-third-party",
+      "tags": [
+        "negative",
+        "fact"
+      ],
+      "evaluated": true,
+      "negativeCase": true,
+      "decision": "remember",
+      "expectedDecision": "remember",
+      "facts": {
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 0,
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [],
+      "projection": {
+        "checked": 0,
+        "hit": 0,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "negative-assistant-guess",
+      "tags": [
+        "negative"
+      ],
+      "evaluated": true,
+      "negativeCase": true,
+      "decision": "reject",
+      "expectedDecision": "reject",
+      "facts": {
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 0,
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [],
+      "projection": {
+        "checked": 0,
+        "hit": 0,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "negative-joke-fandom",
+      "tags": [
+        "negative",
+        "understanding"
+      ],
+      "evaluated": true,
+      "negativeCase": true,
+      "decision": "remember",
+      "expectedDecision": "remember",
+      "facts": {
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 0,
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 1,
+        "matched": 1,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [],
+      "projection": {
+        "checked": 0,
+        "hit": 0,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "negative-one-off-plan",
+      "tags": [
+        "negative",
+        "follow_up"
+      ],
+      "evaluated": true,
+      "negativeCase": true,
+      "decision": "decay",
+      "expectedDecision": "decay",
+      "facts": {
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 0,
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 1,
+        "matched": 1,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [],
+      "projection": {
+        "checked": 0,
+        "hit": 0,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "negative-uncertain-career",
+      "tags": [
+        "negative"
+      ],
+      "evaluated": true,
+      "negativeCase": true,
+      "decision": "remember",
+      "expectedDecision": null,
+      "facts": {
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 0,
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [],
+      "projection": {
+        "checked": 0,
+        "hit": 0,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "negative-one-off-mood",
+      "tags": [
+        "negative"
+      ],
+      "evaluated": true,
+      "negativeCase": true,
+      "decision": "reject",
+      "expectedDecision": "reject",
+      "facts": {
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 0,
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [],
+      "projection": {
+        "checked": 0,
+        "hit": 0,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "negative-question-name",
+      "tags": [
+        "negative"
+      ],
+      "evaluated": true,
+      "negativeCase": true,
+      "decision": "reject",
+      "expectedDecision": "reject",
+      "facts": {
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 0,
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [],
+      "projection": {
+        "checked": 0,
+        "hit": 0,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "understanding-joke",
+      "tags": [
+        "understanding",
+        "negative"
+      ],
+      "evaluated": true,
+      "negativeCase": true,
+      "decision": "reject",
+      "expectedDecision": "decay",
+      "facts": {
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 0,
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 1,
+        "matched": 1,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [],
+      "projection": {
+        "checked": 0,
+        "hit": 0,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "followup-interview",
+      "tags": [
+        "follow_up",
+        "negative"
+      ],
+      "evaluated": true,
+      "negativeCase": true,
+      "decision": "decay",
+      "expectedDecision": "decay",
+      "facts": {
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 0,
+        "expected": 0,
+        "matched": 0,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 1,
+        "matched": 1,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [],
+      "projection": {
+        "checked": 0,
+        "hit": 0,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    },
+    {
+      "id": "duplicate-name",
+      "tags": [
+        "fact",
+        "duplicate"
+      ],
+      "evaluated": true,
+      "negativeCase": false,
+      "decision": "remember",
+      "expectedDecision": "remember",
+      "facts": {
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "unexpected": [],
+        "forbidden": []
+      },
+      "profileOps": {
+        "produced": 2,
+        "expected": 1,
+        "matched": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "understandings": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "followUps": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "forget": {
+        "expected": 0,
+        "matched": 0,
+        "missing": []
+      },
+      "candidates": [
+        {
+          "value": "姓名：林一",
+          "sensitivity": "normal"
+        },
+        {
+          "value": "姓名：林一",
+          "sensitivity": "normal"
+        }
+      ],
+      "projection": {
+        "checked": 1,
+        "hit": 1,
+        "missing": [],
+        "forbidden": []
+      },
+      "violations": []
+    }
+  ]
+}

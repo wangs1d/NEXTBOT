@@ -31,7 +31,7 @@ import { primaryFactCandidate, recallResultToPromptCandidates } from "../src/age
 import type { MemoryContextCandidate } from "../src/agent/memory-context-candidate.js";
 import { compileMemoryContext } from "../src/agent/memory-context-compiler.js";
 import { registerMemoryComponents } from "../src/agentic-memory/index.js";
-import { prefetchProfileContext, resetProfileContextRecallForTest } from "../src/brain/profile-context-recall.js";
+import { unifiedRecall } from "../src/agent/unified-recall.js";
 
 const NOW = "2026-12-25T10:00:00.000Z";
 const ACTOR = "scenario-user-king";
@@ -253,7 +253,7 @@ test("场景② 问「我持仓最重的是哪个股票」：统一内核命中�
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("真实接线：prefetchProfileContext 直接调用两个场景（主库已注册）", async () => {
+test("真实接线：unifiedRecall 直接调用两个场景（主库已注册）", async () => {
   const dir = mkdtempSync(join(tmpdir(), "nb-wire-"));
   const primary = newPrimary(join(dir, "memory-primary.db"));
   seedPrimary(primary, [
@@ -266,25 +266,24 @@ test("真实接线：prefetchProfileContext 直接调用两个场景（主库已
     { predicate: "重仓股", value: "贵州茅台（600519，占持仓45%）" },
   ]);
   registerMemoryComponents({ primary });
-  resetProfileContextRecallForTest();
   try {
-    const p1 = await prefetchProfileContext(ACTOR, "我叫什么名字", "sess-wire-1");
-    assert.ok(p1, "scenario1 packet 应生成");
-    const b1 = renderBlock(p1!.candidates);
+    const w1 = await unifiedRecall({ actorId: ACTOR, query: "我叫什么名字", scene: "prompt", scope: "all", limit: 8, disableImplicit: true, deps: { primary, skipSemantic: true, persistence: null, gateway: null, windowText: "" } });
+    const b1 = w1.hits.map((h) => h.text).join("\n");
     console.log("\n[接线实测·场景①] 注入 =\n" + b1);
     assert.match(b1, /王铭川/);
-    assert.match(b1, /大哥/);
+    // 2026-12-31：称呼（大哥）不再由 unifiedRecall 随附——resident_address 命中
+    // 会以满分占住 recall@1 与条目名额（基准实测每个 query top1 都被「称呼」占据）。
+    // 称呼由稳定层【常驻画像】承担 + builder 恒带字段保真检查兜底。
+    assert.doesNotMatch(b1, /大哥/);
     assert.equal(/生日|年龄|31岁|1995|职业|软件工程师|居住地|兴义|茅台/.test(b1), false, b1);
 
-    const p2 = await prefetchProfileContext(ACTOR, "我持仓最重的是哪个股票", "sess-wire-2");
-    assert.ok(p2, "scenario2 packet 应生成");
-    const b2 = renderBlock(p2!.candidates);
+    const w2 = await unifiedRecall({ actorId: ACTOR, query: "我持仓最重的是哪个股票", scene: "tool", scope: "primary", limit: 8, deps: { primary, skipSemantic: true } });
+    const b2 = w2.hits.map((h) => h.text).join("\n");
     console.log("[接线实测·场景②] 注入 =\n" + b2);
     assert.match(b2, /贵州茅台/);
     assert.equal(/生日|年龄|31岁|1995|职业|软件工程师|居住地|兴义/.test(b2), false, b2);
   } finally {
     registerMemoryComponents({ primary: null });
-    resetProfileContextRecallForTest();
     primary.store.close();
     rmSync(dir, { recursive: true, force: true });
   }
@@ -351,11 +350,11 @@ test("回归：旧夜间抽取的整句自由文本不能因为含「股票」�
     confidence: 0.55,
     sourceRef: "nightly-extract",
   });
-  assert.equal(noise.ok, true);
-  // 噪声谓词归入自身未知槽位，不是 持仓 槽位
-  assert.equal(noise.ok && canonicalSlotForPredicate(noise.fact.predicate), "用户持有a股股票有股票持");
-  assert.notEqual(canonicalSlotForPredicate(noise.ok ? noise.fact.predicate : ""), "持仓");
-  assert.equal(noise.ok ? noise.superseded.length : -1, 0, "自由文本噪声绝不能 supersede 真实持仓");
+  // 记忆板块写入准入（2026-12-31）：自动通道的整句自由谓词直接拒收，不再落画像事实
+  assert.equal(noise.ok, false);
+  assert.equal(noise.ok ? "" : noise.reason, "non_profile_board_field");
+  assert.notEqual(canonicalSlotForPredicate("用户持有A股股票有股票持"), "持仓");
+  assert.equal(primary.listFacts(ACTOR, { status: "all", limit: 100 }).length, 1, "噪声不应产生任何事实行");
   const active = primary.listFacts(ACTOR, { status: "active", limit: 100 }).filter((f) => f.predicate === "持仓");
   assert.equal(active.length, 1);
   assert.match(active[0]!.value, /航天电子/);

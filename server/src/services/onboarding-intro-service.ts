@@ -14,11 +14,10 @@
 //   三个答案都由服务端确定性接线落库（不靠 LLM 自觉调工具）：
 //     · 名字 → applyAgentIdentityRename 统一改名管道（账号+KV+prefs+广播）
 //     · 称呼 → structured_facts「称呼」字段（画像 / prompt / 人设同源）
-//     · 性格 → 人设演化层 disposition.md「性格」条目（人设页可读可改 + prompt 注入）
+//     · 性格 → 用户画像「沟通偏好」事实（性格偏好由画像承载，不进人设文档）
 //   三问各自记进度，全部答到（或明确跳过/拒绝）才置 done；中途只补问没答到的。
 import { getMemoryComponents } from "../agentic-memory/index.js";
 import { applyAgentIdentityRename } from "../tools/agent-identity-tools.js";
-import { upsertDispositionEntry } from "../agent/soul-store.js";
 import { getUserPreferences } from "../routes/http/user-preferences.js";
 import { publishAssistantTurn } from "../agent/assistant-turn-publisher.js";
 import type { AgentAccountService } from "./agent-account-service.js";
@@ -303,7 +302,7 @@ export class OnboardingIntroService {
         changed = true;
       }
     }
-    // 性格 → 人设演化层「性格」条目（人设页可见可改，buildPersonaPrompt 唯一出口注入）
+    // 性格 → 用户画像「沟通偏好」事实（人设文档不再承载记忆/偏好）
     if (personalityCandidate && !personaDone) {
       if (this.recordPersonality(actorId, personalityCandidate)) {
         personaDone = true;
@@ -353,12 +352,22 @@ export class OnboardingIntroService {
     }
   }
 
-  /** 写进账号自己的人设演化层（disposition.md 的「性格」条目）。 */
+  /** 写进用户画像「沟通偏好」（性格偏好是用户偏好，归画像不归人设）。 */
   private recordPersonality(actorId: string, value: string): boolean {
     try {
-      return upsertDispositionEntry("性格", value, actorId) !== null;
+      const applied = getMemoryComponents().factStore?.applyFact(
+        {
+          actorId,
+          entity: "user",
+          field: "沟通偏好",
+          value: `性格偏好：${value}`,
+          confidence: 1.0,
+        },
+        "OnboardingIntroService",
+      );
+      return Boolean(applied);
     } catch (err) {
-      console.log(`[OnboardingIntro] 性格写入人设失败（保持未答）: ${err}`);
+      console.log(`[OnboardingIntro] 性格偏好写入画像失败（保持未答）: ${err}`);
       return false;
     }
   }

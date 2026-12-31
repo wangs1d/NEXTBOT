@@ -1,0 +1,502 @@
+{
+  "generatedAt": "2026-12-31T11:58:53.503Z",
+  "elapsedMs": 5767,
+  "golden": {
+    "before": {
+      "positives": {
+        "total": 26,
+        "hit": 26,
+        "cueCorrect": 25,
+        "detail": [
+          {
+            "id": "e1",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[epi#3 · 12-31 19:58 · 会话片段] 用户：我之前说过对花生过敏，点餐的时候记得避开 ｜ 助手：记住了，你对花生过敏，点"
+          },
+          {
+            "id": "e2",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[epi#6 · 12-31 19:58 · 会话片段] 用户：上次说的那个装修方案，我倾向选北欧风，预算八万 ｜ 助手：好的，装修方案选北"
+          },
+          {
+            "id": "e3",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[epi#9 · 12-31 19:58 · 会话片段] 用户：我每天早上七点半起床，先喝一杯温水 ｜ 助手：七点半起床先喝温水，这个习惯很"
+          },
+          {
+            "id": "e4",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[epi#8 · 12-31 19:58 · 会话片段] 用户：我更习惯用语音回复，打字太慢 ｜ 助手：好的，以后尽量用语音回复你。"
+          },
+          {
+            "id": "e5",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[epi#4 · 12-31 19:58 · 会话片段] 用户：帮我把下周去杭州出差的行程整理一下，周三早上的高铁，住西湖边 ｜ 助手：已整"
+          },
+          {
+            "id": "x1",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[跨会话 · 约 2026-12-20 07:20 · 主会话] 用户：帮我订上海外滩的和平饭店，周六入住两晚"
+          },
+          {
+            "id": "x2",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[跨会话 · 约 2026-11-15 10:00 · 主会话] 用户：我下个月要去成都入职新的岗位，公司在天府三街"
+          },
+          {
+            "id": "x3",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[跨会话 · 约 2026-10-02 23:20 · 主会话] 助手：比亚迪海豹是新能源车型，续航表现不错。"
+          },
+          {
+            "id": "x4",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[跨会话 · 约 2026-09-10 10:00 · 主会话] 用户：我老婆生日是11月3号，记得提醒我准备礼物"
+          },
+          {
+            "id": "x5",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[跨会话 · 约 2026-08-18 02:00 · 主会话] 用户：以后周末提醒我去游泳，我办的年卡快过期了"
+          },
+          {
+            "id": "x6",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[跨会话 · 约 2026-07-04 22:00 · 主会话] 用户：我妈最近腰不好，周末我一般回老家看她"
+          },
+          {
+            "id": "a1",
+            "ok": true,
+            "cue": "anaphora",
+            "top": "[epi#6 · 12-31 19:58 · 会话片段] 用户：上次说的那个装修方案，我倾向选北欧风，预算八万 ｜ 助手：好的，装修方案选北"
+          },
+          {
+            "id": "a2",
+            "ok": true,
+            "cue": "anaphora",
+            "top": "[epi#4 · 12-31 19:58 · 会话片段] 用户：帮我把下周去杭州出差的行程整理一下，周三早上的高铁，住西湖边 ｜ 助手：已整"
+          },
+          {
+            "id": "a3",
+            "ok": true,
+            "cue": "anaphora",
+            "top": "[epi#2 · 12-31 19:58 · 会话片段] 用户：下周同学聚会安排在周五晚上，地点还没定 ｜ 助手：好的，周五晚上的同学聚会，"
+          },
+          {
+            "id": "a4",
+            "ok": true,
+            "cue": "anaphora",
+            "top": "[epi#7 · 12-31 19:58 · 会话片段] 用户：我家猫叫团子，是只三花 ｜ 助手：团子这个名字很可爱，三花猫很亲人。"
+          },
+          {
+            "id": "a5",
+            "ok": true,
+            "cue": "anaphora",
+            "top": "[epi#5 · 12-31 19:58 · 会话片段] 用户：我最近在学吉他，每天练半小时 ｜ 助手：学吉他挺好的，每天半小时坚持下来进步"
+          },
+          {
+            "id": "n1",
+            "ok": true,
+            "cue": "implicit",
+            "top": "[epi#5 · 12-31 19:58 · 会话片段] 用户：我最近在学吉他，每天练半小时 ｜ 助手：学吉他挺好的，每天半小时坚持下来进步"
+          },
+          {
+            "id": "n2",
+            "ok": true,
+            "cue": "entity",
+            "top": "[epi#7 · 12-31 19:58 · 会话片段] 用户：我家猫叫团子，是只三花 ｜ 助手：团子这个名字很可爱，三花猫很亲人。"
+          },
+          {
+            "id": "n3",
+            "ok": true,
+            "cue": "entity",
+            "top": "[epi#4 · 12-31 19:58 · 会话片段] 用户：帮我把下周去杭州出差的行程整理一下，周三早上的高铁，住西湖边 ｜ 助手：已整"
+          },
+          {
+            "id": "n4",
+            "ok": true,
+            "cue": "entity",
+            "top": "[epi#1 · 12-31 19:58 · 会话片段] 用户：我下周末打算去苏州徒步，顺便去平江路逛逛，我平时放松喜欢出去走走 ｜ 助手："
+          },
+          {
+            "id": "i1",
+            "ok": true,
+            "cue": "implicit",
+            "top": "[epi#1 · 12-31 19:58 · 会话片段] 用户：我下周末打算去苏州徒步，顺便去平江路逛逛，我平时放松喜欢出去走走 ｜ 助手："
+          },
+          {
+            "id": "i2",
+            "ok": true,
+            "cue": "implicit",
+            "top": "[epi#1 · 12-31 19:58 · 会话片段] 用户：我下周末打算去苏州徒步，顺便去平江路逛逛，我平时放松喜欢出去走走 ｜ 助手："
+          },
+          {
+            "id": "i3",
+            "ok": true,
+            "cue": "implicit",
+            "top": "[epi#1 · 12-31 19:58 · 会话片段] 用户：我下周末打算去苏州徒步，顺便去平江路逛逛，我平时放松喜欢出去走走 ｜ 助手："
+          },
+          {
+            "id": "i4",
+            "ok": true,
+            "cue": "implicit",
+            "top": "[epi#1 · 12-31 19:58 · 会话片段] 用户：我下周末打算去苏州徒步，顺便去平江路逛逛，我平时放松喜欢出去走走 ｜ 助手："
+          },
+          {
+            "id": "i5",
+            "ok": true,
+            "cue": "implicit",
+            "top": "[epi#5 · 12-31 19:58 · 会话片段] 用户：我最近在学吉他，每天练半小时 ｜ 助手：学吉他挺好的，每天半小时坚持下来进步"
+          },
+          {
+            "id": "i6",
+            "ok": true,
+            "cue": "implicit",
+            "top": "[epi#1 · 12-31 19:58 · 会话片段] 用户：我下周末打算去苏州徒步，顺便去平江路逛逛，我平时放松喜欢出去走走 ｜ 助手："
+          }
+        ]
+      },
+      "noise": {
+        "total": 10,
+        "injected": 1,
+        "detail": [
+          {
+            "id": "z1",
+            "injected": false
+          },
+          {
+            "id": "z2",
+            "injected": false
+          },
+          {
+            "id": "z3",
+            "injected": false
+          },
+          {
+            "id": "z4",
+            "injected": true,
+            "top": "[epi#2 · 12-31 19:58 · 会话片段] 用户：下周同学聚会安排在周五晚上，地点还没定 ｜ 助手：好的，"
+          },
+          {
+            "id": "z5",
+            "injected": false
+          },
+          {
+            "id": "z6",
+            "injected": false
+          },
+          {
+            "id": "z7",
+            "injected": false
+          },
+          {
+            "id": "z8",
+            "injected": false
+          },
+          {
+            "id": "z9",
+            "injected": false
+          },
+          {
+            "id": "z10",
+            "injected": false
+          }
+        ]
+      },
+      "avgTokensInjected": 95.2,
+      "avgTokensPerCase": 68.8,
+      "avgLatencyMs": 1.3,
+      "byCategory": {
+        "explicit_session": {
+          "total": 5,
+          "hit": 5
+        },
+        "explicit_cross": {
+          "total": 6,
+          "hit": 6
+        },
+        "anaphora": {
+          "total": 5,
+          "hit": 5
+        },
+        "entity": {
+          "total": 4,
+          "hit": 4
+        },
+        "implicit": {
+          "total": 6,
+          "hit": 6
+        }
+      }
+    },
+    "after": {
+      "positives": {
+        "total": 26,
+        "hit": 26,
+        "cueCorrect": 25,
+        "detail": [
+          {
+            "id": "e1",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[epi#3 · 12-31 19:58 · 会话片段] 用户：我之前说过对花生过敏，点餐的时候记得避开 ｜ 助手：记住了，你对花生过敏，点"
+          },
+          {
+            "id": "e2",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[epi#6 · 12-31 19:58 · 会话片段] 用户：上次说的那个装修方案，我倾向选北欧风，预算八万 ｜ 助手：好的，装修方案选北"
+          },
+          {
+            "id": "e3",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[epi#9 · 12-31 19:58 · 会话片段] 用户：我每天早上七点半起床，先喝一杯温水 ｜ 助手：七点半起床先喝温水，这个习惯很"
+          },
+          {
+            "id": "e4",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[epi#8 · 12-31 19:58 · 会话片段] 用户：我更习惯用语音回复，打字太慢 ｜ 助手：好的，以后尽量用语音回复你。"
+          },
+          {
+            "id": "e5",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[epi#4 · 12-31 19:58 · 会话片段] 用户：帮我把下周去杭州出差的行程整理一下，周三早上的高铁，住西湖边 ｜ 助手：已整"
+          },
+          {
+            "id": "x1",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[跨会话 · 约 2026-12-20 07:20 · 主会话] 用户：帮我订上海外滩的和平饭店，周六入住两晚"
+          },
+          {
+            "id": "x2",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[跨会话 · 约 2026-11-15 10:00 · 主会话] 用户：我下个月要去成都入职新的岗位，公司在天府三街"
+          },
+          {
+            "id": "x3",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[跨会话 · 约 2026-10-02 23:20 · 主会话] 助手：比亚迪海豹是新能源车型，续航表现不错。"
+          },
+          {
+            "id": "x4",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[跨会话 · 约 2026-09-10 10:00 · 主会话] 用户：我老婆生日是11月3号，记得提醒我准备礼物"
+          },
+          {
+            "id": "x5",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[跨会话 · 约 2026-08-18 02:00 · 主会话] 用户：以后周末提醒我去游泳，我办的年卡快过期了"
+          },
+          {
+            "id": "x6",
+            "ok": true,
+            "cue": "explicit_recall",
+            "top": "[跨会话 · 约 2026-07-04 22:00 · 主会话] 用户：我妈最近腰不好，周末我一般回老家看她"
+          },
+          {
+            "id": "a1",
+            "ok": true,
+            "cue": "anaphora",
+            "top": "[epi#6 · 12-31 19:58 · 会话片段] 用户：上次说的那个装修方案，我倾向选北欧风，预算八万 ｜ 助手：好的，装修方案选北"
+          },
+          {
+            "id": "a2",
+            "ok": true,
+            "cue": "anaphora",
+            "top": "[epi#4 · 12-31 19:58 · 会话片段] 用户：帮我把下周去杭州出差的行程整理一下，周三早上的高铁，住西湖边 ｜ 助手：已整"
+          },
+          {
+            "id": "a3",
+            "ok": true,
+            "cue": "anaphora",
+            "top": "[epi#2 · 12-31 19:58 · 会话片段] 用户：下周同学聚会安排在周五晚上，地点还没定 ｜ 助手：好的，周五晚上的同学聚会，"
+          },
+          {
+            "id": "a4",
+            "ok": true,
+            "cue": "anaphora",
+            "top": "[epi#7 · 12-31 19:58 · 会话片段] 用户：我家猫叫团子，是只三花 ｜ 助手：团子这个名字很可爱，三花猫很亲人。"
+          },
+          {
+            "id": "a5",
+            "ok": true,
+            "cue": "anaphora",
+            "top": "[epi#5 · 12-31 19:58 · 会话片段] 用户：我最近在学吉他，每天练半小时 ｜ 助手：学吉他挺好的，每天半小时坚持下来进步"
+          },
+          {
+            "id": "n1",
+            "ok": true,
+            "cue": "implicit",
+            "top": "[epi#5 · 12-31 19:58 · 会话片段] 用户：我最近在学吉他，每天练半小时 ｜ 助手：学吉他挺好的，每天半小时坚持下来进步"
+          },
+          {
+            "id": "n2",
+            "ok": true,
+            "cue": "entity",
+            "top": "[epi#7 · 12-31 19:58 · 会话片段] 用户：我家猫叫团子，是只三花 ｜ 助手：团子这个名字很可爱，三花猫很亲人。"
+          },
+          {
+            "id": "n3",
+            "ok": true,
+            "cue": "entity",
+            "top": "[epi#4 · 12-31 19:58 · 会话片段] 用户：帮我把下周去杭州出差的行程整理一下，周三早上的高铁，住西湖边 ｜ 助手：已整"
+          },
+          {
+            "id": "n4",
+            "ok": true,
+            "cue": "entity",
+            "top": "[epi#1 · 12-31 19:58 · 会话片段] 用户：我下周末打算去苏州徒步，顺便去平江路逛逛，我平时放松喜欢出去走走 ｜ 助手："
+          },
+          {
+            "id": "i1",
+            "ok": true,
+            "cue": "implicit",
+            "top": "[epi#1 · 12-31 19:58 · 会话片段] 用户：我下周末打算去苏州徒步，顺便去平江路逛逛，我平时放松喜欢出去走走 ｜ 助手："
+          },
+          {
+            "id": "i2",
+            "ok": true,
+            "cue": "implicit",
+            "top": "[epi#1 · 12-31 19:58 · 会话片段] 用户：我下周末打算去苏州徒步，顺便去平江路逛逛，我平时放松喜欢出去走走 ｜ 助手："
+          },
+          {
+            "id": "i3",
+            "ok": true,
+            "cue": "implicit",
+            "top": "[epi#1 · 12-31 19:58 · 会话片段] 用户：我下周末打算去苏州徒步，顺便去平江路逛逛，我平时放松喜欢出去走走 ｜ 助手："
+          },
+          {
+            "id": "i4",
+            "ok": true,
+            "cue": "implicit",
+            "top": "[epi#1 · 12-31 19:58 · 会话片段] 用户：我下周末打算去苏州徒步，顺便去平江路逛逛，我平时放松喜欢出去走走 ｜ 助手："
+          },
+          {
+            "id": "i5",
+            "ok": true,
+            "cue": "implicit",
+            "top": "[epi#5 · 12-31 19:58 · 会话片段] 用户：我最近在学吉他，每天练半小时 ｜ 助手：学吉他挺好的，每天半小时坚持下来进步"
+          },
+          {
+            "id": "i6",
+            "ok": true,
+            "cue": "implicit",
+            "top": "[epi#1 · 12-31 19:58 · 会话片段] 用户：我下周末打算去苏州徒步，顺便去平江路逛逛，我平时放松喜欢出去走走 ｜ 助手："
+          }
+        ]
+      },
+      "noise": {
+        "total": 10,
+        "injected": 1,
+        "detail": [
+          {
+            "id": "z1",
+            "injected": false
+          },
+          {
+            "id": "z2",
+            "injected": false
+          },
+          {
+            "id": "z3",
+            "injected": false
+          },
+          {
+            "id": "z4",
+            "injected": true,
+            "top": "[epi#2 · 12-31 19:58 · 会话片段] 用户：下周同学聚会安排在周五晚上，地点还没定 ｜ 助手：好的，"
+          },
+          {
+            "id": "z5",
+            "injected": false
+          },
+          {
+            "id": "z6",
+            "injected": false
+          },
+          {
+            "id": "z7",
+            "injected": false
+          },
+          {
+            "id": "z8",
+            "injected": false
+          },
+          {
+            "id": "z9",
+            "injected": false
+          },
+          {
+            "id": "z10",
+            "injected": false
+          }
+        ]
+      },
+      "avgTokensInjected": 86.7,
+      "avgTokensPerCase": 62.6,
+      "avgLatencyMs": 1.2,
+      "byCategory": {
+        "explicit_session": {
+          "total": 5,
+          "hit": 5
+        },
+        "explicit_cross": {
+          "total": 6,
+          "hit": 6
+        },
+        "anaphora": {
+          "total": 5,
+          "hit": 5
+        },
+        "entity": {
+          "total": 4,
+          "hit": 4
+        },
+        "implicit": {
+          "total": 6,
+          "hit": 6
+        }
+      }
+    },
+    "criteria": "same golden cases; before=multi-source lexical path, after=single recall index path"
+  },
+  "locomo": {
+    "before": {
+      "samples": 10,
+      "qa": 1531,
+      "recallAt1": 12.5,
+      "recallAt5": 27,
+      "recallAt10": 34.4,
+      "mrr": 0.187,
+      "avgLatencyMs": 1.37
+    },
+    "after": {
+      "samples": 10,
+      "qa": 1531,
+      "recallAt1": 26.4,
+      "recallAt5": 47.6,
+      "recallAt10": 55.3,
+      "mrr": 0.352,
+      "avgLatencyMs": 1.82
+    },
+    "note": "LoCoMo10 category 1~4 with evidence; offline lexical only (no remote embedding); before=old full-scan lexical scanner, after=unified FTS5 index query"
+  }
+}

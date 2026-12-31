@@ -81,6 +81,8 @@ const TOOL_TO_CATEGORY: Record<string, ToolCategory> = {
   "shopping.order.place": "life",
   "shopping.order.track": "life",
   "shopping.order.cancel": "life",
+  // 快递单号查询/登记（shopping 复合工具的 parcel_track 分支）
+  "parcel.track": "life",
   // ride（复合：quote/book/status/cancel）
   "ride_hailing": "life",
   // bluetooth（复合：scan/paired/info/read/write/notify/pair/unpair/rfcomm/alias/aliases/forget/presets/run）
@@ -129,6 +131,8 @@ const HONEST_FAILURE_TOOLS = new Set<string>([
   "bluetooth",
   // 智能家居控制（2026-12-22，Home Assistant）：控制失败/verified=false 必须如实报，不能说成「已打开/已调到 26 度」
   "home",
+  // 快递单号查询/登记（2026-12-31）：查不到/需要手机号后四位时必须如实说，不能编物流节点或说成已查到
+  "parcel.track",
 ]);
 
 // ────────────────────────────────────────────────────────────
@@ -175,6 +179,9 @@ function inferSideEffect(toolName: string): ToolMetadata["sideEffect"] {
   // 智能家居复合工具（2026-12-22）：status/areas/entities/state/scenes 只读，control/run_scene/configure 有副作用；
   // 单入口无法按名区分，保守判 external，保证「已控制设备」的宣称背后确实执行过工具调用。
   if (toolName === "home") return "external";
+  // 快递单号查询/登记（2026-12-31）：会写入追踪列表并接入后台监测，按有副作用处理，
+  // 保证「已开始盯着」这类宣称背后确实执行过工具。
+  if (toolName === "parcel.track") return "external";
   if (/transfer|purchase|place|cancel|create|send|call|control|run_|open|automation|input|book|reminder|update|delete|write|profile|forget/.test(toolName)) {
     return "external";
   }

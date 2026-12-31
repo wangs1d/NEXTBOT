@@ -82,7 +82,11 @@ export class PictureKitRegistry {
   }
 
   /** 工具/skill 执行上下文的归属 actor（与 ToolRegistry 的 resolveActorId 同规则）。 */
-  forContext(context: { userId?: string | undefined; sessionId: string }): Promise<PicturePartition> {
+  forContext(context: {
+    actorId?: string | undefined;
+    userId?: string | undefined;
+    sessionId: string;
+  }): Promise<PicturePartition> {
     return this.forActor(resolveActorId(context));
   }
 

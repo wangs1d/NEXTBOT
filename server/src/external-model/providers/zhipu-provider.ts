@@ -106,7 +106,7 @@ export class ZhipuProvider extends AbstractChatProvider {
       variant: ctx.tools ? "chat-tools" : "chat",
       // 展示形式协议只属于聊天面：ephemeral 调用的 [RENDER_HINT] 无剥除层，直透屏幕。
       includeRenderProtocol:
-        ctx.streamOpts?.ephemeralTurn !== true && ctx.streamOpts?.chatLanePureChat !== true,
+        ctx.streamOpts?.ephemeralTurn !== true,
       sessionId: ctx.sessionId,
     });
     return { sysContent: promptPlan.fullSystemPrompt, promptPlan };

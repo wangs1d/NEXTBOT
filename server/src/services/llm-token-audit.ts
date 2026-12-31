@@ -31,8 +31,6 @@ export type LlmAuditStage =
   | "memory_llm_review"
   /** 记忆召回结果压缩（超阈值时） */
   | "recall_compress"
-  /** 对话滚动摘要 / recap 增强（历史被 trim 丢弃时） */
-  | "rolling_summary"
   /** 用户画像深度合成 */
   | "user_profile_aggregate"
   /** 用户画像每轮结构化抽取 */
@@ -154,6 +152,9 @@ export type LlmUsageAggregate = {
   apiCalls: number;
   apiInputTokens: number;
   apiOutputTokens: number;
+  /** 真实 prefix cache 命中 / 未命中 token 聚合（DeepSeek/Kimi/OpenAI usage 回传）。 */
+  apiCacheHitTokens: number;
+  apiCacheMissTokens: number;
 };
 
 /** 简短环境信息，便于区分不同部署实例 */
@@ -219,6 +220,8 @@ export function recordLlmUsage(rec: Omit<LlmUsageRecord, "t" | "inputTokens" | "
     apiCalls: 0,
     apiInputTokens: 0,
     apiOutputTokens: 0,
+    apiCacheHitTokens: typeof rec.promptCacheHitTokens === "number" ? rec.promptCacheHitTokens : 0,
+    apiCacheMissTokens: typeof rec.promptCacheMissTokens === "number" ? rec.promptCacheMissTokens : 0,
   };
   if (typeof rec.apiPromptTokens === "number" || typeof rec.apiCompletionTokens === "number") {
     aggregate.apiCalls = 1;
@@ -237,6 +240,8 @@ export function recordLlmUsage(rec: Omit<LlmUsageRecord, "t" | "inputTokens" | "
     prev.apiCalls += aggregate.apiCalls;
     prev.apiInputTokens += aggregate.apiInputTokens;
     prev.apiOutputTokens += aggregate.apiOutputTokens;
+    prev.apiCacheHitTokens += aggregate.apiCacheHitTokens;
+    prev.apiCacheMissTokens += aggregate.apiCacheMissTokens;
   } else {
     AGG_BUCKETS.set(key, aggregate);
   }
@@ -426,6 +431,9 @@ export function getLlmUsageSummary(): Array<{
   apiCalls: number;
   apiInputTokens: number;
   apiOutputTokens: number;
+  apiCacheHitTokens: number;
+  apiCacheMissTokens: number;
+  cacheHitRatePct: number | null;
 }> {
   const rows = [...AGG_BUCKETS.entries()].map(([stage, agg]) => ({
     stage,
@@ -437,6 +445,12 @@ export function getLlmUsageSummary(): Array<{
     apiCalls: agg.apiCalls ?? 0,
     apiInputTokens: agg.apiInputTokens ?? 0,
     apiOutputTokens: agg.apiOutputTokens ?? 0,
+    apiCacheHitTokens: agg.apiCacheHitTokens ?? 0,
+    apiCacheMissTokens: agg.apiCacheMissTokens ?? 0,
+    cacheHitRatePct:
+      (agg.apiCacheHitTokens ?? 0) + (agg.apiCacheMissTokens ?? 0) > 0
+        ? Math.round(((agg.apiCacheHitTokens ?? 0) / ((agg.apiCacheHitTokens ?? 0) + (agg.apiCacheMissTokens ?? 0))) * 1000) / 10
+        : null,
   }));
   const grand = rows.reduce((s, r) => s + r.totalTokens, 0);
   for (const r of rows) {
@@ -470,6 +484,8 @@ export function getLlmUsageSummaryFromDisk(): Array<{ stage: string; calls: numb
           apiCalls: hasApiUsage ? 1 : 0,
           apiInputTokens: rec.apiPromptTokens ?? 0,
           apiOutputTokens: rec.apiCompletionTokens ?? 0,
+          apiCacheHitTokens: rec.promptCacheHitTokens ?? 0,
+          apiCacheMissTokens: rec.promptCacheMissTokens ?? 0,
         };
         if (agg) {
           agg.calls += add.calls;

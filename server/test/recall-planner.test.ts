@@ -28,7 +28,7 @@ test("Recall Planner：记忆指令启用核心通道并分配预算", () => {
   assert.ok(plan.channels.includes("profile"));
   assert.equal(plan.candidateK.agentic, 8);
   assert.equal(plan.finalN, 6);
-  assert.equal(plan.budgetChars, 1200);
+  assert.equal(plan.budgetChars, 16000); // 2026-12-31 撤 1400 硬截断，预算改为防失控安全网
   assert.equal(plan.conflictPolicy, "authority_then_recency");
 });
 

@@ -273,6 +273,44 @@ void main() {
     expect(find.text("航班值机提醒"), findsOneWidget);
   });
 
+  testWidgets("聊天查过的单号（已签收，未进台账）也在快递/物流大类卡体现，点开进物流页", (WidgetTester tester) async {
+    final int now = DateTime.now().millisecondsSinceEpoch;
+    final Map<String, dynamic> body = _emptyBody();
+    (body["parcels"] as Map<String, dynamic>)["tracked"] = <Map<String, dynamic>>[
+      <String, dynamic>{
+        "trackingNo": "JDVD11464010330",
+        "displayNo": "JDVD11464010330",
+        "carrierCode": "jd",
+        "carrierName": "京东物流",
+        "status": "delivered",
+        "statusLabel": "已签收",
+        "statusChangedAt": DateTime.fromMillisecondsSinceEpoch(now - 3600000).toIso8601String(),
+        "pickedUp": false,
+        "latestText": "您的快件已签收",
+        "latestAt": DateTime.fromMillisecondsSinceEpoch(now - 3600000).toIso8601String(),
+        "timeline": <Map<String, dynamic>>[
+          <String, dynamic>{
+            "at": DateTime.fromMillisecondsSinceEpoch(now - 3600000).toIso8601String(),
+            "text": "您的快件已签收",
+          },
+        ],
+        "badge": <String, dynamic>{"short": "京东", "color": "#E1251B"},
+      },
+    ];
+    await _pumpDynamics(tester, body);
+
+    // 大类卡不再显示「暂无快递动态」，而是按追踪器里的终态给出摘要
+    expect(find.text("暂无快递动态"), findsNothing);
+    expect(find.text("1 件已签收"), findsOneWidget);
+    expect(find.text("京东物流 · 已签收 · 点开看物流详情"), findsOneWidget);
+
+    // 点进去就是「快递/物流」全页，能直接看到这张已签收运单卡
+    await tester.tap(find.text("1 件已签收"));
+    await tester.pumpAndSettle();
+    expect(find.text("京东物流"), findsWidgets);
+    expect(find.text("查看物流"), findsWidgets);
+  });
+
   testWidgets("空数据：顶部提示 + 各卡空态，不出现价格监控", (WidgetTester tester) async {
     await _pumpDynamics(tester, _emptyBody());
     expect(find.text("暂时没有新动态 · 有变化会出现在这里"), findsOneWidget);

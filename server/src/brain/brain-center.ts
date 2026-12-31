@@ -271,7 +271,12 @@ export class BrainCenter {
     }
   }
 
-  /** 记忆召回：只查统一事实主库（memory-primary）统一召回内核 */
+  /**
+   * 记忆召回（brain.recall 工具）：
+   * 2026-12-31 统一召回权威源：经 unified-recall（scene=tool）取回，内部走
+   * 主库语义内核（BM25+多视图向量+图谱多跳+精排）并统一门控/排序；本方法只做
+   * 领域过滤与返回结构映射，不再自行检索/拼接。
+   */
   async recall(
     actorId: string,
     query: string,
@@ -282,23 +287,22 @@ export class BrainCenter {
     const domain = opts?.domain ?? "semantic";
     const items: MemoryRecallItem[] = [];
     try {
-      const { getMemoryComponents } = await import("../agentic-memory/index.js");
       const { factText } = await import("../memory-primary/service.js");
-      const { getMemoryRecallKernel } = await import("../memory-primary/recall-kernel.js");
-      const primary = getMemoryComponents().primary;
-      if (primary && query.trim()) {
-        const result = await getMemoryRecallKernel(primary).recall({
+      const { unifiedRecall } = await import("../agent/unified-recall.js");
+      if (query.trim()) {
+        const result = await unifiedRecall({
           actorId,
           query,
           scene: "tool",
+          scope: "primary",
           limit: Math.max(limit, 8),
         });
         for (const hit of result.hits) {
-          if (hit.kind === "episode" && hit.episode) {
+          if (hit.source === "episode" && hit.episode) {
             if (opts?.domain && !(["episodic", "narrative"] as MemoryDomainKind[]).includes(opts.domain)) continue;
             const e = hit.episode;
             items.push({
-              content: hit.text,
+              content: hit.text || e.summary,
               domain: "episodic" as MemoryDomainKind,
               source: "memory_primary",
               sourceRole: "user",
@@ -323,7 +327,7 @@ export class BrainCenter {
             });
             continue;
           }
-          if (hit.reason === "graph_multihop") {
+          if (hit.reason === "graph_multihop" || hit.source === "fact" || hit.source === "episode") {
             if (opts?.domain && !(["semantic", "relationship"] as MemoryDomainKind[]).includes(opts.domain)) continue;
             items.push({
               content: hit.text,
@@ -332,13 +336,13 @@ export class BrainCenter {
               sourceRole: "user",
               importance: "high",
               score: hit.relevance,
-              timestamp: hit.updatedAt ?? recalledAt,
+              timestamp: recalledAt,
             });
           }
         }
       }
     } catch (err) {
-      console.log(`[BrainCenter] recall 主库召回失败: ${err}`);
+      console.log(`[BrainCenter] recall 统一召回失败: ${err}`);
     }
     return { actorId, query, items: items.slice(0, limit), domain, mode: "cross_domain", recalledAt };
   }

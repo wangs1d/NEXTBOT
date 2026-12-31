@@ -2,13 +2,10 @@ import { getMemoryComponents } from "../agentic-memory/index.js";
 import { contentRevision } from "../agentic-memory/claim-metadata.js";
 import { embedTexts, embeddingEndpointIdentity } from "../services/openai-embedding-client.js";
 import { rerankTexts } from "../agentic-memory/reranker.js";
-import { deriveMemoryNeeds, profileFieldMatchesNeed, sensitiveMemoryAllowed } from "../agent/memory-needs.js";
 import type { StructuredFact, StructuredFactStore } from "../agentic-memory/structured-fact-store.js";
-import { factCandidate, understandingCandidate, type MemoryContextCandidate } from "../agent/memory-context-candidate.js";
-import { recallResultToPromptCandidates } from "../agent/primary-memory-candidates.js";
-import { getMemoryRecallKernel } from "../memory-primary/recall-kernel.js";
-import { readProfileMeta, profileFilesRevision, parseProfileLines } from "./profile-lines-meta.js";
-import { UserProfileStore } from "../services/user-personalization/user-profile-store.js";
+import type { MemoryContextCandidate } from "../agent/memory-context-candidate.js";
+import { deriveMemoryNeeds, profileFieldMatchesNeed } from "../agent/memory-needs.js";
+import { profileFilesRevision } from "./profile-lines-meta.js";
 import { peekMemorySuppressionStore } from "../agentic-memory/memory-suppression.js";
 
 export interface ProfileRecallPacket {
@@ -21,12 +18,8 @@ export interface ProfileRecallPacket {
   at: number;
   candidates: MemoryContextCandidate[];
 }
-const packets = new Map<string, ProfileRecallPacket>();
 const vectors = new Map<string, number[]>();
-const inFlight = new Map<string, Promise<ProfileRecallPacket | undefined>>();
 const TTL = 30_000;
-// Packets are scoped to both canonical data and the active vector space.
-const MAX_PACKETS = 128;
 const MAX_VECTORS = 2048;
 
 /** Preserve field/time pairing per need, including mixed as-of/current questions. */
@@ -148,84 +141,10 @@ export function admitProfileCandidate(actorId: string, candidate: MemoryContextC
   return !soft || !!candidate.explicit;
 }
 
-/** A packet travels with its request; caches never act as an actor-wide mutable mailbox. */
-export async function prefetchProfileContext(actorId: string, query: string, sessionId = ""): Promise<ProfileRecallPacket | undefined> {
-  try {
-    const components = getMemoryComponents();
-    const primary = components.primary;
-    if (!query.trim()) return undefined;
-    // 主库是唯一召回权威：任何非空 query 都直接走动态 BM25+向量内核，不再用关键词闸门先判“值不值得召回”。
-    // 仅当主库未装配（降级/旧测试）才保留旧画像兜底及其领域预判。
-    let legacyNeeds: ReturnType<typeof deriveMemoryNeeds> | undefined;
-    if (!primary) {
-      legacyNeeds = deriveMemoryNeeds(query);
-      const legacyDomain = /朋友|同事|老板|妻子|丈夫|老婆|老公|宠物|以前|之前|去年|上个月|\d{4}年|\d{1,2}月|friend|works at|colleague|when did|where did/i.test(query);
-      if (!legacyNeeds.personalized && !legacyDomain) return undefined;
-    }
-    const revision = combinedProfileRecallRevision(actorId);
-    // 主库启用后不再读旧侧车文件/旧 factStore/understandingStore；meta 只用于旧链路缓存 key。
-    const meta = primary ? [] : await readProfileMeta(actorId);
-    const model = profileEmbeddingRevision();
-    const key = contentRevision([actorId, sessionId, query.trim(), revision, model, meta]);
-    const cached = packets.get(key);
-    if (cached && Date.now() - cached.at < TTL) return cached;
-    if (inFlight.has(key)) return await inFlight.get(key);
-    if (inFlight.size >= 32) return undefined;
-    const work = (async () => {
-      let candidates: MemoryContextCandidate[] = [];
-      if (primary) {
-        // 单一召回通路：主库有数据时，画像/长期记忆全部来自统一召回内核，不再构建/合并旧 legacy 池。
-        const result = await getMemoryRecallKernel(primary).recall({ actorId, query, scene: "prompt", limit: 10 });
-        candidates = recallResultToPromptCandidates(primary, actorId, result)
-          .filter((item) => admitProfileCandidate(actorId, item))
-          .slice()
-          .sort((a, b) => Number(!!b.required) - Number(!!a.required) || Number(!!b.explicit) - Number(!!a.explicit) || b.relevance - a.relevance)
-          .slice(0, 10);
-      } else {
-        // 迁移期/测试无主库时的旧链路兜底。
-        const store = components.factStore;
-        const lexical = new Set(store?.matchFactsInText(actorId, query).map((fact) => fact.field) ?? []);
-        const pool: MemoryContextCandidate[] = [];
-        for (const fact of profileFactsForQuery(store, actorId, query)) {
-          if (!sensitiveMemoryAllowed(fact.category, fact.field, query)) continue;
-          const candidate = factCandidate(fact, 0, "candidate", lexical.has(fact.field));
-          if (fact.field === "称呼" && fact.temporal === "current") { candidate.required = true; candidate.relevance = 1; }
-          pool.push(candidate);
-        }
-        for (const note of components.understandingStore?.getActiveUnderstandings(actorId) ?? []) {
-          if (!sensitiveMemoryAllowed("", `${note.topic} ${note.note}`, query)) continue;
-          pool.push(understandingCandidate(note, 0, "candidate", query.includes(note.topic)));
-        }
-        for (const line of meta) {
-          if (line.section === "基本信息" || !line.metadata || line.metadata.verification !== "grounded") continue;
-          if (!sensitiveMemoryAllowed("", line.line, query)) continue;
-          pool.push({ id: `profile:${contentRevision([line.section, line.line])}`, source: "profile", section: "state", text: line.line,
-            relevance: 0, reason: "candidate", metadata: line.metadata, updatedAt: line.lastConfirmedAt });
-        }
-        // A stale sidecar after a failed paired write must never resurrect a deleted line.
-        const actualLines = new Set(parseProfileLines(await new UserProfileStore().read(actorId)).map((line) => contentRevision([line.section, line.line])));
-        const admittedLegacy = pool.filter((item) => admitProfileCandidate(actorId, item) && (item.source !== "profile" || actualLines.has(item.id.slice("profile:".length))));
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        candidates = await Promise.race([
-          rankProfileCandidates(admittedLegacy, query, { model }),
-          new Promise<MemoryContextCandidate[]>((resolve) => { timer = setTimeout(() => resolve(admittedLegacy.filter((item) => item.required || item.explicit)), 1200); }),
-        ]).finally(() => { if (timer) clearTimeout(timer); });
-      }
-      // Do not publish a packet computed across a concurrent canonical write/forget.
-      if (revision !== combinedProfileRecallRevision(actorId) || model !== profileEmbeddingRevision()) return undefined;
-      const packet = { key, actorId, sessionId, query: query.trim(), revision, model, at: Date.now(), candidates };
-      boundedSet(packets, key, packet, MAX_PACKETS);
-      return packet;
-    })();
-    inFlight.set(key, work);
-    try { return await work; } finally { inFlight.delete(key); }
-  } catch { return undefined; }
-}
-
 export function validProfileRecallPacket(packet: ProfileRecallPacket | undefined, actorId: string, query: string, sessionId = ""): boolean {
   return !!packet && packet.actorId === actorId && packet.sessionId === sessionId && packet.query === query.trim() &&
     Date.now() - packet.at >= 0 && Date.now() - packet.at < TTL && packet.revision === combinedProfileRecallRevision(actorId) &&
     packet.model === profileEmbeddingRevision();
 }
 
-export function resetProfileContextRecallForTest(): void { packets.clear(); vectors.clear(); inFlight.clear(); }
+export function resetProfileContextRecallForTest(): void { vectors.clear(); }

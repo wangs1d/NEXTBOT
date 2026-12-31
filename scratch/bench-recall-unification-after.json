@@ -1,0 +1,118 @@
+{
+  "before": {
+    "anaphoraRecall": {
+      "total": 3,
+      "hit": 0,
+      "detail": [
+        "前面说的那个方案再确认一下 → window_resolved(短路)",
+        "刚才那个方案是什么来着 → window_resolved(短路)",
+        "那个方案再发我一下 → window_resolved(短路)"
+      ]
+    },
+    "crossSessionRecall": {
+      "total": 3,
+      "hit": 0,
+      "detail": [
+        "还记得上次那家酒店叫什么吗 → miss(undefined)",
+        "上次说的上海那家酒店是哪家来着，我忘了 → miss(undefined)",
+        "之前订的和平饭店叫什么来着 → miss(undefined)"
+      ]
+    },
+    "recallRenderChannels": 4,
+    "recallBudgetCharsTotal": "1200 字(编译记忆) + 约 600 token(独立召回证据 ≈ 660 汉字) ≈ 1860",
+    "crossSourceDuplicateRendered": 2,
+    "implicitAutoRecall": {
+      "total": 4,
+      "hit": 0,
+      "detail": [
+        "这周末想放松一下，有什么建议 → 无路径(不召回)",
+        "我想出去走走 → 无路径(不召回)",
+        "周末去哪儿玩比较好 → 无路径(不召回)",
+        "周五晚上有啥安排来着 → 无路径(不召回)"
+      ]
+    },
+    "implicitNoiseInjection": {
+      "total": 7,
+      "hit": 0,
+      "detail": []
+    },
+    "toolEpisodicTop1": {
+      "hit": 1,
+      "noiseInTop3": 2
+    },
+    "toolHistoryRecall": {
+      "hits": 2,
+      "total": 3,
+      "detail": [
+        "还记得上次那家酒店叫什么吗 → before:miss",
+        "上次说的上海那家酒店是哪家来着，我忘了 → before:hit",
+        "之前订的和平饭店叫什么来着 → before:hit"
+      ]
+    }
+  },
+  "after": {
+    "anaphoraRecall": {
+      "total": 3,
+      "hit": 3,
+      "detail": [
+        "前面说的那个方案再确认一下 → hit",
+        "刚才那个方案是什么来着 → hit",
+        "那个方案再发我一下 → hit"
+      ]
+    },
+    "crossSessionRecall": {
+      "total": 3,
+      "hit": 3,
+      "detail": [
+        "还记得上次那家酒店叫什么吗 → hit(跨会话)",
+        "上次说的上海那家酒店是哪家来着，我忘了 → hit(跨会话)",
+        "之前订的和平饭店叫什么来着 → hit(跨会话)"
+      ]
+    },
+    "recallRenderChannels": 1,
+    "presentHeaders": [
+      "【回忆证据】"
+    ],
+    "recallBudgetCharsTotal": "1400（单一共享预算）",
+    "compilers": 1,
+    "crossSourceDuplicateRendered": 1,
+    "crossSourceDuplicatesBlocked": 1,
+    "recallLines": 5,
+    "implicitAutoRecall": {
+      "total": 4,
+      "hit": 3,
+      "detail": [
+        "这周末想放松一下，有什么建议 → hit(0.66)",
+        "我想出去走走 → hit(0.85)",
+        "周末去哪儿玩比较好 → hit(0.70)",
+        "周五晚上有啥安排来着 → miss(implicit)"
+      ]
+    },
+    "implicitNoiseInjection": {
+      "total": 7,
+      "hit": 0,
+      "detail": [
+        "你帮我写个周报吧 → 空",
+        "今天天气真好 → 空",
+        "推荐点好吃的 → 空",
+        "今天吃什么 → 空",
+        "帮我看看这个 bug 怎么修 → 空",
+        "我想买一台新手机 → 空",
+        "下周五我要开会 → 空"
+      ]
+    },
+    "toolEpisodicTop1": {
+      "hit": 1,
+      "noiseInTop3": 0
+    },
+    "toolHistoryRecall": {
+      "hits": 3,
+      "total": 3,
+      "detail": [
+        "还记得上次那家酒店叫什么吗 → before:miss after:hit",
+        "上次说的上海那家酒店是哪家来着，我忘了 → before:hit after:hit",
+        "之前订的和平饭店叫什么来着 → before:hit after:hit"
+      ]
+    }
+  }
+}

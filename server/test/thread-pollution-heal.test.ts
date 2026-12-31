@@ -33,9 +33,6 @@ import { ScheduleIntentService } from "../src/services/schedule-intent-service.j
 import type { ExternalChatProvider } from "../src/external-model/types.js";
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
 
-// B10 等裁剪锚点回归针对旧的「滑动窗口 + 增量摘要」窗口（CHAT_CONTEXT_MODE=recap）。
-process.env.CHAT_CONTEXT_MODE = "recap";
-
 const INTERNAL_PROMPT = [
   "你是提醒文案助手。用户让助手到点提醒自己做一件事，下面是用户原句。",
   "请把它转写成到点时展示的两条文案，用助手（agent）主动提醒用户的口吻：",
@@ -252,7 +249,7 @@ test("B9 模型可见视图折叠相邻同文脏数据，且不修改源线程/�
 test("B10 长线程 trim 缩短数组：旧 turnStartLen 锚点会越界（根因回归）", () => {
   const store = new ChatThreadStore(null);
   const msgs: ChatCompletionMessageParam[] = [{ role: "system", content: "s" }];
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; i < 20; i++) {
     msgs.push(user(`旧问${i}`, `2026-12-29T02:${String(i).padStart(2, "0")}:00.000Z`));
     msgs.push(assistant(`旧答${i}`));
   }

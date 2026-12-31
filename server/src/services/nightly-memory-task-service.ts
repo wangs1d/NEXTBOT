@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { getDataDir } from "../config/data-dir.js";
 import { backgroundRuntime } from "./background-scheduler.js";
 import { decideMemoryAdmission } from "../memory-hub/admission.js";
@@ -30,7 +31,6 @@ import { getHeapStatistics } from "node:v8";
 
 import { writeJsonAtomic } from "../storage/atomic-json.js";
 import { isEvalActorId } from "../agentic-memory/eval-actor-purge.js";
-import { maybeRunSoulReflection } from "../agent/soul-store.js";
 import { auditChatCompletion } from "./llm-token-audit.js";
 import {
   getDefaultProfileConsolidator,
@@ -69,6 +69,8 @@ export type NightlySleepAgentReport = {
     rejectedOps: number;
     duplicates: number;
     themes: number;
+    /** 认不出规范槽位、降级为情景记忆（不写画像/长期事实）的长尾条数 */
+    episodicDemoted?: number;
   };
   /** 编译账本差异：已应用 / 幂等跳过 / 重放整段 */
   compile?: {
@@ -1083,7 +1085,6 @@ export class NightlyMemoryTaskService {
     // 无 LLM 时退化为 journal fact/prefer/commit 标签行的确定性落库（M1-④）。
     await this.extractFactsFromJournals(ids);
     await this.consolidateUserProfiles(ids);
-    await this.runSoulReflectionIfDue(ids);
     // 顺序修复（M1-②）：摘要巩固读 journal 必须在 journal 删除之前。
     await this.consolidateSummaries(ids);
     await this.consolidateDailyJournals(ids);
@@ -1137,31 +1138,7 @@ export class NightlyMemoryTaskService {
   /** memory_summary 已下线：夜间不再维护该槽，当前状态由读侧编译器从权威库重建。 */
   private async consolidateSummaries(_actorIds?: string[]): Promise<void> {}
 
-  /**
-   * 灵魂周级反思：复用夜间事实提炼阶段拼好的精简流水（零额外读盘）。
-   * 周级门禁在 soul-store 内部（changelog 最近一条 ≥7 天才调 LLM），
-   * 每周最多一次；LLM 缺失/失败静默跳过，绝不影响后续固化阶段。
-   */
-  private async runSoulReflectionIfDue(actorIds?: string[]): Promise<void> {
-    const journal = getDailyJournalService();
-    if (!journal) return;
-    try {
-      for (const actorId of actorIds ?? this.getAllActorIds()) {
-        const built = await this.buildNightlyTranscript(journal, actorId);
-        if (!built) continue;
-        const soul = await maybeRunSoulReflection({ actorId, transcript: built.transcript });
-        if (soul.applied) {
-          console.log(`[NightlyMemory] Soul reflection applied (${soul.reason})`);
-        }
-        // M1-⑥：原 return 让多 actor 时只处理第一个；改为继续遍历（soul-store
-        // 自带 7 天门禁，后续 actor 不会产生额外 LLM 调用）。
-      }
-    } catch (err) {
-      console.error("[NightlyMemory] Soul reflection failed:", err);
-    }
-  }
-
-  /** 从未固化 journal 行拼装精简流水（夜间事实提炼 / 灵魂反思共用） */
+  /** 从未固化 journal 行拼装精简流水（夜间事实提炼用） */
   private async buildNightlyTranscript(
     journal: NonNullable<ReturnType<typeof getDailyJournalService>>,
     actorId: string,
@@ -1185,6 +1162,17 @@ export class NightlyMemoryTaskService {
         if (!roleMatch) continue;
         const role = roleMatch[2]!;
         const content = roleMatch[3]!.slice(0, 300);
+        // 助手回应（A 行）作为语境进 transcript（2026-12-31 根源修复）：夜间巩固此前只读
+        // 用户单句，没有助手回应就分不清请求/扮演/玩笑与自述，把「用老婆的语气跟我说话」
+        // 这类话写成长期事实。A 行只作语境：不过固化、也不能当证据
+        // （extractNightlyOps 的 evidenceEligibleLine 只认 U/fact/prefer）。
+        if (role === "A") {
+          const said = content.replace(/\s+/g, " ").trim();
+          if (said.length >= 6 && !isNoiseLogLine(role, said)) {
+            transcriptLines.push(`[${dateKey} ${m[1]} A] ${said.slice(0, 240)}`);
+          }
+          continue;
+        }
         // 夜间事实提炼的原料同样过固化过滤：否则 LLM 会把助手发言
         // 提炼成"用户事实"（实测 ledger 42% 助手自述的另一条来源）。
         if (!shouldSolidifyJournalLine(role, content).solidify) continue;
@@ -1727,6 +1715,7 @@ export class NightlyMemoryTaskService {
       rejectedOps: 0,
       duplicates: 0,
       themes: 0,
+      episodicDemoted: 0,
     };
     this.lastExtractionMetrics = metrics;
     const ledger = this.compileLedger();
@@ -1802,7 +1791,7 @@ export class NightlyMemoryTaskService {
           continue;
         }
 
-        const { canonical, commitments, duplicated } = await this.applyNightlyFacts(
+        const { canonical, commitments, duplicated, episodic } = await this.applyNightlyFacts(
           actorId,
           unique,
           day,
@@ -1814,10 +1803,11 @@ export class NightlyMemoryTaskService {
         metrics.factsApplied += canonical;
         metrics.commitmentsRouted += commitments;
         metrics.duplicates += duplicated;
-        compile.appliedOps += canonical + commitments;
+        metrics.episodicDemoted = (metrics.episodicDemoted ?? 0) + episodic;
+        compile.appliedOps += canonical + commitments + episodic;
         compile.duplicatedOps += duplicated;
         ledger.finishRun(run.runId, {
-          applied: canonical + commitments,
+          applied: canonical + commitments + episodic,
           duplicated,
         });
         ledger.advanceWatermark(actorId, day);
@@ -1845,11 +1835,12 @@ export class NightlyMemoryTaskService {
     facts: NightlyExtractedFact[],
     day: string,
     ledger: MemoryCompileLedger,
-  ): Promise<{ canonical: number; commitments: number; profileRouted: number; duplicated: number }> {
+  ): Promise<{ canonical: number; commitments: number; profileRouted: number; duplicated: number; episodic: number }> {
     let canonical = 0;
     let commitments = 0;
     let profileRouted = 0;
     let duplicated = 0;
+    let episodic = 0;
     for (const fact of facts) {
       const text = fact.text.trim().slice(0, 200);
       if (!text) continue;
@@ -1893,41 +1884,47 @@ export class NightlyMemoryTaskService {
           duplicated += 1;
           continue;
         }
-        let tailWritten = false;
         const { getMemoryComponents } = await import("../agentic-memory/index.js");
         const primary = getMemoryComponents().primary;
         if (primary) {
-          const { getMemoryWriteGateway } = await import("../memory-primary/write-gateway.js");
-          const res = getMemoryWriteGateway(primary).writeFact(actorId, {
-            entity: "user",
-            predicate: extractFactSubject(fact.kind, text),
-            value: text,
-            temporal: "current",
-            confidence: 0.55,
-            epistemic: "inferred",
-            sourceRef: "nightly-extract",
-            metadata: { source: "nightly-extract", tailKind: fact.kind },
-          });
-          tailWritten = res.ok;
+          // 记忆板块分源（2026-12-31）：认不出规范槽位的夜间条目不再写成
+          // 「自由谓词画像事实」（旧行为会把「雪景特别漂亮位于大山里」之类的小事
+          // 永久固化）。降级为情景记忆：可被召回、默认 14 天过期，不冒充长期设定。
+          const epKey = [actorId, day, normalized].join("\u0001");
+          const epId = `ep:nightly:${createHash("sha1").update(epKey).digest("hex").slice(0, 32)}`;
+          try {
+            primary.addEpisode(actorId, {
+              episodeId: epId,
+              summary: text.slice(0, 240),
+              occurredAt: `${day}T12:00:00.000Z`,
+              topics: [fact.kind],
+              salience: 0.4,
+              permanent: false,
+              metadata: { board: "episodic", source: "nightly-extract", tailKind: fact.kind },
+            });
+            episodic += 1;
+          } catch (err) {
+            console.warn(`[NightlyMemory] 长尾降级情景写入失败 actor=${actorId}:`, err);
+          }
         } else {
+          // 无主库的兼容路径（旧单元测试/旧结构化库）：仍写长尾事实，但仅限兼容环境。
           const structuredStore = await this.getStructuredFactStore();
-          tailWritten = structuredStore
-            ? structuredStore.applyFact(
-                {
-                  actorId,
-                  field: extractFactSubject(fact.kind, text),
-                  value: text,
-                  confidence: 0.7,
-                  sourceRef: "nightly-extract",
-                  category: tailCategoryFor(fact.kind),
-                },
-                "NightlyMemoryTaskService",
-              ) !== null
-            : false;
-
+          if (structuredStore) {
+            structuredStore.applyFact(
+              {
+                actorId,
+                field: extractFactSubject(fact.kind, text),
+                value: text,
+                confidence: 0.7,
+                sourceRef: "nightly-extract",
+                category: tailCategoryFor(fact.kind),
+              },
+              "NightlyMemoryTaskService",
+            );
+            canonical += 1;
+          }
         }
         ledger.markOp(tailOp);
-        canonical += 1;
       } else {
         // 承诺/待办（时效性内容）：权威源是 commitments 表（状态机 + 截止时间）。
         // 白天 writeDecided 已把承诺写入 commitments 表，这里只统计数量，
@@ -1953,12 +1950,13 @@ export class NightlyMemoryTaskService {
       console.log(
         `[NightlyMemory] 事实提炼: actor=${actorId} 主库 ${canonical} 条` +
           (profileRouted > 0 ? `（其中档案字段 ${profileRouted} 条走权威库）` : "") +
+          (episodic > 0 ? `；长尾降级情景 ${episodic} 条` : "") +
           `；承诺 ${commitments} 条归 commitments（不入长期记忆）`,
       );
     } else if (commitments > 0) {
       console.log(`[NightlyMemory] 事实提炼: actor=${actorId} 承诺 ${commitments} 条归 commitments`);
     }
-    return { canonical, commitments, profileRouted, duplicated };
+    return { canonical, commitments, profileRouted, duplicated, episodic };
   }
 
   /**
@@ -2053,7 +2051,11 @@ export class NightlyMemoryTaskService {
         "习惯纪律：单日/单次观察到的行为不得写成 preference 或带「习惯/总是/每天」字样的 fact；" +
         "设提醒/定闹钟≠事件已发生：「用户定了9点闹钟」不能推出「用户9点起床」，更不能推出作息习惯；" +
         "一次性事务（比价、下单、当次安排）不提取为 fact/preference。" +
+        "范围纪律：facts 只收能归入标准档案字段（field+value）或明确的长期偏好/习惯；" +
+        "无法归入档案字段的叙述（当天的出行见闻、感冒等身体状态、对影视人物/财经话题的关注、情绪波动、带「可能/好像」的猜测）一律不要输出；" +
+        "preference/fact 的 text 必须是长期结论（≤40 字），禁止把一次小事放大成长期设定。" +
         "归属铁律：日志行 [日期 时间 A] 是助手发言、[日期 时间 U] 才是用户自述；助手话里的「你」指用户、「我」指助手。" +
+        "语境纪律：A 行只作语境，用来判断 U 行是认真自述、请求、玩笑还是角色扮演；请求/玩笑/扮演/转述里出现的角色与称谓（老婆/老公/表弟/哥哥…）不得写成用户事实或偏好，A 行不是证据。" +
         "「喊你X/叫你X/以后喊你X」是助手对用户的称呼（方向 Agent→用户），只能写成「用户希望被称作「X」」，" +
         "绝不能写成「用户把助手称作X」或「用户称呼助手为X」；只有 U/fact/prefer 行可作为用户事实的证据。" +
         "text 用第三人称中文短句（以「用户」开头或无主语短语），禁止以「我/我的」开头。" +

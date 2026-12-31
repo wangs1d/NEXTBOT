@@ -207,10 +207,8 @@ export class OpenAiOfficialProvider extends AbstractChatProvider {
       variant: ctx.tools ? "chat-tools" : "chat",
       // 展示形式协议只属于聊天面：ephemeral 工具调用（简报润色/摘要/改写等）
       // 不注入，否则模型声明的 [RENDER_HINT:xxx] 在无剥除层的下游直透用户屏幕。
-      // 纯闲聊轮（chatLanePureChat）同样不注入——闲聊轮不需要 hint/卡片，
-      // 更不该在聊天末尾挂 NEXT_UP 任务胶囊（协议禁令压不住，直接裁源头）。
       includeRenderProtocol:
-        ctx.streamOpts?.ephemeralTurn !== true && ctx.streamOpts?.chatLanePureChat !== true,
+        ctx.streamOpts?.ephemeralTurn !== true,
       sessionId: ctx.sessionId,
     });
 

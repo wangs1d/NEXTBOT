@@ -1,0 +1,11 @@
+{"t":8,"type":"connected","url":"ws://127.0.0.1:3100/ws"}
+{"t":16,"type":"agent.location_tracking_config","payload":{"mode":"continuous","intervalSec":300}}
+{"t":17,"type":"agent.geofence_sync","payload":{"fences":[],"syncedAt":"2026-12-31T13:40:35.504Z"}}
+{"t":825,"type":"send","text":"我下周要去杭州出差，帮我盯着高铁票，开售了就提醒我买"}
+{"t":854,"type":"agent.embodiment.patch","payload":{"sessionId":"probe-butler-b1","mood":"listening","energy":0.65,"caption":"正在聆听…","source":"user_message"}}
+{"t":855,"type":"chat.message_received","payload":{"sessionId":"probe-butler-b1","messageId":"probe-1798724436315","receivedAt":1798724436343,"order":1798724436322}}
+{"t":859,"type":"chat.turn_started","payload":{"sessionId":"probe-butler-b1","traceId":"probe-1798724436315","threadId":"probe-butler-b1","t0":1798724436347}}
+{"t":861,"type":"chat.intent_detected","payload":{"sessionId":"probe-butler-b1","traceId":"probe-1798724436315","threadId":"probe-butler-b1","mode":"chat","reasons":["unified_turn"]}}
+{"t":897,"type":"agent.embodiment.patch","payload":{"sessionId":"probe-butler-b1","mood":"happy","energy":0.55,"caption":null,"source":"assistant_done"}}
+{"t":903,"type":"chat.assistant_speech","payload":{"sessionId":"probe-butler-b1","messageId":"assistant-probe-1798724436315","traceId":"probe-1798724436315","threadId":"probe-butler-b1","chunk":"","sequence":1,"phase":"stream","final":true,"finalText":"模型服务还没配置好，我现在没法正常回答。请到「设置 → 模型」里绑定一个可用的 API Key，配好之后就能聊了。","hasIncrements":false}}
+{"t":933,"type":"chat.assistant_done","payload":{"sessionId":"probe-butler-b1","finalText":"模型服务还没配置好，我现在没法正常回答。请到「设置 → 模型」里绑定一个可用的 API Key，配好之后就能聊了。","renderEnvelope":{"version":2,"blocks":[{"type":"text","text":"模型服务还没配置好，我现在没法正常回答。请到「设置 → 模型」里绑定一个可用的 API Key，配好之后就能聊了。"}],"meta":{"sceneId":"markdown","failures":[],"cardTypes":[],"forms":[],"blockTypes":["text"],"preSceneIds":[],"bodyRewritten":false,"v1Compatible":true}},"messageId":"assistant-probe-1798724436315","traceId":"probe-1798724436315","threadId":"probe-butler-b1","order":1798724436392,"progressPreview":true,"utterance":{"id":"probe-1798724436315","segments":1,"keptSegments":1,"collapse":false,"collapseReason":"none","bookkeepingOnly":false},"toolCalls":[]},"sawTool":[]}

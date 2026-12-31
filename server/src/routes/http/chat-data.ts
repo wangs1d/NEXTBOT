@@ -16,7 +16,6 @@ import {
 import { readUserMessageClientId } from "../../external-model/chat-thread-client-id.js";
 import { readMessageTimestampMeta } from "../../external-model/chat-thread-ts-meta.js";
 import { readThreadPresentation } from "../../external-model/chat-thread-presentation.js";
-import { isRecapEchoText } from "../../external-model/chat-thread-store.js";
 import { readActorTranscript, readActorTranscriptMarks, resolveAssistantHistoryTs } from "../../services/wal-transcript.js";
 import { getTurnWalService } from "../../services/turn-wal-service.js";
 import type { ExternalChatProvider } from "../../external-model/types.js";
@@ -246,9 +245,7 @@ function collectThreadStoreHistoryItems(threadKey: string): ThreadHistoryItem[] 
       msg.role === "assistant" && (presentation?.text ?? "").trim()
         ? (presentation?.text ?? "").trim()
         : threadText;
-    if (!text || text.startsWith("[session-recap]")) continue;
-    // recap 回显（无标签的摘要复述残体）不是对话气泡，不下发（2026-10-12）。
-    if (isRecapEchoText(text)) continue;
+    if (!text) continue;
     // P1 通道分离配套（2026-10-12 回归修复）：新消息的时刻在 metadata `__ts`，
     // 正文已无 [ts:] 帧——只解析正文会让 2026-10-11 之后的所有消息 ts=null，
     // 客户端漫游回填全部按「现在」落位，时间排序/去重全乱。

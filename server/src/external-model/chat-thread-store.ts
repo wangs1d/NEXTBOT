@@ -6,19 +6,10 @@ import { stripBubbleSplitMarkers } from "../agent/delivery-form.js";
 import { adoptLegacyMasterDelegateThread, adoptPrimaryThreadFromMasterThread } from "./chat-thread-adopt.js";
 import { masterChatSessionId } from "../agent/master-chat-session.js";
 import { markTurnScaffold } from "./turn-scaffold.js";
-import { AGENT_COMMITMENT_RE, KEY_PIN_INSTRUCTION_RE, MEMORY_EXPLICIT_RE } from "../agent/memory-signal.js";
+import { AGENT_COMMITMENT_RE, MEMORY_EXPLICIT_RE } from "../agent/memory-signal.js";
 import type { ChatThreadPersistence } from "./chat-thread-persist.js";
 import { getChatThreadPersistence } from "./chat-thread-persist.js";
 import type { ChatUserTurn } from "./types.js";
-import type { RecapSummarizer } from "../services/conversation-rolling-summarizer.js";
-import { mergeKeyPins, normalizeRecapSummaryResult } from "../services/conversation-rolling-summarizer.js";
-import {
-  annotateRecapLinesWithAge,
-  indexifyRecapForLlm,
-  formatRecapStamp,
-  layerRecapLinesByBudget,
-  migrateRecapContentLabels,
-} from "../services/conversation-rolling-summarizer.js";
 import { openAiUserContentFromTurn } from "./build-user-message-content.js";
 import {
   readMessageTimestampMeta,
@@ -44,6 +35,8 @@ import {
   sanitizeToolCallMessageChain,
 } from "./chat-thread-sanitize.js";
 import { stripLeadingTimestampFrames } from "../utils/timestamp-frame.js";
+import { recordContextTrace } from "../agent/context-trace.js";
+import { shortTermConfig } from "../agent/short-term-config.js";
 import {
   isInternalFrameText,
   stripInternalFrameMarkup,
@@ -150,135 +143,48 @@ function findUserMessagesByPlainText(
 }
 
 const DEFAULT_SMART_TRIM_CONFIG = {
-  maxMessages: parseInt(process.env.MAX_THREAD_MESSAGES ?? "24", 10),
-  maxTokens: parseInt(process.env.MAX_CONTEXT_TOKENS ?? "6000", 10),
+  maxMessages: 24,
+  maxTokens: 6000,
   preserveRecentTurns: 3,
 };
 
 /**
- * 短期上下文策略（2026-12-30 用户拍板）：
- * - "truncate"（默认）：按条数硬截断，只保留最近 maxMessages 条原文；超出即丢，
- *   不再跑 LLM 增量摘要、不再生成 [session-recap] / [unsummarized] / [关键钉]。
- *   滑出窗口的旧内容仍完整留在 turn WAL / daily journal / memory-primary，需要时由
- *   memory.recall_episodic / memory.recall_history / brain.recall 按需回忆。
- *   动机：增量摘要把模型自己反复说的同一件事再次写进摘要，每轮注入后模型又说一遍，
- *   形成自我放大的复读循环；直接截断从结构上切断这条回路，也省掉折叠时的摘要 LLM 调用。
- * - "recap"：旧的滑动窗口 + LLM 增量摘要（保留作回滚开关，CHAT_CONTEXT_MODE=recap）。
+ * 短期上下文策略（2026-12-30 用户拍板，2026-12-31 彻底移除增量摘要）：
+ * 按条数硬截断，只保留最近 maxMessages 条原文；滑出窗口的旧内容仍完整留在
+ * turn WAL / daily journal / memory-primary，需要时由 memory.recall_episodic /
+ * memory.recall_history / brain.recall 按需回忆。
  */
-function chatContextMode(): "truncate" | "recap" {
-  return process.env.CHAT_CONTEXT_MODE?.trim().toLowerCase() === "recap" ? "recap" : "truncate";
+
+/** 存量遗留的旧摘要消息前缀（仅用于清理，不再生成/注入）。 */
+const LEGACY_RECAP_PREFIX = "[session-recap]";
+const LEGACY_RECAP_TITLE = "Earlier conversation recap:";
+const LEGACY_RECAP_ECHO_SIGNATURE = "（本块为历史摘要";
+
+/** 识别存量线程里遗留的旧摘要/回显消息（只做数据净化，不是上下文机制）。 */
+function isLegacyRecapArtifact(msg: ChatCompletionMessageParam): boolean {
+  if (!msg || typeof msg.content !== "string") return false;
+  if (msg.role !== "assistant" && msg.role !== "system") return false;
+  const text = stripTimestampText(msg.content);
+  return (
+    text.startsWith(LEGACY_RECAP_PREFIX) ||
+    text.includes(LEGACY_RECAP_ECHO_SIGNATURE) ||
+    text.startsWith(LEGACY_RECAP_TITLE)
+  );
 }
 
-// ── 滑动窗口裁剪参数（2026-09-05，替代「今天+昨天全文」策略）──
-/** 原样保留的近期消息窗口（≈6 轮 user/assistant 配对）。 */
-const RECENT_WINDOW_MESSAGES = 12;
-/** 增量摘要批次：窗口外攒够一批才合并一次，摘要不随轮重写（保护 prefix cache）。 */
-const RECAP_BATCH_MESSAGES = 6;
-/** 摘要块整体 token 粗估（摘要区 30 行/2400 字符 + 关键钉区 10 行/1000 字符 + 待归纳区 24 行/2400 字符）。 */
-const RECAP_LINE_TOKEN_ESTIMATE = 55;
-
-function intEnv(raw: string | undefined, fallback: number): number {
-  if (!raw) return fallback;
-  const n = parseInt(raw, 10);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
+/** 原地/返回剔除遗留摘要消息（幂等；无遗留时原样返回）。 */
+function dropLegacyRecapMessages(msgs: ChatCompletionMessageParam[]): ChatCompletionMessageParam[] {
+  if (!msgs.some(isLegacyRecapArtifact)) return msgs;
+  return msgs.filter((m) => !isLegacyRecapArtifact(m));
 }
 
-// 条内压缩配置：对「非最近 N 轮」的超长 assistant 消息（LLM 已消费过的输出）做无损级压缩，
-// 让同一 token 预算保留更多轮次，减少整条 drop 进 recap（信息断层 + 额外一次 LLM 摘要调用）。
+// 条内压缩配置：对「非最近 N 轮」的超长 assistant 消息做无损级压缩，
+// 让同一 token 预算保留更多轮次，减少整条 drop 造成的信息断层。
 const CHAT_LONG_ASSISTANT_MAX_CHARS = parseInt(
   process.env.CHAT_LONG_ASSISTANT_MAX_CHARS ?? "800",
   10,
 );
 const CHAT_COMPRESS_PRESERVE_RECENT_TURNS = 2;
-
-const SESSION_RECAP_PREFIX = "[session-recap]";
-const SESSION_RECAP_TITLE = "Earlier conversation recap:";
-/**
- * 注入层时间锚提示行（2026-10-09）：只加进发往 LLM 的视图，不落盘。
- * 内容静态 → 字节稳定，不打断 prefix cache；配合逐行的 `（约N天前）` 标注，
- * 把「距今多久」显式交给模型，根治「把旧事当现事说」（「刚才你说好饿」事故家族）。
- */
-const RECAP_TIME_ANCHOR_HINT =
-  "（本块为历史摘要：行首是该事件发生的绝对时刻，紧随的括号是它距现在的时长；" +
-  "叙述时必须按括号判断「多久前」——距今超过 1 小时不得说「刚才/刚刚/现在」，" +
-  "跨天（昨天及更早）必须按日期叙述，拿不准就只陈述内容、不报时间。）";
-/** 待归纳区标记：其下为「已滑出窗口、尚未被 LLM 增量摘要吸收」的原文占位行（绝对时间标签）。 */
-const SESSION_UNSUMMARIZED_MARKER = "[unsummarized]";
-
-/**
- * recap 回显检测（2026-10-12 摘要直出事故根治）：
- *
- * 事故链路：模型把线程里的 recap 块（assistant 角色）当成「自己说过的话」整块复述出来
- * → 出口净化只剥掉了 `[session-recap]` 标签行、正文照发 → 复读正文**落库成普通
- * assistant 消息** → 下一轮模型看到「自己复述过」再复读 + /history 把它当聊天记录
- * 下发手机端 → 自我维持循环（实测 2026-10-12 23:05 起，气泡连续三轮回显摘要块）。
- *
- * 判据（对真实 recap 消息零误伤）：
- * - `（本块为历史摘要` 是 RECAP_TIME_ANCHOR_HINT 的开头，**只存在于发往 LLM 的视图**
- *   （buildRecapLlmViewContent 注入），存储层 recap 永远不含它 → 正文含它必是回显；
- * - `Earlier conversation recap:` 标题行虽然是真实 recap 的一部分，但真实 recap
- *   恒以 `[session-recap]` 标签开头；无标签却以标题开头的 assistant 正文必是
- *   「标签被出口剥掉后的回显残体」。
- */
-const RECAP_ECHO_VIEW_HINT_SIGNATURE = "（本块为历史摘要";
-
-export function isRecapEchoText(text: string): boolean {
-  if (!text) return false;
-  if (text.includes(RECAP_ECHO_VIEW_HINT_SIGNATURE)) return true;
-  const trimmed = text.trim();
-  if (!trimmed) return false;
-  return (
-    trimmed.startsWith(SESSION_RECAP_TITLE) && !trimmed.startsWith(SESSION_RECAP_PREFIX)
-  );
-}
-
-/** assistant 消息形态的 recap 回显（落库/恢复路径用）。真实 recap 消息不命中。 */
-function isRecapEchoMessage(msg: ChatCompletionMessageParam): boolean {
-  if (!msg || msg.role !== "assistant" || typeof msg.content !== "string") return false;
-  return isRecapEchoText(msg.content);
-}
-
-/** 从线程数组里原地剔除 recap 回显消息（afterTurnCompleted / 恢复路径共用）。 */
-function dropRecapEchoMessages(msgs: ChatCompletionMessageParam[]): boolean {
-  let changed = false;
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    if (isRecapEchoMessage(msgs[i])) {
-      console.log(
-        `[chat-thread-store] dropped recap echo assistant message (idx=${i}, len=${(msgs[i].content as string).length})`,
-      );
-      msgs.splice(i, 1);
-      changed = true;
-    }
-  }
-  return changed;
-}
-
-// ── 增量摘要预算（env 可调）：滑动窗口 + 增量摘要，不做「挤进固定 14 行」的折叠 ──
-/** LLM 滚动摘要区行数/字符预算（摘要器提示词使用同一预算，保证输出可完整落进线程）。 */
-const SESSION_SUMMARY_MAX_LINES = intEnv(process.env.SESSION_SUMMARY_MAX_LINES, 30);
-const SESSION_SUMMARY_MAX_CHARS = intEnv(process.env.SESSION_SUMMARY_MAX_CHARS, 2400);
-/**
- * 待归纳区（[unsummarized]）行数/字符预算：窗口溢出批次在 LLM 合并成功前的原文占位。
- * 超预算时淘汰最旧的行——这些行的全文仍在 turn WAL（全量 JSONL）与 daily journal，
- * 检索层（journalRecall）可兜底；正常情况下 LLM 摘要每批都会吸收清空该区。
- */
-const SESSION_PENDING_MAX_LINES = intEnv(process.env.SESSION_PENDING_MAX_LINES, 24);
-const SESSION_PENDING_MAX_CHARS = intEnv(process.env.SESSION_PENDING_MAX_CHARS, 2400);
-
-// ── 关键钉（key pins）预算（env 可调）：不可忘事实的逐字保留区 ──
-/**
- * 关键钉区标记行：渲染在摘要区之后、[unsummarized] 之前，混合式上下文的中间层
- * （[历史摘要] 全局脉络压缩 → [关键钉] 不可忘的事实 → 最近 K 轮原文 → 当前 Query）。
- * 钉行逐字保留：不参与摘要的时间分层裁剪/重排，增量合并只增不改（超预算才淘汰最旧）。
- */
-const SESSION_KEY_PINS_MARKER = "[关键钉]";
-const SESSION_KEY_PINS_HEADER = "[关键钉] 不可忘的事实（逐字保留，禁止改写或遗忘）：";
-const SESSION_KEY_PINS_MAX_LINES = intEnv(process.env.SESSION_KEY_PINS_MAX_LINES, 10);
-const SESSION_KEY_PINS_MAX_CHARS = intEnv(process.env.SESSION_KEY_PINS_MAX_CHARS, 1000);
-/** 确定性自动钉的行字符上限（与摘要行同量级；超长取首行截断）。 */
-const SESSION_KEY_PIN_AUTO_MAX_CHARS = intEnv(process.env.SESSION_KEY_PIN_AUTO_MAX_CHARS, 160);
-/** 单批确定性自动钉上限（用户显式「要求记住」指令轮，宁缺勿滥）。 */
-const SESSION_KEY_PIN_AUTO_MAX_PER_BATCH = 3;
 
 const TIME_FRAME_PREFIX = "[timeframe:";
 
@@ -428,10 +334,6 @@ function estimateMessageTokens(msg: ChatCompletionMessageParam | null | undefine
     tokens += estimateTokens(msg.content);
   }
   return tokens;
-}
-
-function weekdayName(date: Date): string {
-  return ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][date.getDay()] ?? "Unknown";
 }
 
 function timeOfDayLabel(date: Date, timezone?: string): string {
@@ -661,27 +563,6 @@ export type TimestampFreeLlmViewOptions = {
   timezone?: string;
 };
 
-/**
- * 构造 recap 消息的 LLM 视图内容（2026-10-09 分类索引视图）：
- * - 逐行追加日粒度年龄标注（`（约1天前）`）——把「距今多久」显式交给模型；
- * - 分类索引加工：瞬时状态条目跨天从视图剔除（原话素材不再常驻，治「刚才你说
- *   好饿」），持久事项跨天未闭环的加策略位「勿主动提」（冷索引语义）；
- * - 标题行后补一行静态时间锚提示（字节稳定，不伤 prefix cache）；
- * - 仅视图克隆，原消息/存储/解析完全不变。
- */
-function buildRecapLlmViewContent(content: string, now: Date): string {
-  const withAges = annotateRecapLinesWithAge(content, now);
-  const indexed = indexifyRecapForLlm(withAges, now);
-  const lines = indexed.split("\n");
-  const titleIdx = lines.findIndex((l) => l.trim() === SESSION_RECAP_TITLE);
-  const next = titleIdx >= 0 ? (lines[titleIdx + 1] ?? "") : "";
-  if (titleIdx >= 0 && !next.includes("距现在的时长")) {
-    lines.splice(titleIdx + 1, 0, RECAP_TIME_ANCHOR_HINT);
-  }
-  const joined = lines.join("\n");
-  return joined === content ? content : joined;
-}
-
 /** 对话消息纯文本（字符串 / 多模态 text part 拼接），用于结构去重比较。 */
 function plainDialogText(msg: ChatCompletionMessageParam | undefined): string {
   if (!msg) return "";
@@ -779,20 +660,14 @@ export function buildTimestampFreeLlmView(
   const now = options.now ?? new Date();
   const tz = options.timezone?.trim() || undefined;
   const timeline: TimelineEntry[] = [];
-  const view = msgs.map((raw) => {
+  const view = dropLegacyRecapMessages(msgs).map((raw) => {
     // 内部元数据先剥掉：它既不参与时间轴，也不该出现在发往 LLM 的正文里。
     // P1：时间戳 metadata（__ts）同样只属于线程内部——但时间轴要用它，先取再剥。
     const metaDate = readMessageTimestampMeta(raw);
     const msg = stripPersistedPresentationField(
       stripPersistedTsField(stripPersistedClientIdField(raw)),
     );
-    // P0-B：system 形态的 recap 同样走视图加工（年龄标注 + 时间锚提示）——
-    // 它不参与时间轴、不参与时间戳剥离，但绝不能因为换了角色就丢掉视图加工。
-    if (msg.role === "system" && typeof msg.content === "string") {
-      if (!msg.content.startsWith(SESSION_RECAP_PREFIX)) return msg;
-      const recapView = buildRecapLlmViewContent(msg.content, now);
-      return recapView === msg.content ? msg : cloneMessageWithClientId(msg, recapView);
-    }
+    if (msg.role === "system") return msg;
     if (msg.role !== "user" && msg.role !== "assistant") return msg;
     const roleLabel = msg.role === "user" ? "用户" : "助手";
 
@@ -806,13 +681,6 @@ export function buildTimestampFreeLlmView(
       const original = part.text ?? "";
       const date = metaDate ?? extractMessageTimestamp(msg) ?? parseFrameDateLoose(original);
       const stripped = stripLeadingTimestampFrames(original);
-      if (stripped.startsWith(SESSION_RECAP_PREFIX)) {
-        const recapView = buildRecapLlmViewContent(stripped, now);
-        if (recapView === original) return msg;
-        const clonedParts = parts.slice();
-        clonedParts[textIdx] = { ...part, text: recapView };
-        return cloneMessageWithClientId(msg, clonedParts);
-      }
       if (date) {
         timeline.push({ date, roleLabel });
       }
@@ -826,10 +694,6 @@ export function buildTimestampFreeLlmView(
     const original = msg.content;
     const date = metaDate ?? extractMessageTimestamp(msg) ?? parseFrameDateLoose(original);
     const stripped = stripLeadingTimestampFrames(original);
-    if (stripped.startsWith(SESSION_RECAP_PREFIX)) {
-      const recapView = buildRecapLlmViewContent(stripped, now);
-      return recapView === original ? msg : cloneMessageWithClientId(msg, recapView);
-    }
     if (date) {
       timeline.push({ date, roleLabel });
     }
@@ -946,343 +810,11 @@ function stripTimestampText(content: string): string {
   return (parsed?.rest ?? content).trim();
 }
 
-function isSessionRecapMessage(msg: ChatCompletionMessageParam | undefined): boolean {
-  if (!msg || typeof msg.content !== "string") return false;
-  // P0-B（2026-10-12）：recap 角色从 assistant 根修为 system——assistant 消息在模型
-  // 眼里是「自己说过的话」，是复读诱导的根源（ChatGPT/Coze 的压缩历史同样走 system/
-  // 上下文注入，从不伪装成模型发言）。存量线程里的 assistant 形态 recap 继续识别，
-  // 由 trim 重建/增强回写时自然迁移为 system。
-  if (msg.role !== "assistant" && msg.role !== "system") return false;
-  return stripTimestampText(msg.content).startsWith(SESSION_RECAP_PREFIX);
-}
-
-/** 提取摘要区的行（[关键钉] / [unsummarized] 标记之前，跳过标题行）。 */
-function extractSessionRecapLines(content: string | undefined): string[] {
-  if (!content) return [];
-  const text = stripTimestampText(content);
-  if (!text.startsWith(SESSION_RECAP_PREFIX)) return [];
-  const lines: string[] = [];
-  for (const raw of text.split("\n").slice(1)) {
-    const line = raw.replace(/^-+\s*/, "").trim();
-    if (line === SESSION_UNSUMMARIZED_MARKER || line.startsWith(SESSION_KEY_PINS_MARKER)) break;
-    // 视图层提示行（RECAP_TIME_ANCHOR_HINT）只属于 LLM 视图，绝不吸收进存储 recap——
-    // 带标签的回显若被 separateRecapMessages 当 recap 解析，这行会被当内容行永久固化。
-    if (line.startsWith(RECAP_ECHO_VIEW_HINT_SIGNATURE)) continue;
-    if (line && line !== SESSION_RECAP_TITLE) lines.push(line);
-  }
-  return lines;
-}
-
-/** 提取关键钉区（[关键钉] 标记之后、[unsummarized] 之前）的钉行。 */
-function extractSessionKeyPinLines(content: string | undefined): string[] {
-  if (!content) return [];
-  const text = stripTimestampText(content);
-  if (!text.startsWith(SESSION_RECAP_PREFIX)) return [];
-  const lines = text.split("\n");
-  const pinIdx = lines.findIndex((l) => l.trim().startsWith(SESSION_KEY_PINS_MARKER));
-  if (pinIdx < 0) return [];
-  const out: string[] = [];
-  for (const raw of lines.slice(pinIdx + 1)) {
-    const line = raw.replace(/^-+\s*/, "").trim();
-    if (line === SESSION_UNSUMMARIZED_MARKER) break;
-    if (line && line !== SESSION_RECAP_TITLE) out.push(line);
-  }
-  return out;
-}
-
-/** 提取待归纳区（[unsummarized] 标记之后）的原文占位行。 */
-function extractSessionPendingLines(content: string | undefined): string[] {
-  if (!content) return [];
-  const text = stripTimestampText(content);
-  if (!text.startsWith(SESSION_RECAP_PREFIX)) return [];
-  const markerIdx = text.split("\n").findIndex((l) => l.trim() === SESSION_UNSUMMARIZED_MARKER);
-  if (markerIdx < 0) return [];
-  return text
-    .split("\n")
-    .slice(markerIdx + 1)
-    .map((line) => line.replace(/^-+\s*/, "").trim())
-    .filter(Boolean);
-}
-
-function normalizeRecapLine(line: string): string {
-  return line.replace(/\s+/g, " ").trim();
-}
-
-/** 行首项目符号与时间标签（"- [2026/09/08 周二 14:32] " / "[早期]"），事件级去重时剥离。 */
-const RECAP_LINE_PREFIX_RE = /^\s*(?:[-*•]\s*)?(?:\[[^\]]*\]\s*)?/;
-
-/** 剥掉项目符号与行首时间标签后的内容键（同一事件换时间戳/换措辞仍可对上）。 */
-function recapContentKey(line: string): string {
-  return normalizeRecapLine(line.replace(RECAP_LINE_PREFIX_RE, ""));
-}
-
-/**
- * 事件级去重阈值（2026-09-08，用当晚事故实录标定）：
- * 同一事件被 LLM 改写/重盖时间戳后再产出（「用户请求12点会议提醒」→
- * 「用户重复请求…被打断未完成」）实测覆盖率 0.79-0.97、重合度 0.59-0.95；
- * 真实不同事件（景甜 vs 刘浩存、睡觉 vs 会议）实测覆盖率 ≤0.73、重合度 ≤0.39。
- * 双条件同时过线才判重复，两个方向都留有余量。
- */
-const RECAP_DUP_MIN_COVERAGE = 0.75;
-const RECAP_DUP_MIN_DICE = 0.5;
-/** 短行不参与模糊去重（避免误并两条本来就不同的短事实）。 */
-const RECAP_LINE_DUP_MIN_CHARS = 12;
-
-function recapCharGrams(text: string): Set<string> {
-  const out = new Set<string>();
-  for (let i = 0; i < text.length - 1; i++) out.add(text.slice(i, i + 2));
-  return out;
-}
-
-function recapGramStats(a: string, b: string): { coverage: number; dice: number } {
-  const ga = recapCharGrams(a);
-  const gb = recapCharGrams(b);
-  if (ga.size === 0 || gb.size === 0) return { coverage: 0, dice: 0 };
-  let shared = 0;
-  for (const g of ga) if (gb.has(g)) shared++;
-  const minSize = Math.min(ga.size, gb.size);
-  return {
-    coverage: shared / minSize,
-    dice: (2 * shared) / (ga.size + gb.size),
-  };
-}
-
-/**
- * 追加一行摘要/待归纳行，事件级去重（2026-09-08）：
- * - 精确：剥掉行首时间标签 + 空白归一后完全一致；
- * - 模糊：内容键（剥时间标签）之间的字符覆盖率与重合度双超标（同一事件被
- *   LLM 换措辞/重盖当前时间戳后再次产出——实测「用户请求12点会议提醒」在
- *   00:29/00:30/00:31 被以「重复请求/再次重复请求…」三度入区，诱使 agent
- *   反复重问已办成的事）。
- * 重复时丢弃新行、保留先入行（先入行已在线程内被后续轮次引用过，更稳定）。
- */
-function pushRecapLine(target: string[], line: string): void {
-  const normalized = normalizeRecapLine(line);
-  if (!normalized) return;
-  const key = recapContentKey(normalized);
-  if (!key) return;
-  if (key.length >= RECAP_LINE_DUP_MIN_CHARS) {
-    for (const existing of target) {
-      const existingKey = recapContentKey(existing);
-      if (!existingKey || existingKey.length < RECAP_LINE_DUP_MIN_CHARS) continue;
-      if (existingKey === key) return;
-      const { coverage, dice } = recapGramStats(existingKey, key);
-      if (coverage >= RECAP_DUP_MIN_COVERAGE && dice >= RECAP_DUP_MIN_DICE) return;
-    }
-  } else {
-    if (target.some((existing) => recapContentKey(existing) === key)) return;
-  }
-  target.push(normalized);
-}
-
-/** 去重合并两列 recap 行，返回新数组（保持顺序：前者在前）。导出供回归测试锁定事件级去重契约。 */
-export function pushRecapLinesUnique(base: string[], extra: string[]): string[] {
-  const merged = [...base];
-  for (const line of extra) pushRecapLine(merged, line);
-  return merged;
-}
-
-/** 把摘要行 + 关键钉行 + 待归纳行渲染为 recap 消息的 content（与 extract 双向兼容）。 */
-function buildSessionRecapContent(
-  summaryLines: string[],
-  pinLines: string[],
-  pendingLines: string[],
-  now: Date = new Date(),
-): string {
-  // 事件化分层 + 预算裁剪：摘要行按时间标签（绝对日期优先，旧相对标签兼容）重排
-  // （今天 → 昨天 → 本周 → 更早），并按预算裁剪——近层全量、远层压缩。
-  const plain = summaryLines.map((l) => l.replace(/^-+\s*/, "").trim()).filter(Boolean);
-  const ordered = layerRecapLinesByBudget(plain, SESSION_SUMMARY_MAX_LINES, true, now);
-  const parts = [SESSION_RECAP_PREFIX, SESSION_RECAP_TITLE, ...ordered.map((l) => `- ${l}`)];
-  // 关键钉区：不可忘事实逐字保留（调用方已按预算合并，此处原样渲染）——
-  // 不参与上方 layerRecapLinesByBudget 的时间分层压缩，跨轮折叠不漂移。
-  if (pinLines.length > 0) {
-    parts.push(SESSION_KEY_PINS_HEADER, ...pinLines.map((l) => `- ${l}`));
-  }
-  // 待归纳区：原文占位行原样追加（有自己的行数/字符预算，不挤占摘要区）——
-  // 在 LLM 增量摘要成功吸收前，这些行保证滑出窗口的内容始终在线程内可见。
-  if (pendingLines.length > 0) {
-    parts.push(SESSION_UNSUMMARIZED_MARKER, ...pendingLines.map((l) => `- ${l}`));
-  }
-  return parts.join("\n");
-}
-
-/**
- * 待归纳原文行的时间标签：绝对本地时间 `2026/09/04 周四 14:32`。
- * 不再用「今天/昨天」相对词——相对词在折叠时刻冻结落盘，跨天后变成错误时间线索
- * （agent 会把前天的事当昨天/今天的说）；绝对日期任何时刻读取都不会失真。
- */
-function formatRecapTimeLabel(at: Date): string {
-  return formatRecapStamp(at);
-}
-
-/**
- * 从滑出窗口的消息生成待归纳原文行（无 LLM 合并时保证连续性的同步兜底）。
- * 每条 `[绝对时间] user/assistant: 首行内容`，去重；预算裁剪由 buildSessionRecapMessage
- * 统一做（本函数只做单批防爆上限）。语义化精炼由异步增量摘要（enhanceRecap）负责，
- * 成功后这些行会被整体吸收进摘要区并清空。
- */
-function minimalRecapLinesFromDropped(
-  droppedMessages: ChatCompletionMessageParam[],
-  now: Date = new Date(),
-): string[] {
-  void now;
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const msg of droppedMessages) {
-    if (msg.role !== "user" && msg.role !== "assistant") continue;
-    if (typeof msg.content !== "string") continue;
-    const ts = extractMessageTimestamp(msg) ?? new Date();
-    const text = stripTimestampText(msg.content);
-    if (!text || text.startsWith(SESSION_RECAP_PREFIX)) continue;
-    // 2026-10-08：内部帧（[上一轮回复中断…] / [后台任务记录] / 围栏等）不进待归纳区
-    // ——它们不是对话事实，落进 recap 后会被 LLM 摘要成「用户/助手说过…」，反向污染上下文。
-    if (isInternalFrameText(text)) continue;
-    const label = formatRecapTimeLabel(ts);
-    const norm = normalizeRecapLine(`[${label}] ${text}`);
-    if (!norm || norm.length > SESSION_PENDING_MAX_CHARS) continue;
-    if (seen.has(norm)) continue;
-    seen.add(norm);
-    out.push(norm);
-    if (out.length >= SESSION_PENDING_MAX_LINES) break;
-  }
-  return out;
-}
-
-/**
- * 待归纳区预算：保留最旧的行、淘汰最新的超限行。
- * 最旧行在区里等待归纳最久（无摘要器的降级环境下不会再有机会），且早期事实/承诺
- * 一旦丢占位就只剩检索层可查；被淘汰的新行紧邻窗口、时序上最接近当前语境，
- * 且全文在 turn WAL（JSONL）可兜底。LLM 合并成功时整区被吸收清空，正常不会触顶。
- */
-function capPendingLines(lines: string[]): string[] {
-  const out: string[] = [];
-  let totalChars = 0;
-  for (const line of lines) {
-    if (out.length >= SESSION_PENDING_MAX_LINES || totalChars + line.length > SESSION_PENDING_MAX_CHARS) break;
-    out.push(line);
-    totalChars += line.length;
-  }
-  return out;
-}
-
-/**
- * 确定性自动钉（零 LLM、高精度兜底）：用户显式「要求记住」的指令轮，在滑出窗口的
- * 瞬间逐字钉入 [关键钉] 区。这类内容用户明说了"不可忘"，不能等 LLM 摘要成功
- * （无 provider / 调用失败时不丢）；LLM 关键钉挑选负责更广的语义覆盖（承诺/约束/
- * 偏好），两者互补。只动 user 消息、取首行、限条数防 bloat；去重由 mergeKeyPins 统一做。
- */
-function autoKeyPinLinesFromDropped(droppedMessages: ChatCompletionMessageParam[]): string[] {
-  const out: string[] = [];
-  for (const msg of droppedMessages) {
-    if (out.length >= SESSION_KEY_PIN_AUTO_MAX_PER_BATCH) break;
-    if (msg.role !== "user" || typeof msg.content !== "string") continue;
-    const text = stripTimestampText(msg.content);
-    if (!text || text.startsWith(SESSION_RECAP_PREFIX)) continue;
-    if (!KEY_PIN_INSTRUCTION_RE.test(text)) continue;
-    const firstLine = text.split("\n").map((s) => s.trim()).find(Boolean) ?? "";
-    if (!firstLine) continue;
-    const ts = extractMessageTimestamp(msg) ?? new Date();
-    let pin = normalizeRecapLine(`[${formatRecapTimeLabel(ts)}] ${firstLine}`);
-    if (pin.length > SESSION_KEY_PIN_AUTO_MAX_CHARS) {
-      pin = `${pin.slice(0, SESSION_KEY_PIN_AUTO_MAX_CHARS - 3).trimEnd()}...`;
-    }
-    if (pin) out.push(pin);
-  }
-  return out;
-}
-
-function buildSessionRecapMessage(
-  existingRecapLines: string[],
-  existingPinLines: string[],
-  existingPendingLines: string[],
-  droppedMessages: ChatCompletionMessageParam[],
-  now: Date = new Date(),
-): ChatCompletionMessageParam | null {
-  if (process.env.PREFIX_DEBUG === "1") {
-    console.log(
-      `[recap-build] dropped=${droppedMessages.length} existing=${existingRecapLines.length} pending=${existingPendingLines.length} ` +
-        new Error().stack?.split("\n").slice(2, 6).join(" <- "),
-    );
-  }
-  // 增量摘要布局（滑动窗口 + 增量摘要，不做挤占式折叠）：
-  // - 摘要区：LLM 增量合并的结果（无 LLM 时为空）
-  // - 关键钉区：已有钉 + 本次滑出消息中的显式「要求记住」轮自动钉（只增不改，逐字保留）
-  // - 待归纳区：已有未归纳行 + 本次滑出窗口的原文占位行；LLM 合并成功后整体吸收清空
-  // 旧的「合并后统一截断到 14 行/1600 字符」会静默挤掉更早的行（等价遗忘），已废弃。
-  const mergedPending = pushRecapLinesUnique(existingPendingLines, minimalRecapLinesFromDropped(droppedMessages, now));
-  const cappedPending = capPendingLines(mergedPending);
-  const mergedPins = mergeKeyPins(existingPinLines, autoKeyPinLinesFromDropped(droppedMessages), {
-    maxLines: SESSION_KEY_PINS_MAX_LINES,
-    maxChars: SESSION_KEY_PINS_MAX_CHARS,
-  });
-
-  const summaryPlain = existingRecapLines
-    .map((l) => l.replace(/^-+\s*/, "").trim())
-    .filter(Boolean)
-    .filter((l) => !l.startsWith(SESSION_UNSUMMARIZED_MARKER) && !l.startsWith(SESSION_KEY_PINS_MARKER));
-  const summaryCharCapped: string[] = [];
-  let totalChars = SESSION_RECAP_PREFIX.length + SESSION_RECAP_TITLE.length + 2;
-  for (const line of summaryPlain) {
-    if (totalChars + line.length + 4 > SESSION_SUMMARY_MAX_CHARS) break;
-    summaryCharCapped.push(line);
-    totalChars += line.length + 4;
-  }
-  if (summaryCharCapped.length === 0 && cappedPending.length === 0 && mergedPins.length === 0) return null;
-
-  return {
-    // P0-B（2026-10-12）：system 角色——摘要是「给模型看的上下文」不是「模型说过的话」，
-    // assistant 角色是复读诱导的结构根源（见 isSessionRecapMessage 注释）。
-    role: "system",
-    content: buildSessionRecapContent(summaryCharCapped, mergedPins, cappedPending, now),
-  } as ChatCompletionMessageParam;
-}
-
-function separateRecapMessages(messages: ChatCompletionMessageParam[]): {
-  body: ChatCompletionMessageParam[];
-  recapLines: string[];
-  pinLines: string[];
-  pendingLines: string[];
-} {
-  const body: ChatCompletionMessageParam[] = [];
-  const recapLines: string[] = [];
-  const pinLines: string[] = [];
-  const pendingLines: string[] = [];
-  for (const msg of messages) {
-    if (isSessionRecapMessage(msg)) {
-      const content = typeof msg.content === "string" ? msg.content : "";
-      recapLines.push(...extractSessionRecapLines(content));
-      pinLines.push(...extractSessionKeyPinLines(content));
-      pendingLines.push(...extractSessionPendingLines(content));
-      continue;
-    }
-    body.push(msg);
-  }
-  return { body, recapLines, pinLines, pendingLines };
-}
-
 function annotateMessageIfNeeded(
   msg: ChatCompletionMessageParam,
   at: Date,
   now: Date = new Date(),
 ): ChatCompletionMessageParam {
-  // 摘要块（[session-recap]）不打 ts 帧：它没有单一发生时刻，行内自带绝对时间标签。
-  // 若在这里兜底打上 `now`，跨天恢复后整块会被标成「刚刚」，模型把历史当现事承接
-  // （「昨天聊的，刚开始对话还在说」的时间感知 bug 根源之一）。
-  if (isSessionRecapMessage(msg)) {
-    // 存量迁移：旧版折叠行带 [今天]/[昨天] 相对标签，折叠时刻计算后冻结落盘，跨天即失真。
-    // 用 recap 块上的旧 [ts:] 帧（旧版恢复时打的帧 ≈ 折叠/整理时刻）作锚点，确定性换算
-    // 为绝对日期标签；迁移后的内容随下一轮 afterTurnCompleted 落盘固化。
-    if (typeof msg.content !== "string") return msg;
-    const anchor = extractMessageTimestamp(msg);
-    const migrated = migrateRecapContentLabels(msg.content, anchor);
-    // P0-B 角色迁移（2026-10-12）：存量 assistant 形态 recap 在恢复/收口标注时一次性
-    // 迁为 system——不等下一次折叠重建，旧线程立即脱离「assistant 复读诱导」结构。
-    if (msg.role === "assistant") {
-      return { ...msg, role: "system", content: migrated };
-    }
-    return migrated === msg.content ? msg : { ...msg, content: migrated };
-  }
   return annotateMessageTimeMeta(msg, at);
 }
 
@@ -1300,11 +832,7 @@ function annotateMessageWithOwnTimeOrKeep(
   now: Date = new Date(),
 ): ChatCompletionMessageParam {
   const at = extractMessageTimestamp(msg);
-  // P0-B：无帧 recap 也走标注路径（角色迁移 assistant→system 在其中发生）。
-  if (!at) {
-    if (isSessionRecapMessage(msg)) return annotateMessageIfNeeded(msg, now, now);
-    return msg;
-  }
+  if (!at) return msg;
   return annotateMessageIfNeeded(msg, at, now);
 }
 
@@ -1319,9 +847,6 @@ function migrateLegacyAssistantInternalFrame(
   msg: ChatCompletionMessageParam,
 ): ChatCompletionMessageParam {
   if (msg.role !== "assistant") return msg;
-  // recap 有自己的 P0-B 迁移路径（annotateMessageIfNeeded 内含相对标签换算），
-  // 在这里短路会让标签迁移失效——recap 原样放行，交给既有路径。
-  if (isSessionRecapMessage(msg)) return msg;
   const content = typeof msg.content === "string" ? msg.content : "";
   if (!content || !isInternalFrameText(content)) return msg;
   return { ...msg, role: "system", content };
@@ -1451,13 +976,9 @@ function removeTransientSystemMessages(msgs: ChatCompletionMessageParam[]): void
   for (let read = 1; read < msgs.length; read++) {
     const msg = msgs[read];
     if (msg.role === "system") {
-      // P0-B：recap 摘要消息现在也是 system 角色（index>0）——它是持久上下文不是
-      // transient 指令，必须豁免，否则每轮收口都会被这里清掉（静默失忆）。
-      // 2026-10-13 根修扩面：动作台账（[动作台账]…）等以内部帧标签起头的 system
-      // 上下文同样豁免——这正是 2026-09-08 占位帧被迫选 assistant 角色的原因
-      // （当时 system 中间消息会被这里清掉），assistant 通道清零后此闸必须放开。
+      // 动作台账（[动作台账]…）等以内部帧标签起头的 system 上下文豁免清理。
       const content = typeof msg.content === "string" ? msg.content : "";
-      if (isSessionRecapMessage(msg) || isInternalFrameText(content)) msgs[write++] = msg;
+      if (isInternalFrameText(content)) msgs[write++] = msg;
       continue;
     }
     msgs[write++] = msg;
@@ -1556,203 +1077,8 @@ function passthroughUserContent(
   return content;
 }
 
-/** 延后应用的增量摘要增强结果（见 `ChatThreadStore.deferredRecapEnhance`）。 */
-type DeferredRecapEnhance = {
-  /** 已精炼的摘要行（增量，不含线程内已有行）。 */
-  lines: string[];
-  /** 新增关键钉（已按预算合并前的原始集合）。 */
-  pins: string[];
-  /** 本次增强实际吸收的待归纳行内容键：折叠时只移除这些，其后新增的待归纳行保留。 */
-  absorbed: Set<string>;
-};
-
 export class ChatThreadStore {
   private readonly history = new Map<string, ChatCompletionMessageParam[]>();
-
-  /**
-   * 滚动摘要增强器（LLM 增量摘要）——recap 的唯一生成者。
-   * 为 null 时仅保留已有 recap 行（不生成新摘要），不影响对话主链路。
-   * 通过 setRecapSummarizer 注入（bootstrap 装配）。
-   */
-  private recapSummarizer: RecapSummarizer | null = null;
-
-  /**
-   * 每个 session 的增强序号：trim 触发增强时递增。
-   * 增强完成回写前检查序号是否仍为触发值，防止旧结果覆盖期间新生成的 recap。
-   */
-  private readonly recapEnhanceSeq = new Map<string, number>();
-
-  /**
-   * **延后应用的增量摘要增强结果**（2026-10-22 前缀缓存根修）。
-   *
-   * 病根：增强是异步的（LLM 合并完才回写），旧实现 `applyEnhancedRecap` 直接**原地替换**
-   * 线程里第 1 条 recap 消息。而 recap 位于 messages 段最前端——它一变，本轮请求与上一轮
-   * 的字节前缀就在 index 1 分叉，**整个 messages 段（recap + 近期窗口，实测 1.6k~3k
-   * tokens）全部 miss**。实测（PREFIX_DEBUG=1，`diffAt`）每次折叠会断两次缓存：
-   * 折叠那一轮（不可避免，窗口本来就变了）+ 一两轮之后增强落地那一轮（**纯浪费**）。
-   *
-   * 新契约：recap **只在折叠那一轮变化**。增强结果先存这里，等下一次真正的折叠
-   * （届时前缀本来就要断）再一并合入。代价是摘要区在两批折叠之间保持上一次折叠时的
-   * 形态（原文待归纳行仍在，信息不丢，只是压缩晚一批），收益是每轮多命中 1.6k~3k tokens。
-   * 只存在内存：进程重启后待归纳原文仍在 recap 消息里，下次折叠会重新触发增强。
-   */
-  private readonly deferredRecapEnhance = new Map<string, DeferredRecapEnhance>();
-
-  /** 注入滚动摘要增强器（null 关闭）。 */
-  setRecapSummarizer(summarizer: RecapSummarizer | null): void {
-    this.recapSummarizer = summarizer;
-  }
-
-  /**
-   * 把「滑出窗口的历史消息 + 待归纳原文行」异步交给 LLM 增量摘要合并。
-   * - 不阻塞 trimThread 主链路（fire-and-forget）
-   * - 失败静默：线程内保留摘要区/关键钉区原状 + [unsummarized] 待归纳区原文，不静默丢内容
-   * - seq 守卫：期间若又有新 trim 触发增强，丢弃本次旧结果（其对应的待归纳行仍在区里，
-   *   由下一次合并吸收）
-   *
-   * 增量合并契约（2026-09-05 漂移修复）：summarizer 只为「待归纳原文 + 新对话」产新行，
-   * 已有 recap 行（含关键钉）在此原样保留、不经 LLM 重发（本地合并 + 精确去重）。此前 LLM 全量重发
-   * recap，小模型改写会把事实逐步漂移（实测"七点提醒我开线上会议"在多次折叠重写后
-   * 变成"七点半线上会议"，错误随每次折叠复利传播并注入后续上下文）。
-   *
-   * 关键钉（2026-09-07）：summarizer 可额外返回新钉（RecapSummaryResult.pins 或
-   * `[关键钉]` 节解析）；已有钉逐字保留，新钉经 mergeKeyPins 去重合并（超预算淘汰最旧）。
-   */
-  private async enhanceRecap(
-    sessionId: string,
-    existingLines: string[],
-    pinLines: string[],
-    pendingLines: string[],
-    droppedMessages: ChatCompletionMessageParam[],
-  ): Promise<void> {
-    const summarizer = this.recapSummarizer;
-    if (!summarizer || !sessionId) return;
-    // 增量合并输入 = 已有摘要行 + 待归纳原文行 + 本次溢出批次；无新素材时不空跑
-    if (pendingLines.length === 0 && droppedMessages.length === 0) return;
-    const seq = (this.recapEnhanceSeq.get(sessionId) ?? 0) + 1;
-    this.recapEnhanceSeq.set(sessionId, seq);
-    try {
-      // 已有摘要行/关键钉与待归纳原文行分字段传递：前者仅供去重参考（禁止 LLM 复述），
-      // 后者是必须被吸收的摘要素材（待归纳区在 apply 成功后会被清空）。
-      const result = await summarizer({
-        existingLines,
-        pinLines,
-        pendingLines,
-        droppedMessages,
-        sessionId,
-      });
-      const normalized = normalizeRecapSummaryResult(result);
-      if (!normalized || (normalized.lines.length === 0 && normalized.pins.length === 0)) return;
-      // 期间又发生了 trim → 摘要已有更新版本，丢弃本次结果，避免覆盖
-      if (this.recapEnhanceSeq.get(sessionId) !== seq) return;
-      const merged = [...existingLines];
-      for (const line of normalized.lines) pushRecapLine(merged, line);
-      const mergedPins = mergeKeyPins(pinLines, normalized.pins, {
-        maxLines: SESSION_KEY_PINS_MAX_LINES,
-        maxChars: SESSION_KEY_PINS_MAX_CHARS,
-      });
-      if (merged.length === existingLines.length && mergedPins.length === pinLines.length) {
-        return; // 新行/新钉全部与已有内容重复
-      }
-      // 延后落地：只暂存，不碰线程（碰了就等于在正常轮次中途改掉 messages 段前缀）。
-      // 一并记录本次被吸收的待归纳行，折叠时精确移除，不误删其后新增的行。
-      //
-      // 「被吸收的行」= 传进来的遗留待归纳行 + **本次滑出消息刚写进待归纳区的原文行**。
-      // 后者不在 `pendingLines` 里（它由 buildSessionRecapMessage 从 droppedMessages 现算），
-      // 但 LLM 摘要吃的正是这批素材；漏掉它们会让已摘要的原文永久占着待归纳区，
-      // 而 `capPendingLines` 保旧弃新——真正还没归纳的行反被静默丢弃（2026-10-22 延后
-      // 改造引入，旧即时回写路径靠 `pending: []` 整体清空掩盖了）。
-      // 只在真的产出摘要行时才清原文；只返回钉（没归纳出摘要）时原文必须留着。
-      const coveredPending =
-        normalized.lines.length > 0
-          ? [...pendingLines, ...minimalRecapLinesFromDropped(droppedMessages)]
-          : pendingLines;
-      this.applyEnhancedRecap(sessionId, merged, mergedPins, coveredPending);
-    } catch {
-      // 静默失败：保留同步生成的已有摘要行、关键钉与待归纳区
-    }
-  }
-
-  /**
-   * 落地增量摘要增强结果——**延后到下一次折叠**（2026-10-22 前缀缓存根修）。
-   *
-   * 旧实现在这里直接替换线程第 1 条 recap 消息。recap 是 messages 段最前面的消息，
-   * 异步替换等于在「一轮正常对话」中途把前缀改掉：本轮请求与上一轮在 index 1 分叉，
-   * 整个 messages 段（recap + 近期窗口）全价重付一次，而这轮对话本身什么都没变。
-   * 实测（`PREFIX_DEBUG=1`）每次折叠会让缓存断两次：折叠轮 + 增强落地轮。
-   *
-   * 改为暂存 + 下次折叠时合入（{@link absorbDeferredRecapEnhance}）：折叠轮本来就要
-   * 断前缀，把「改 recap」这件事并进同一个断点，省掉一次无谓的全段 miss。
-   * 信息不丢：吸收前的待归纳原文行仍在线程 recap 里，直到折叠时被本次增强替换。
-   */
-  private applyEnhancedRecap(
-    sessionId: string,
-    lines: string[],
-    pins: string[],
-    absorbedPendingLines: string[],
-  ): void {
-    const msgs = this.history.get(sessionId);
-    if (!msgs) return;
-    // 回滚通道：AGENT_RECAP_ENHANCE_DEFER=0 恢复旧行为（增强一落地就替换 recap 消息）。
-    if (process.env.AGENT_RECAP_ENHANCE_DEFER === "0") {
-      const recapMsg: ChatCompletionMessageParam = {
-        role: "system",
-        content: buildSessionRecapContent(lines, pins, []),
-      };
-      const index = msgs.findIndex(isSessionRecapMessage);
-      if (index >= 0) msgs[index] = recapMsg;
-      else msgs.splice(1, 0, recapMsg);
-      this.persistence?.scheduleSave(sessionId, msgs);
-      return;
-    }
-    const absorbed = new Set<string>();
-    for (const line of absorbedPendingLines) {
-      const key = recapContentKey(line);
-      if (key) absorbed.add(key);
-    }
-    this.deferredRecapEnhance.set(sessionId, { lines, pins, absorbed });
-    if (process.env.PREFIX_DEBUG === "1") {
-      console.log(
-        `[recap-defer] sid=${sessionId} lines=${lines.length} pins=${pins.length} absorbed=${absorbed.size} ` +
-          `（延后到下次折叠应用，避免中途改 recap 打断前缀缓存）`,
-      );
-    }
-  }
-
-  /**
-   * 折叠前把暂存的增强结果合入「已有摘要行 / 关键钉 / 待归纳行」。
-   *
-   * - 摘要行：已有的 + 增强产出（事件级去重，先入者胜）
-   * - 关键钉：已有的 + 增强新钉（预算内去重合并）
-   * - 待归纳行：只移除**增强实际吸收**的那些内容键；其后新折叠进区、尚未被增强覆盖的行保留
-   *
-   * 结果用于本次 recap 重建 + 交给 `enhanceRecap` 作为下一批的 existing 参考。
-   */
-  private absorbDeferredRecapEnhance(
-    sessionId: string | undefined,
-    recapLines: string[],
-    pinLines: string[],
-    pendingLines: string[],
-  ): { recapLines: string[]; pinLines: string[]; pendingLines: string[] } {
-    const deferred = sessionId ? this.deferredRecapEnhance.get(sessionId) : undefined;
-    if (!sessionId || !deferred) return { recapLines, pinLines, pendingLines };
-    this.deferredRecapEnhance.delete(sessionId);
-    const mergedRecap = pushRecapLinesUnique(recapLines, deferred.lines);
-    const mergedPins = mergeKeyPins(pinLines, deferred.pins, {
-      maxLines: SESSION_KEY_PINS_MAX_LINES,
-      maxChars: SESSION_KEY_PINS_MAX_CHARS,
-    });
-    const remainingPending = deferred.absorbed.size
-      ? pendingLines.filter((line) => !deferred.absorbed.has(recapContentKey(line)))
-      : pendingLines;
-    if (process.env.PREFIX_DEBUG === "1") {
-      console.log(
-        `[recap-absorb] sid=${sessionId} +lines=${mergedRecap.length - recapLines.length} ` +
-          `+pins=${mergedPins.length - pinLines.length} pending ${pendingLines.length}→${remainingPending.length}`,
-      );
-    }
-    return { recapLines: mergedRecap, pinLines: mergedPins, pendingLines: remainingPending };
-  }
 
   /**
    * 可选的「会话首条 system」提供者。
@@ -1782,8 +1108,6 @@ export class ChatThreadStore {
 
   clearSession(sessionId: string): void {
     this.history.delete(sessionId);
-    this.deferredRecapEnhance.delete(sessionId);
-    this.recapEnhanceSeq.delete(sessionId);
     this.persistence?.deleteSession(sessionId);
   }
 
@@ -1861,9 +1185,12 @@ export class ChatThreadStore {
         ),
       ),
     ];
-    // 存量自愈（2026-10-12）：落库时已被回显污染的线程（无 [session-recap] 标签的
-    // 摘要复述正文）在恢复路径一次性剔除，重启即净，不再需要手工清库。
-    dropRecapEchoMessages(t);
+    // 存量净化：旧增量摘要遗留的 [session-recap]/回显消息在恢复路径一次性剔除。
+    const purged = dropLegacyRecapMessages(t);
+    if (purged.length !== t.length) {
+      t.length = 0;
+      t.push(...purged);
+    }
     // 顺序不能反：先把落盘字段重新灌回反向索引，再剥掉字段。两者都必须在**最终**线程
     // 对象上做（索引按对象身份索引，灌到克隆前的中间产物等于没灌）。
     absorbPersistedClientIds(t);
@@ -1929,9 +1256,11 @@ export class ChatThreadStore {
     msgs.length = 0;
     msgs.push(...repairKimiAssistantToolCallReasoning(compacted));
 
+    const shortTerm = shortTermConfig();
     const config = {
       ...DEFAULT_SMART_TRIM_CONFIG,
-      maxMessages: maxMessages ?? DEFAULT_SMART_TRIM_CONFIG.maxMessages,
+      maxMessages: maxMessages ?? shortTerm.maxMessages,
+      maxTokens: shortTerm.maxTokens,
     };
 
     if (process.env.PREFIX_DEBUG === "1") {
@@ -1946,86 +1275,15 @@ export class ChatThreadStore {
       );
     }
 
-    // 2026-12-30：默认改为硬截断（旧内容交给 recall）；旧摘要路径可通过
-    // CHAT_CONTEXT_MODE=recap 回滚。
-    if (chatContextMode() === "truncate") {
-      this.trimByTruncation(msgs, config, sessionId);
-      return;
-    }
-
-    // 优先滑动窗口切分：保留「最近 N 条」原文，窗口外走「增量摘要」（不做挤占式折叠）。
-    // 2026-09-05 策略：旧「今天+昨天全文」窗口会让长会话整天背着大历史
-    // （受 MAX_CONTEXT_TOKENS 兜底前最多 24 条原样重发）。
-    // 记忆不丢的三层保障（与窗口大小无关）：
-    //   1) 每轮 live turn 在 TurnLifecycle.finalizeTurn 已完成长期记忆种植
-    //      （turn WAL / daily journal / 统一整合链路 / epitome），输入是轮次文本本身；
-    //   2) 全量轮次原文在 turn WAL（JSONL，含 userText/assistantText）；daily journal
-    //      存首句 + 正则命中行（事实/偏好/承诺），当日词法召回（journalRecall）可用；
-    //   3) 窗口外内容先进 [unsummarized] 待归纳区（原文占位、始终在线程内可见），
-    //      再由 LLM 增量摘要逐批吸收进摘要区——归纳成功前不丢，归纳后语义保留。
-    if (this.trimByRecentWindow(msgs, config, sessionId)) {
-      return;
-    }
-
-    // 滑动窗口+摘要后仍超 token 上限（近期消息太大），降级到 token 维度裁剪
-    if (msgs.length <= 1 + config.maxMessages) {
-      // 预算口径：只算对话段（见 historyTokens 注释），system 段不计入
-      const totalTokens = this.historyTokensOf(msgs) + this.systemTokensInBudget(msgs[0]);
-      if (process.env.PREFIX_DEBUG === "1") {
-        console.log(
-          `[trim-check] total=${totalTokens} max=${config.maxTokens} n=${msgs.length} ` +
-            msgs
-              .map(
-                (m, i) =>
-                  `#${i}:${m.role}:${estimateMessageTokens(m)}(${typeof m.content === "string" ? m.content.length : "arr"})`,
-              )
-              .join(" "),
-        );
-      }
-      if (totalTokens <= config.maxTokens) return;
-      this.smartTrimByTokens(msgs, config, sessionId);
-      return;
-    }
-
-    // 消息条数也超限（极少触发，今天消息爆量）：保留最近 N 条 + 摘要
-    const sys = msgs[0];
-    const separated0 = separateRecapMessages(msgs.slice(1));
-    // 折叠是「前缀本来就要断」的时刻：把延后的增量摘要增强在这里一并合入，
-    // 避免它在两批折叠之间异步改动 recap、额外多断一次缓存。
-    const separated = {
-      ...separated0,
-      ...this.absorbDeferredRecapEnhance(
-        sessionId,
-        separated0.recapLines,
-        separated0.pinLines,
-        separated0.pendingLines,
-      ),
-    };
-    const trimResult = trimPreservingToolPairs(separated.body, config.maxMessages);
-    const recap = buildSessionRecapMessage(
-      separated.recapLines,
-      separated.pinLines,
-      separated.pendingLines,
-      trimResult.dropped,
-    );
-    msgs.length = 0;
-    msgs.push(sys);
-    if (recap) msgs.push(recap);
-    msgs.push(...trimResult.kept);
-
-    // 溢出消息异步交给 LLM 增量摘要合并（不阻塞主链路）
-    this.enhanceRecap(sessionId ?? "", separated.recapLines, separated.pinLines, separated.pendingLines, trimResult.dropped).catch(() => {});
-
-    const totalTokens = msgs.reduce((sum, msg) => sum + estimateMessageTokens(msg), 0);
-    if (totalTokens > config.maxTokens) {
-      this.smartTrimByTokens(msgs, config, sessionId);
-    }
+    // 短期上下文唯一策略：按条数硬截断 + token 兜底（增量摘要已下线）。
+    this.trimByTruncation(msgs, config, sessionId);
   }
 
   /**
-   * 硬截断模式（2026-12-30）：只保留最近 maxMessages 条（成对保留工具链与显式记忆 pin），
-   * 滑出窗口的旧消息直接丢弃，不生成/不保留任何摘要块；超出 token 上限时再走
-   * smartTrimByTokens（同模式下它是纯丢旧组，不调用摘要器）。
+   * 硬截断模式（2026-12-31 终稿）：以 turn 组为最小单位整组保留/丢弃，
+   * token 预算为主、条数硬顶兜底，窗口恒为连续尾巴（不按显著性跳条挖洞）。
+   * 滑出窗口的旧消息仍完整留在 WAL / episodic / 长期记忆，需要时由程序侧
+   * 召回控制器按线索注入原文证据。
    */
   private trimByTruncation(
     msgs: ChatCompletionMessageParam[],
@@ -2034,97 +1292,35 @@ export class ChatThreadStore {
   ): void {
     if (msgs.length <= 1) return;
     const sys = msgs[0];
-    // 清掉旧线程遗留的 [session-recap]（以及任何延后待合并的增强结果）：截断模式下不再注入。
-    const { body } = separateRecapMessages(msgs.slice(1));
-    if (sessionId) this.deferredRecapEnhance.delete(sessionId);
-    const truncated = trimPreservingToolPairs(body, config.maxMessages);
+    // 清掉旧线程遗留的 [session-recap] 摘要消息（机制已下线）。
+    let body = dropLegacyRecapMessages(msgs.slice(1));
+    // 条内确定性压缩（非最近 2 轮的超长 assistant 压到阈值），尽量多留 turn。
+    const compressCarrier = [sys, ...body];
+    this.compressOversizedAssistantMessages(compressCarrier, CHAT_LONG_ASSISTANT_MAX_CHARS);
+    body = compressCarrier.slice(1);
+    const bodyBudget = Math.max(500, config.maxTokens - this.systemTokensInBudget(sys));
+    const result = trimByTurnGroups(body, {
+      maxMessages: config.maxMessages,
+      maxTokens: bodyBudget,
+    });
     msgs.length = 0;
     msgs.push(sys);
-    msgs.push(...sanitizeToolCallMessageChain(truncated.kept, "[chat-thread-store-truncate]"));
-    const totalTokens = this.systemTokensInBudget(sys) + this.historyTokensOf(msgs);
-    if (totalTokens > config.maxTokens) {
-      this.smartTrimByTokens(msgs, config, sessionId);
+    msgs.push(...sanitizeToolCallMessageChain(result.kept, "[chat-thread-store-truncate]"));
+    try {
+      recordContextTrace({
+        window: {
+          sessionId,
+          keptMessages: msgs.length - 1,
+          keptTurns: result.keptTurns,
+          droppedTurns: Math.max(0, result.totalTurns - result.keptTurns),
+          bodyTokens: result.keptTokens,
+          tokenBudget: bodyBudget,
+          cursor: result.cursor,
+        },
+      });
+    } catch {
+      // 观测失败不影响裁剪
     }
-  }
-
-  /**
-   * 滑动窗口 + 增量摘要（2026-09-05，替代旧 trimByDayBoundary 的「今天+昨天全文」）：
-   * - 最近 RECENT_WINDOW_MESSAGES 条原样保留（含工具链成对保护）
-   * - 更早的消息（含当天早些时候）滑出窗口：先进 [unsummarized] 待归纳区（原文占位，
-   *   始终可见），LLM 增量摘要成功吸收后转入摘要区并清空待归纳区
-   * - 合并按 RECAP_BATCH_MESSAGES 批次触发：窗口满 + 攒够一批才合并一次，
-   *   避免摘要每轮重写导致 prefix cache 每轮全断
-   *
-   * 记忆连续性保障：滑出窗口的轮次，其长期记忆种植在 finalizeTurn 已完成（与线程无关），
-   * 全量原文在 turn WAL，摘要合并前原文占位行始终在线程内。
-   *
-   * @returns true 表示已成功按窗口切分（无需上层再裁剪）；
-   *          false 表示近期消息已使 token 超限，上层需降级到 smartTrimByTokens
-   */
-  private trimByRecentWindow(
-    msgs: ChatCompletionMessageParam[],
-    config: typeof DEFAULT_SMART_TRIM_CONFIG,
-    sessionId?: string,
-  ): boolean {
-    if (msgs.length <= 1) return true; // 仅 system，无需压缩
-
-    const sys = msgs[0];
-    const separated = separateRecapMessages(msgs.slice(1));
-    const body = separated.body;
-    if (body.length === 0) return true;
-
-    // 未超「窗口 + 合并批」阈值：不动摘要，仅做 token 超限判定（超限交上层 smartTrimByTokens）
-    const foldThreshold = RECENT_WINDOW_MESSAGES + RECAP_BATCH_MESSAGES;
-    if (body.length <= foldThreshold) {
-      const totalTokens =
-        this.systemTokensInBudget(sys) +
-        (separated.recapLines.length + separated.pinLines.length + separated.pendingLines.length) *
-          RECAP_LINE_TOKEN_ESTIMATE +
-        body.reduce((s, m) => s + estimateMessageTokens(m), 0);
-      return totalTokens <= config.maxTokens;
-    }
-
-    // 最旧的 (body.length - RECENT_WINDOW_MESSAGES) 条滑出窗口进待归纳区；
-    // 稳态下窗口保持 RECENT_WINDOW_MESSAGES，摘要约每 RECAP_BATCH_MESSAGES 轮合并一次
-    const foldCount = body.length - RECENT_WINDOW_MESSAGES;
-    const foldedMessages = body.slice(0, foldCount);
-    const keptMessages = body.slice(foldCount);
-
-    // 折叠点 = 前缀本来就要断的时刻：延后的增量摘要增强在这里一并合入
-    //（在两次折叠之间它绝不改线索程里的 recap，否则那轮对话会白掉一次全段缓存）。
-    const absorbed = this.absorbDeferredRecapEnhance(
-      sessionId,
-      separated.recapLines,
-      separated.pinLines,
-      separated.pendingLines,
-    );
-
-    const recap = buildSessionRecapMessage(
-      absorbed.recapLines,
-      absorbed.pinLines,
-      absorbed.pendingLines,
-      foldedMessages,
-    );
-
-    // 滑出窗口的内容异步交给 LLM 增量摘要合并（不阻塞主链路）。
-    // 失败/无摘要器时待归纳区原文行仍在线程内，不会静默丢失。
-    this.enhanceRecap(sessionId ?? "", absorbed.recapLines, absorbed.pinLines, absorbed.pendingLines, foldedMessages).catch(() => {});
-
-    // 重组后 token 检查：若近期窗口消息本身就超限，让上层走 smartTrimByTokens
-    const sysTokens = this.systemTokensInBudget(sys);
-    const recapTokens = recap ? estimateMessageTokens(recap) : 0;
-    const keptTokens = keptMessages.reduce((s, m) => s + estimateMessageTokens(m), 0);
-    if (sysTokens + recapTokens + keptTokens > config.maxTokens) {
-      return false;
-    }
-
-    msgs.length = 0;
-    msgs.push(sys);
-    if (recap) msgs.push(recap);
-    msgs.push(
-      ...sanitizeToolCallMessageChain(keptMessages, "[chat-thread-store-window]"),
-    );
-    return true;
   }
 
   /**
@@ -2157,7 +1353,6 @@ export class ChatThreadStore {
       if (msg.role !== "assistant" || typeof msg.content !== "string") continue;
       const text = msg.content;
       if (text.length <= maxChars) continue;
-      if (text.includes("[session-recap]")) continue; // recap 内容不动
       if (/^\[已压缩/.test(text)) continue; // 已压缩过（幂等）
       if (AGENT_COMMITMENT_RE.test(text)) continue; // 承诺/结论轮不压缩
       if (text.includes("```")) continue; // 含代码块的消息不压缩
@@ -2177,8 +1372,7 @@ export class ChatThreadStore {
     // 纯规则、同步、零 LLM 调用；压缩后总 token 仍超才走整条 drop + recap。
     this.compressOversizedAssistantMessages(msgs, CHAT_LONG_ASSISTANT_MAX_CHARS);
     const sys = msgs[0];
-    const separated = separateRecapMessages(msgs.slice(1));
-    const rest = separated.body;
+    const rest = dropLegacyRecapMessages(msgs.slice(1));
     const recentMessages = rest.slice(-config.preserveRecentTurns * 2);
     const olderMessages = rest.slice(0, -config.preserveRecentTurns * 2);
     let currentTokens =
@@ -2194,39 +1388,8 @@ export class ChatThreadStore {
       currentTokens += groupTokens;
     }
 
-    if (chatContextMode() === "truncate") {
-      // 硬截断模式：不生成摘要、不留给待归纳区，直接只装回预算内的旧组 + 最近几轮。
-      msgs.length = 0;
-      msgs.push(sys);
-      msgs.push(
-        ...sanitizeToolCallMessageChain([...preservedOlder, ...recentMessages], "[chat-thread-store-trim]"),
-      );
-      return;
-    }
-
-    const droppedMessages = olderMessages.filter((msg) => !preservedOlder.includes(msg));
-    // 折叠点合入延后的增强结果（见 absorbDeferredRecapEnhance）
-    const absorbed = this.absorbDeferredRecapEnhance(
-      sessionId,
-      separated.recapLines,
-      separated.pinLines,
-      separated.pendingLines,
-    );
-    const recap = buildSessionRecapMessage(
-      absorbed.recapLines,
-      absorbed.pinLines,
-      absorbed.pendingLines,
-      droppedMessages,
-    );
-
-    // 溢出消息异步交给 LLM 增量摘要合并（不阻塞主链路；失败保留待归纳区原文）
-    if (droppedMessages.length > 0 || absorbed.pendingLines.length > 0) {
-      this.enhanceRecap(sessionId ?? "", absorbed.recapLines, absorbed.pinLines, absorbed.pendingLines, droppedMessages).catch(() => {});
-    }
-
     msgs.length = 0;
     msgs.push(sys);
-    if (recap) msgs.push(recap);
     msgs.push(
       ...sanitizeToolCallMessageChain([...preservedOlder, ...recentMessages], "[chat-thread-store-trim]"),
     );
@@ -2243,13 +1406,6 @@ export class ChatThreadStore {
     model?: string,
   ): void {
     const trimmed = stripProtocolMarkersForThread(assistantText.trim());
-    // recap 回显不落库（2026-10-12）：appendTurn 是非工具分支的落库口，复读正文
-    // 在这里整轮丢弃（真实链路里 user 消息已由 provider 在流式开始时写入线程，
-    // 这里只负责不让回显正文成为 assistant 消息）。
-    if (isRecapEchoText(trimmed)) {
-      console.log("[chat-thread-store] appendTurn: dropped recap echo assistant text");
-      return;
-    }
     // 空正文不再整轮丢弃（2026-12-20 根修）：plan-execute 分支（如纯语音条回复）
     // 的 finalText 为空时，这里若直接 return，user 轮次也不会落线程，旁聊
     // threadSummary 恒为 0 条 → 点「新建旁聊」永远复用到同一条旧会话。
@@ -2482,11 +1638,6 @@ export class ChatThreadStore {
       if (migrated !== msg) return migrated;
       if (msg.role === "user" || msg.role === "assistant") {
         const known = readMessageTimestampMeta(msg) ?? extractMessageTimestamp(msg);
-        // P0-B：recap 恒无单点时刻（无帧无 meta），若按「无时刻即原样返回」会让
-        // 角色迁移（assistant→system）永远不触发——recap 无条件走标注路径。
-        if (!known && isSessionRecapMessage(msg)) {
-          return annotateMessageIfNeeded(msg, now, now);
-        }
         return known ? annotateMessageTimeMeta(msg, known) : msg;
       }
       return msg;
@@ -2509,10 +1660,12 @@ export class ChatThreadStore {
     }
     msgs.length = 0;
     msgs.push(...annotated);
-    // recap 回显剔除（2026-10-12）：工具循环回写/非工具分支 push 进线程的 assistant
-    // 正文若整块是摘要复述（见 isRecapEchoText 注释的事故链路），在轮次收口处拦下，
-    // 不让它成为「模型下一轮看到的自己说过的话」——这是回显自我维持循环的根源断点。
-    dropRecapEchoMessages(msgs);
+    // 存量净化：剔除旧摘要/回显遗留消息。
+    const purgedLegacy = dropLegacyRecapMessages(msgs);
+    if (purgedLegacy.length !== msgs.length) {
+      msgs.length = 0;
+      msgs.push(...purgedLegacy);
+    }
     // 根源防串台：轮次完成的瞬间折叠已完成的 tool_call 链，移除 raw tool 结果。
     // 下一轮 LLM 只看到干净的 assistant(content)，不会把上轮 tool 结果当成当前轮语境。
     foldCompletedToolChains(msgs, now);
@@ -2880,4 +2033,118 @@ export function trimPreservingToolPairs(
   const keptSet = new Set(kept);
   const dropped = messages.filter((msg) => !keptSet.has(msg));
   return { kept, dropped };
+}
+
+/**
+ * 按 turn 组切分（2026-12-31）：一条 user 消息开启一个新 turn，其后直到下一条
+ * user 消息之前的全部 assistant/tool 消息都属于该 turn。首条 user 之前若存在
+ * 孤立消息（历史脏数据），单独归为前置组，随最旧轮一起先出窗。
+ * 组内保持原顺序，因此工具调用/结果天然不会被拆散。
+ */
+export function groupMessagesByTurn(
+  messages: ChatCompletionMessageParam[],
+): ChatCompletionMessageParam[][] {
+  const groups: ChatCompletionMessageParam[][] = [];
+  let current: ChatCompletionMessageParam[] | null = null;
+  for (const msg of messages) {
+    if (!msg || typeof msg.role !== "string") continue;
+    if (msg.role === "user") {
+      if (current && current.length > 0) groups.push(current);
+      current = [msg];
+    } else if (current === null) {
+      current = [msg];
+    } else {
+      current.push(msg);
+    }
+  }
+  if (current && current.length > 0) groups.push(current);
+  return groups;
+}
+
+export type TurnGroupWindow = {
+  kept: ChatCompletionMessageParam[];
+  dropped: ChatCompletionMessageParam[];
+  keptTurns: number;
+  totalTurns: number;
+  keptTokens: number;
+  cursor?: string;
+};
+
+/**
+ * turn 组连续窗口（2026-12-31 终稿 L1）：
+ *  - 从最新 turn 组向旧整组装入，窗口恒为连续尾巴；
+ *  - 任一上限（maxMessages / maxTokens）触发即停，绝不拆半轮；
+ *  - 最新 turn 永远保留（当前轮必在；若当前轮自身超预算，交给插图/条内压缩与摄取层兜底）；
+ *  - 不做显著性跳条/pin 回填（那会挖洞断连续性与前缀缓存），跨窗引用由召回控制器补；
+ *  - 滞回（2026-12-31 前缀缓存加固）：一旦超限触发丢弃，就一次退到低水位（默认 70%
+ *    预算），让接下来若干轮「只追加不裁剪」——窗口起点逐字节不变，隐式前缀缓存
+ *    （DeepSeek/Kimi）能把整段历史都当命中前缀。没有滞回时每轮都刚好丢最老一组，
+ *    窗口起点每轮都变，历史段缓存恒 0 命中、整段历史每轮全价重付。
+ */
+export function trimByTurnGroups(
+  messages: ChatCompletionMessageParam[],
+  opts: { maxMessages: number; maxTokens: number },
+): TurnGroupWindow {
+  const maxMessages = Number.isFinite(opts.maxMessages) && opts.maxMessages > 0 ? Math.floor(opts.maxMessages) : 24;
+  const maxTokens = Number.isFinite(opts.maxTokens) && opts.maxTokens > 0 ? Math.floor(opts.maxTokens) : 6000;
+  const groups = groupMessagesByTurn(messages);
+  if (groups.length === 0) {
+    return { kept: [], dropped: [], keptTurns: 0, totalTurns: 0, keptTokens: 0 };
+  }
+
+  const groupTokens = groups.map((g) => g.reduce((sum, m) => sum + estimateMessageTokens(m), 0));
+  const selected = new Array<boolean>(groups.length).fill(false);
+  let keptTurns = 0;
+  let keptMsgs = 0;
+  let keptTokens = 0;
+
+  // 最新 turn 必在
+  const newest = groups.length - 1;
+  selected[newest] = true;
+  keptTurns = 1;
+  keptMsgs = groups[newest]!.length;
+  keptTokens = groupTokens[newest]!;
+
+  for (let g = newest - 1; g >= 0; g--) {
+    const len = groups[g]!.length;
+    const tok = groupTokens[g]!;
+    if (keptMsgs + len > maxMessages) break;
+    if (keptTokens + tok > maxTokens) break;
+    selected[g] = true;
+    keptTurns += 1;
+    keptMsgs += len;
+    keptTokens += tok;
+  }
+
+  // 滞回：本次确实丢了组（触发裁剪）才退到低水位，且至少保留当前轮
+  if (keptTurns < groups.length) {
+    const ratio = shortTermConfig().trimLowWaterRatio;
+    if (ratio > 0 && ratio < 1) {
+      const lowTokens = Math.max(1, Math.floor(maxTokens * ratio));
+      const lowMsgs = Math.max(1, Math.floor(maxMessages * ratio));
+      for (let g = 0; g < newest; g++) {
+        if (keptTurns <= 1) break;
+        if (keptTokens <= lowTokens && keptMsgs <= lowMsgs) break;
+        if (!selected[g]) continue;
+        selected[g] = false;
+        keptTurns -= 1;
+        keptMsgs -= groups[g]!.length;
+        keptTokens -= groupTokens[g]!;
+      }
+    }
+  }
+
+  const keptFlat = groups.filter((_, i) => selected[i]).flat();
+  const keptSet = new Set(keptFlat);
+  const dropped = messages.filter((m) => !keptSet.has(m));
+  const kept = sanitizeToolCallMessageChain(keptFlat, "[chat-thread-store-turn-window]");
+  const firstTs = kept.length > 0 ? readMessageTimestampMeta(kept[0]!) : null;
+  return {
+    kept,
+    dropped,
+    keptTurns,
+    totalTurns: groups.length,
+    keptTokens,
+    ...(firstTs ? { cursor: firstTs.toISOString() } : {}),
+  };
 }

@@ -15,10 +15,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { ChatThreadPersistence } from "../src/external-model/chat-thread-persist.js";
-import {
-  MEMORY_RECALL_CHAT_TOOLS,
-  searchCrossSessionHistory,
-} from "../src/tools/memory-recall-tools.js";
+import { MEMORY_RECALL_CHAT_TOOLS } from "../src/tools/memory-recall-tools.js";
+import { searchCrossSessionHistory } from "../src/services/cross-session-history.js";
 
 const TS = (dt: string) => `[ts:${dt}|周四|1d ago]`;
 

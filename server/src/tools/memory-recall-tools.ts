@@ -17,10 +17,6 @@ import type { ChatCompletionTool } from "openai/resources/chat/completions";
 import type { ToolRegistry } from "./tool-registry.js";
 import type { ShortTermMemoryGatewayService } from "../services/short-term-memory-gateway.js";
 import type { ChatThreadPersistence } from "../external-model/chat-thread-persist.js";
-import {
-  parseMessageTimestamp,
-  readMessageTimestampPrefix,
-} from "../external-model/chat-thread-store.js";
 
 /** memory.recall_episodic —— 回查当前会话的原始对话轮次 */
 export const MEMORY_RECALL_EPISODIC_TOOL: ChatCompletionTool = {
@@ -83,143 +79,7 @@ export const MEMORY_RECALL_CHAT_TOOLS: ChatCompletionTool[] = [
   MEMORY_RECALL_HISTORY_TOOL,
 ];
 
-// ── 跨会话检索实现（纯函数，便于单测） ─────────────────────────────
-
-export type HistoryHit = {
-  sessionId: string;
-  sessionKind: "主会话" | "主动会话" | "笔记" | "其他";
-  /** 发生时间（消息自带时间戳优先，缺省回退会话 updatedAt 并加「约」前缀） */
-  time: string;
-  /** 时间来源：message=消息自带 [ts:] 前缀（精确到分）；session=线程 updatedAt（粗粒度） */
-  timeSource: "message" | "session";
-  role: "用户" | "助手";
-  text: string;
-  score: number;
-};
-
-const HIT_TEXT_MAX_CHARS = 260;
-
-/** 从 session key 归类会话形态（用于结果标注）。 */
-function sessionKindOf(sessionId: string): HistoryHit["sessionKind"] {
-  if (sessionId.startsWith("proactive:")) return "主动会话";
-  if (sessionId.startsWith("notes:")) return "笔记";
-  if (sessionId.startsWith("master:")) return "主会话";
-  if (sessionId.includes(":")) return "其他";
-  return "主会话";
-}
-
-/** CJK 按字 bigram + 连续 ASCII 词元，供朴素相关度打分。 */
-function tokenize(text: string): string[] {
-  const tokens: string[] = [];
-  for (const ascii of text.matchAll(/[a-zA-Z0-9_#@.]{2,}/g)) {
-    tokens.push(ascii[0].toLowerCase());
-  }
-  const cjk = text.replace(/[^\u4e00-\u9fff]/g, "");
-  for (let i = 0; i + 1 < cjk.length; i++) tokens.push(cjk.slice(i, i + 2));
-  if (cjk.length === 1) tokens.push(cjk);
-  return tokens;
-}
-
-/** 朴素相关度：query 词元在候选文本中的命中数（去重词元计权重）。 */
-function scoreText(queryTokens: string[], text: string): number {
-  if (queryTokens.length === 0 || !text) return 0;
-  const lower = text.toLowerCase();
-  let score = 0;
-  for (const t of new Set(queryTokens)) {
-    if (!t) continue;
-    let idx = lower.indexOf(t);
-    let hits = 0;
-    while (idx >= 0 && hits < 3) {
-      hits++;
-      idx = lower.indexOf(t, idx + t.length);
-    }
-    score += hits;
-  }
-  return score;
-}
-
-function extractTextContent(msg: { role: string; content?: unknown }): string | null {
-  if (msg.role !== "user" && msg.role !== "assistant") return null;
-  if (typeof msg.content === "string") return msg.content;
-  if (Array.isArray(msg.content)) {
-    const texts = msg.content
-      .filter((p) => p && typeof p === "object" && (p as { type?: string }).type === "text")
-      .map((p) => String((p as { text?: string }).text ?? ""));
-    return texts.length > 0 ? texts.join("\n") : null;
-  }
-  return null;
-}
-
-function formatTime(at: Date): string {
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return (
-    `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ` +
-    `${pad(at.getHours())}:${pad(at.getMinutes())}`
-  );
-}
-
-/**
- * 跨会话历史检索：在该 actor 名下的全部持久化线程（排除当前会话）里做
- * 关键词相关度检索，返回带时间的原文片段。recap/系统注入块不算原文，跳过。
- */
-export function searchCrossSessionHistory(
-  persistence: ChatThreadPersistence,
-  opts: { actorId: string; excludeSessionId?: string; query: string; k?: number },
-): HistoryHit[] {
-  const actorId = opts.actorId?.trim();
-  const query = opts.query?.trim();
-  if (!actorId || !query) return [];
-  const k = Number.isFinite(opts.k) && (opts.k as number) > 0 ? Math.min(20, Math.floor(opts.k as number)) : 6;
-  const queryTokens = tokenize(query);
-  if (queryTokens.length === 0) return [];
-
-  // exclude 语义（2026-10-10 真实数据探针校准）：运行时裸 actorId=当前活跃
-  // 线程（每轮落盘），master:{actorId}=boot 时 migrate 合并出的历史线程——
-  // 后者正是跨会话回查的正当目标，不得排除。只对称处理「传入 key 带
-  // master:/notes: 前缀」时连带排除其裸形式。
-  const excludeId = opts.excludeSessionId?.trim() || null;
-  const excludeKeys = new Set<string>();
-  if (excludeId) {
-    excludeKeys.add(excludeId);
-    if (excludeId.startsWith("master:")) excludeKeys.add(excludeId.slice("master:".length));
-    if (excludeId.startsWith("notes:")) excludeKeys.add(excludeId.slice("notes:".length));
-  }
-
-  const hits: HistoryHit[] = [];
-  for (const thread of persistence.getActorThreads(actorId)) {
-    if (excludeKeys.has(thread.sessionId)) continue;
-    const kind = sessionKindOf(thread.sessionId);
-    const sessionFallbackTime = formatTime(new Date(thread.updatedAt || Date.now()));
-    for (const msg of thread.messages) {
-      const raw = extractTextContent(msg);
-      if (!raw) continue;
-      // 摘要区/关键钉区是常驻注入的索引，不是"历史原文"——跳过防自引用
-      if (raw.includes("[session-recap]")) continue;
-      if (raw.includes("<system-reminder")) continue;
-      const prefixed = readMessageTimestampPrefix(raw);
-      const body = (prefixed ? prefixed.rest : raw).trim();
-      if (!body) continue;
-      const score = scoreText(queryTokens, body);
-      if (score <= 0) continue;
-      const ts = parseMessageTimestamp(raw);
-      hits.push({
-        sessionId: thread.sessionId,
-        sessionKind: kind,
-        // 线程 updatedAt 是"最后活跃时间"，把它渲染成精确时刻会把旧消息
-        // 显示成"刚刚"（2026-10-10 真实探针复现：10-09 的原话显示成 02:21，
-        // 恰好诱导「刚才你说」式错位）——必须加「约」并标注粗粒度来源。
-        time: ts ? formatTime(ts) : `约 ${sessionFallbackTime}`,
-        timeSource: ts ? "message" : "session",
-        role: msg.role === "user" ? "用户" : "助手",
-        text: body.length > HIT_TEXT_MAX_CHARS ? `${body.slice(0, HIT_TEXT_MAX_CHARS)}…` : body,
-        score,
-      });
-    }
-  }
-
-  hits.sort((a, b) => b.score - a.score || b.time.localeCompare(a.time));
-  return hits.slice(0, k);
-}
+import { unifiedRecall } from "../agent/unified-recall.js";
 
 export function registerMemoryRecallTools(
   toolRegistry: ToolRegistry,
@@ -240,7 +100,19 @@ export function registerMemoryRecallTools(
     const kRaw = Number(input.k);
     const k = Number.isFinite(kRaw) && kRaw > 0 ? Math.min(20, Math.floor(kRaw)) : 6;
 
-    const turns = gateway.searchEpisodic(context.sessionId, query, k);
+    const actorId = (context.actorId ?? context.userId ?? context.sessionId ?? "").trim();
+    // 统一召回权威源（scene=tool）：同一融合/门控/重排逻辑，只把最相关的轮次
+    // 按相关度降序返回；不再绕过权威源直接调网关按原始分取 top-k。
+    const result = await unifiedRecall({
+      actorId: actorId || undefined,
+      sessionId: context.sessionId,
+      query,
+      scene: "tool",
+      scope: "episodic",
+      limit: k,
+      deps: { gateway: gateway as never },
+    });
+    const turns = result.hits.filter((h) => h.source === "episodic" && h.turn).map((h) => h.turn!);
     if (turns.length === 0) {
       return {
         ok: true,
@@ -252,13 +124,13 @@ export function registerMemoryRecallTools(
 
     return {
       ok: true,
-      turns: turns.map((t) => ({
+      turns: turns.slice(0, k).map((t) => ({
         idx: t.idx,
         time: new Date(t.ts).toISOString().slice(0, 16).replace("T", " "),
         user: t.user,
         assistant: t.assistant,
       })),
-      message: `已按相关度返回 ${turns.length} 轮会话原文（idx 为会话内轮次序号，越大越新）。引用时忠实于原文，不要凭印象补细节。`,
+      message: `已按相关度返回 ${Math.min(turns.length, k)} 轮会话原文（idx 为会话内轮次序号，越大越新）。引用时忠实于原文，不要凭印象补细节。`,
     };
   });
 
@@ -273,17 +145,24 @@ export function registerMemoryRecallTools(
     const kRaw = Number(input.k);
     const k = Number.isFinite(kRaw) && kRaw > 0 ? Math.min(20, Math.floor(kRaw)) : 6;
 
-    const actorId = (context.userId ?? context.sessionId ?? "").trim();
+    // 连接权威 actorId 优先：旁聊 sessionId 是线程键（side:<账号>:<id>）不是身份
+    const actorId = (context.actorId ?? context.userId ?? context.sessionId ?? "").trim();
     if (!actorId) {
       return { ok: false, error: "无法确定用户身份（无 userId/sessionId），拒绝跨会话检索。" };
     }
 
-    const hits = searchCrossSessionHistory(persistence, {
+    // 同一权威源（scene=tool, scope=history）：概念扩展 + 门控 + 重排，
+    // 返回的条目按相关度降序，避免原始词法分数把噪声排在前面。
+    const result = await unifiedRecall({
       actorId,
-      excludeSessionId: context.sessionId,
+      sessionId: context.sessionId,
       query,
-      k,
+      scene: "tool",
+      scope: "history",
+      limit: k,
+      deps: { persistence },
     });
+    const hits = result.hits.filter((h) => h.source === "history");
     if (hits.length === 0) {
       return {
         ok: true,
@@ -294,10 +173,10 @@ export function registerMemoryRecallTools(
 
     return {
       ok: true,
-      hits: hits.map((h) => ({
-        time: h.time,
-        session: h.sessionKind,
-        role: h.role,
+      hits: hits.slice(0, k).map((h) => ({
+        time: h.time ?? "",
+        session: h.sessionKind ?? "其他",
+        role: h.role ?? "用户",
         text: h.text,
       })),
       message:

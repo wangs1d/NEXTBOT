@@ -11,7 +11,7 @@ const SAMPLE_MEMORY: AgentPromptMemoryContext = {
   relationshipGuidance: "warm",
   taskContext: "Handle the current user request only.",
   residentProfile: "【常驻画像】\n- 称呼：大哥\n- 姓名：王铭川",
-  narrativeRecall: "The user has been tracking AI news recently.",
+  memoryRecall: "【回忆证据】\n- The user has been tracking AI news recently.",
   memoryCurrentMission: "Check news and today's schedule.",
   currentTime: "2026-07-18 20:00:00",
 };
@@ -41,24 +41,24 @@ test("dynamic mode strips stable prompt fields and keeps dynamic ones", () => {
   assert.equal(sanitized?.toneGuidance, undefined);
   assert.equal(sanitized?.relationshipGuidance, undefined);
   assert.equal(sanitized?.taskContext?.includes("Handle the current user request only."), true);
-  assert.equal(sanitized?.narrativeRecall, SAMPLE_MEMORY.narrativeRecall);
+  assert.equal(sanitized?.memoryRecall, SAMPLE_MEMORY.memoryRecall);
   assert.equal(sanitized?.residentProfile, SAMPLE_MEMORY.residentProfile);
 });
 
-test("minimal mode keeps on-demand event recall block", () => {
+test("minimal mode keeps unified recall evidence block", () => {
   const kernel = new RuntimeKernel();
   kernel.update({ enabled: true, promptMode: "minimal" });
 
   const memory: AgentPromptMemoryContext = {
     ...SAMPLE_MEMORY,
-    eventRecall: "【事件回忆】\n- 2026/10/28 15:37 比价 小米15 → 最低 ¥1884（taobao） [完成]",
+    memoryRecall:
+      "【回忆证据】\n- 2026/10/28 15:37 比价 小米15 → 最低 ¥1884（taobao） [完成]",
   };
   const plan = kernel.planTurn("上次比价那个怎么样了", memory);
   const sanitized = kernel.sanitizePromptMemory(memory, plan);
 
   assert.equal(plan.promptMode, "minimal");
-  assert.equal(sanitized?.eventRecall, memory.eventRecall);
-  assert.equal(sanitized?.narrativeRecall, memory.narrativeRecall);
+  assert.equal(sanitized?.memoryRecall, memory.memoryRecall);
 });
 
 test("conversation_only mode collapses prompt memory to a micro prompt", () => {

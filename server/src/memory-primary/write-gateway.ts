@@ -16,6 +16,7 @@ import type { ApplyFactInput, ApplyFactOutcome, MemoryFact } from "./types.js";
 import type { MemoryPrimaryService } from "./service.js";
 import { taxonomyTagFor } from "../agentic-memory/field-taxonomy.js";
 import { canonicalSlotForPredicate, recognizedProfileSlot } from "./profile-slots.js";
+import { admitProfileFactWrite } from "./memory-boards.js";
 
 export interface ProfileOpInput {
   op: "ADD" | "UPDATE" | "DELETE";
@@ -116,6 +117,15 @@ export class MemoryWriteGateway {
   writeFact(actorId: string, input: ApplyFactInput): ApplyFactOutcome {
     const predicate = String(input.predicate ?? "").trim();
     if (!predicate) return { ok: false, reason: "empty" };
+    // 记忆板块写入准入（2026-12-31）：自动通道只允许写进画像板块的规范槽位/
+    // 白名单字段；整句自由谓词（旧夜间抽取的「用户关注演员…」等）一律拒收，
+    // 由调用方降级为情景记忆或丢弃。人工编辑（manual / user-edit）不受限。
+    const admission = admitProfileFactWrite({
+      predicate,
+      manual: input.manual === true,
+      sourceRef: input.sourceRef ?? null,
+    });
+    if (!admission.admit) return { ok: false, reason: "non_profile_board_field" };
     const slot = canonicalSlotForPredicate(predicate);
     const valueCheck = normalizeFieldAssignmentValue(String(input.value ?? ""), slot);
     if (valueCheck.reject) return { ok: false, reason: "field_value_mismatch" };

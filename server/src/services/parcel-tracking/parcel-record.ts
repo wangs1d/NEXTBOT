@@ -14,8 +14,10 @@ export type ParcelNode = {
   text: string;
   /** 该节点状态（快递100 的 status，覆盖式状态；可能缺省） */
   status?: ParcelStatus;
-  /** 节点所属网点/地区（快递100 的 areaName） */
+  /** 节点所属网点/地区（快递100 的 areaName；菜鸟的 city/facility） */
   area?: string;
+  /** 节点状态中文（菜鸟 statusDesc，如「已揽件」「派送中」；快递100 通道没有这个字段） */
+  statusText?: string;
   /** 节点经纬度（快递100 的 areaCenter：`lat,lng` 字符串转出来的） */
   lat?: number;
   lng?: number;
@@ -62,6 +64,10 @@ export type ParcelTrackingRecord = {
   carrierCode: ParcelCarrierCode | null;
   /** 承运商展示名 */
   carrierName: string | null;
+  /** 承运商品牌 logo（菜鸟 cp.cpLogUrl；拿不到为 null，前端回落色块首字） */
+  carrierLogo?: string | null;
+  /** 包裹当前所在城市（菜鸟 currentAddress，如「黔西南州」；只有城市级，没有经纬度） */
+  currentCity?: string | null;
   status: ParcelStatus;
   /** 状态最近一次变化的时刻 ms（推送判定「这是不是新变化」按它） */
   statusChangedAt: number;
@@ -95,6 +101,13 @@ export type ParcelTrackingRecord = {
   source: "chat" | "sms" | "notification" | "email" | "manual";
   /** 关联的台账条目 id（有则「已取件」时一并划掉台账） */
   ledgerEntryId?: string | null;
+  /**
+   * 商品/备注名（2026-12-31）：这张卡「买的是什么」。来源两个：
+   *   - 用户添加单号时自己填（最可靠）；
+   *   - 短信/通知里明确的商品字样（如《xxx》、"您购买的xxx"，保守提取，宁缺毋滥）。
+   * 拿不到就 null——卡片上不显示，绝不拿「您的包裹已到驿站」这类模板话术充数。
+   */
+  itemLabel?: string | null;
 };
 
 /** 每个用户的设置 */
@@ -120,6 +133,8 @@ export type ParcelTrackedView = {
   displayNo: string;
   carrierCode: string | null;
   carrierName: string | null;
+  carrierLogo: string | null;
+  currentCity: string | null;
   status: ParcelStatus;
   statusLabel: string;
   statusChangedAt: string;
@@ -134,7 +149,9 @@ export type ParcelTrackedView = {
   /** 最新节点时刻 ISO */
   latestAt: string | null;
   /** 时间轴（新→旧，最多 8 条） */
-  timeline: Array<{ at: string; text: string; area?: string }>;
+  timeline: Array<{ at: string; text: string; area?: string; statusText?: string }>;
   freeUntil: string | null;
   updatedAt: string;
+  /** 商品/备注名（拿不到为 null，卡片上不显示） */
+  itemLabel: string | null;
 };

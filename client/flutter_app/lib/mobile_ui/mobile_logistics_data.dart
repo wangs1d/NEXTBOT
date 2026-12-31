@@ -117,10 +117,13 @@ class TrackedParcel {
     this.carrierCode,
     this.badgeShort = "",
     this.badgeColor,
+    this.carrierLogo,
+    this.currentCity,
     this.status = "in_transit",
     this.statusLabel = "",
     this.pickupCode,
     this.pickedUp = false,
+    this.itemLabel,
     this.lockerName,
     this.lockerAddress,
     this.freeUntil,
@@ -139,10 +142,14 @@ class TrackedParcel {
   final String? carrierCode;
   final String badgeShort;
   final Color? badgeColor;
+  final String? carrierLogo;
+  final String? currentCity;
   final String status;
   final String statusLabel;
   final String? pickupCode;
   final bool pickedUp;
+  /// 商品名（卡面「买的是什么」小组件；服务端自动识别，拿不到为 null，不显示）
+  final String? itemLabel;
   final String? lockerName;
   final String? lockerAddress;
   final String? freeUntil;
@@ -175,9 +182,14 @@ class TrackedParcel {
       carrierCode: s(json["carrierCode"]).isEmpty ? null : s(json["carrierCode"]),
       badgeShort: badge is Map ? s(badge["short"]) : "",
       badgeColor: badge is Map ? _hex(badge["color"]?.toString()) : null,
+      carrierLogo: s(json["carrierLogo"] ?? (badge is Map ? badge["logo"] : null)).isEmpty
+          ? null
+          : s(json["carrierLogo"] ?? (badge is Map ? badge["logo"] : null)),
+      currentCity: s(json["currentCity"]).isEmpty ? null : s(json["currentCity"]),
       status: s(json["status"]).isEmpty ? "in_transit" : s(json["status"]),
       statusLabel: s(json["statusLabel"]),
       pickupCode: s(json["pickupCode"]).isEmpty ? null : s(json["pickupCode"]),
+      itemLabel: s(json["itemLabel"]).isEmpty ? null : s(json["itemLabel"]),
       pickedUp: json["pickedUp"] == true || s(json["pickedUpAt"]).isNotEmpty,
       lockerName: locker is Map ? (s(locker["name"]).isEmpty ? null : s(locker["name"])) : null,
       lockerAddress: locker is Map ? (s(locker["address"]).isEmpty ? null : s(locker["address"])) : null,
@@ -194,6 +206,7 @@ class TrackedParcel {
                 at: s(m["at"]),
                 text: s(m["text"]),
                 area: s(m["area"]).isEmpty ? null : s(m["area"]),
+                statusText: s(m["statusText"]).isEmpty ? null : s(m["statusText"]),
               ))
           .toList(growable: false),
     );
@@ -201,10 +214,11 @@ class TrackedParcel {
 }
 
 class TrackedNode {
-  const TrackedNode({required this.at, required this.text, this.area});
+  const TrackedNode({required this.at, required this.text, this.area, this.statusText});
   final String at;
   final String text;
   final String? area;
+  final String? statusText;
 }
 
 /// 只读线索（台账 / 手机通知）
@@ -259,4 +273,94 @@ Future<LogisticsData?> fetchLogisticsData({http.Client? client}) async {
   } catch (_) {
     return data;
   }
+}
+
+/// 「添加单号」的结果（`POST /api/dynamics/parcels/track`）。
+///
+/// 与 Agent 的 `parcel.track` 同一落点：服务端查一次写进追踪列表并唤醒后台扫描器。
+/// 查询结果级失败（need_phone / no_track 等）由服务端以 ok:false + error 返回。
+class ParcelTrackResult {
+  const ParcelTrackResult({
+    required this.ok,
+    this.error,
+    this.message,
+    this.needsPhoneTail = false,
+    this.parcel,
+  });
+
+  final bool ok;
+  final String? error;
+  final String? message;
+  final bool needsPhoneTail;
+  final TrackedParcel? parcel;
+
+  /// 给用户看的一句话（服务端 error 码 → 可读文案）
+  String get displayMessage {
+    switch (error) {
+      case "need_phone":
+        return "这个单号需要手机号后四位才能查（顺丰/中通）";
+      case "no_track":
+        return "已添加，暂时还没有物流轨迹（可能还没揽收），会继续盯着";
+      case "invalid_tracking_no":
+        return message ?? "这不像快递单号（至少 6 位数字字母）";
+      case "not_configured":
+      case "disabled":
+        return "快递查询暂时不可用，稍后再试";
+      case "rate_limited":
+      case "balance_exhausted":
+        return "查询太频繁了，稍后再试";
+      case "not_found":
+        return "没查到这个单号，确认一下单号和快递公司";
+      case "network":
+        return "网络开小差了，稍后再试";
+      default:
+        return message ?? "查询失败，稍后再试";
+    }
+  }
+}
+
+Future<ParcelTrackResult> trackParcel({
+  required String trackingNo,
+  String? com,
+  String? phoneTail,
+  http.Client? client,
+}) async {
+  final Uri uri = Uri.parse("${ApiConfig.httpBase}/api/dynamics/parcels/track");
+  final Map<String, dynamic> body = <String, dynamic>{
+    "trackingNo": trackingNo,
+    if ((com ?? "").trim().isNotEmpty) "com": com!.trim(),
+    if ((phoneTail ?? "").trim().isNotEmpty) "phoneTail": phoneTail!.trim(),
+  };
+  final http.Response res = client != null
+      ? await client.post(
+          uri,
+          headers: const <String, String>{"content-type": "application/json"},
+          body: jsonEncode(body),
+        )
+      : await NbHttp.post(
+          uri,
+          headers: const <String, String>{"content-type": "application/json"},
+          body: jsonEncode(body),
+        );
+  Map<String, dynamic> json = const <String, dynamic>{};
+  try {
+    final Object? decoded = jsonDecode(utf8.decode(res.bodyBytes));
+    if (decoded is Map) json = Map<String, dynamic>.from(decoded);
+  } catch (_) {
+    /* 非 JSON 响应按状态码兜底 */
+  }
+  final Object? rawParcel = json["parcel"];
+  final TrackedParcel? parcel = rawParcel is Map
+      ? TrackedParcel.fromJson(Map<String, dynamic>.from(rawParcel))
+      : null;
+  if (res.statusCode == 200 && json["ok"] == true) {
+    return ParcelTrackResult(ok: true, parcel: parcel);
+  }
+  return ParcelTrackResult(
+    ok: false,
+    error: (json["error"] ?? (res.statusCode == 503 ? "disabled" : "network")).toString(),
+    message: json["message"]?.toString(),
+    needsPhoneTail: json["needsPhoneTail"] == true || json["error"] == "need_phone",
+    parcel: parcel,
+  );
 }

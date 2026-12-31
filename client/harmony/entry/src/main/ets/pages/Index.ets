@@ -3,6 +3,7 @@ import { util } from '@kit.ArkTS';
 import { Prefs } from '../common/Prefs';
 import {
   bindWithCode,
+  clearAvatar,
   BindResult,
   Board,
   BoardSlot,
@@ -51,7 +52,7 @@ struct Index {
       this.routeHint = this.routeText(route);
     }
     if (this.bound) {
-      await this.refresh();
+      await this.refresh(false);
     } else {
       const cached: Board | null = await loadCachedBoard(ctx);
       this.applyBoard(cached, 0);
@@ -80,13 +81,13 @@ struct Index {
       return;
     }
     if (board.v === 2) {
-      const now: BoardSlot | undefined = board.now;
-      const next: BoardSlot | undefined = board.next;
-      if (now !== undefined) {
+      const now: BoardSlot | null | undefined = board.now;
+      const next: BoardSlot | null | undefined = board.next;
+      if (now !== undefined && now !== null) {
         this.boardChip = '现在';
         this.boardTitle = now.place !== undefined && now.place.length > 0 ? now.title + ' · ' + now.place : now.title;
         this.boardSub = board.say !== undefined ? board.say : '';
-      } else if (next !== undefined) {
+      } else if (next !== undefined && next !== null) {
         this.boardChip = '下一件';
         this.boardTitle = next.title;
         this.boardSub = next.place !== undefined ? next.place : (board.say !== undefined ? board.say : '');
@@ -108,9 +109,9 @@ struct Index {
     }
   }
 
-  async refresh(): Promise<void> {
+  async refresh(forceAvatar: boolean = false): Promise<void> {
     const ctx: common.UIAbilityContext = this.ctx();
-    const board: Board | null = await refreshAllForms(ctx);
+    const board: Board | null = await refreshAllForms(ctx, forceAvatar, false);
     const atStr: string = await Prefs.getString(ctx, KeySet.BOARD_AT, '0');
     this.applyBoard(board, Number.parseInt(atStr));
     const forms: FormEntry[] = await loadForms(ctx);
@@ -151,7 +152,7 @@ struct Index {
       this.bound = true;
       this.code = '';
       this.status = '绑定成功，已同步卡片';
-      await this.refresh();
+      await this.refresh(true);
     } else {
       this.status = '绑定失败：' + (res.error !== undefined ? res.error : '未知错误');
     }
@@ -165,6 +166,7 @@ struct Index {
     await Prefs.remove(ctx, KeySet.TOKEN_ID);
     await Prefs.remove(ctx, KeySet.BOARD_JSON);
     await Prefs.remove(ctx, KeySet.BOARD_AT);
+    await clearAvatar(ctx);
     this.bound = false;
     this.status = '已解绑，桌面卡片回到未绑定态';
     await pushAllForms(ctx);
@@ -177,7 +179,7 @@ struct Index {
     }
     this.busy = true;
     this.status = '同步中…';
-    await this.refresh();
+    await this.refresh(true);
     this.status = '已刷新 ' + this.cardCount + ' 张桌面卡片';
     this.busy = false;
   }
@@ -190,7 +192,7 @@ struct Index {
           .fontWeight(FontWeight.Bold)
           .fontColor('#F3F6F8')
           .width('100%')
-        Text('数字人 + 现在/下一件 + 倒计时 + 快递账单提醒，直接放在鸿蒙桌面')
+        Text('数字人 + 现在/下一件 + 倒计时 + 快递账单提醒，5 款卡片直接放在鸿蒙桌面')
           .fontSize(13)
           .fontColor('#A6F3F6F8')
           .margin({ top: 6 })
@@ -392,12 +394,12 @@ struct Index {
             .fontColor('#A6F3F6F8')
             .margin({ top: 8 })
             .width('100%')
-          Text('3. 选「今日 · 小 2×2」或「今日 · 宽 4×2」拖到桌面；长按卡片可改尺寸/移除')
+          Text('3. 选「今日 · 形象 / 面板 / 日程」（2×4 宽卡）或「今日 · 下一件 / 提醒」（2×2 小卡）拖到桌面')
             .fontSize(12)
             .fontColor('#A6F3F6F8')
             .margin({ top: 8 })
             .width('100%')
-          Text('4. 点卡片任意位置进入本页；4×2 右上麦克风直达对话，底部提醒条直达快递/账单')
+          Text('4. 点卡片任意位置进入本页；底部提醒条直达对应模块，点圆点可切换下一条提醒')
             .fontSize(12)
             .fontColor('#A6F3F6F8')
             .margin({ top: 8 })

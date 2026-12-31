@@ -167,7 +167,7 @@ export class UserByokProvider extends AbstractChatProvider {
       tools: ctx.toolSearchPrepared?.visibleTools,
       variant: ctx.tools ? "chat-tools" : "chat",
       includeRenderProtocol:
-        ctx.streamOpts?.ephemeralTurn !== true && ctx.streamOpts?.chatLanePureChat !== true,
+        ctx.streamOpts?.ephemeralTurn !== true,
       sessionId: ctx.sessionId,
     });
 

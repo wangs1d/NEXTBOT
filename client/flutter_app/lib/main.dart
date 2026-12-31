@@ -1864,11 +1864,11 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         // 确认本机 token 已死亡并清出注册表——立刻清本地注册状态、重新向
         // 厂商 SDK 申请 token 并上报，否则离线推送从此静默瘫痪。
         if (type == "push.re_register") {
-          debugPrint("[mobile-push] 收到 push.re_register，强制重报 token");
-          MobilePushRegistrar.reset();
-          if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
-            unawaited(MobilePushRegistrar.registerIfNeeded());
-          }
+          debugPrint("[mobile-push] 收到 push.re_register，强制刷新并重报 token");
+          // 服务端已把本机旧 token 判死清出注册表：必须清原生缓存 + 强制向 HMS
+          // 取新 token，否则又命中旧缓存把同一死 token 报回去（2026-12-31 根修）。
+          // 短时间重复到达的指令在 handleServerReRegister 内去重，只刷新一次。
+          unawaited(MobilePushRegistrar.handleServerReRegister());
         }
         if (type == "connection_error") {
           SphereEmbodimentMotionBridge.instance.setMainAgentLinked(false);
@@ -4332,8 +4332,10 @@ class _PrivateAiAppState extends State<PrivateAiApp>
         (dynamic e) => e is Map && e["actorId"]?.toString() == actorId,
       );
       if (registered) return;
-      debugPrint("[mobile-push] 服务端注册表无本机 token，强制重报 actorId=$actorId");
-      MobilePushRegistrar.reset();
+      debugPrint("[mobile-push] 服务端注册表无本机 token，强制刷新并重报 actorId=$actorId");
+      // 服务端已无本机条目（被回执 prune / 从未成功）：清原生缓存并强制向 HMS
+      // 重新申请，避免命中旧缓存 token 反复上报（2026-12-31 根修）。
+      MobilePushRegistrar.reset(forceRefreshToken: true);
       await MobilePushRegistrar.registerIfNeeded();
     } catch (e) {
       debugPrint("[mobile-push] 在册自检失败（下轮连接再试）: $e");

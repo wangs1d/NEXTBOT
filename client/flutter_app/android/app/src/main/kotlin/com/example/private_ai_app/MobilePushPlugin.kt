@@ -27,10 +27,22 @@ import java.util.concurrent.atomic.AtomicReference
  *      APK 内 app_id 依旧是上一个应用，HMS 必然拿不到 token。
  *   2) AGC 后台登记的签名指纹与实际签名一致（HMS 注册强校验）
  *
+ * ── token 生命周期统一（2026-12-31 修订）──
+ * 本地缓存只是「HMS 当前 token 的落盘镜像」，**绝不当成可独立信任的真相**：
+ *   - 缓存必须带「属于哪个 AGC app_id」元数据；app_id 不匹配（含旧版本没有
+ *     app_id 的遗留缓存）→ **立即删除**，并走 HMS getToken 重新取。
+ *   - 不再有任何 TTL / 快路径：每次 getPushToken 都向 HMS getToken 取当前值，
+ *     与缓存不一致就立刻覆盖缓存，确保本地 token 永远是当前可用的那一个。
+ *   - HMS getToken 失败 / 返回空 → 缓存无法证明仍可用 → **立即删除**并返回
+ *     token="" + err（不再回退旧缓存标 stale 上报，死 token 不会再被报上去）。
+ *   - 服务端回执判死 token 后下发 push.re_register → Dart 先调 [invalidatePushToken]
+ *     清缓存，再带 forceRefresh=true 调 getPushToken，强制向 HMS 取新 token。
+ *
  * 契约（getPushToken 返回值）：
  *   {"provider":"huawei","configured":false}                       —— 无 AGC 配置（Dart 放弃）
- *   {"provider":"huawei","configured":true,"token":""}             —— token 未就绪（Dart 退避重试）
- *   {"provider":"huawei","configured":true,"token":"<rid>"}        —— 就绪（Dart 上报服务端）
+ *   {"provider":"huawei","configured":true,"token":"","err":"..."}  —— 取不到（Dart 退避重试/上报）
+ *   {"provider":"huawei","configured":true,"token":"<rid>",
+ *    "source":"hms","stale":false,"updatedAt":<ms>}                 —— 就绪（Dart 上报服务端）
  */
 class MobilePushPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     private var channel: MethodChannel? = null
@@ -55,15 +67,8 @@ class MobilePushPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         channel = MethodChannel(binding.binaryMessenger, CHANNEL_NAME).also {
             it.setMethodCallHandler(this)
         }
-        appId = readAgConnectAppId(binding.applicationContext)
-    }
-
-    /** 从 assets 读取 AGC 配置的应用 ID（getToken 需要）；缺文件 = 未配置推送 */
-    private fun readAgConnectAppId(context: Context): String? = try {
-        val raw = context.assets.open("agconnect-services.json").bufferedReader().use { it.readText() }
-        JSONObject(raw).getJSONObject("client").optString("app_id").takeIf { it.isNotEmpty() }
-    } catch (_: Exception) {
-        null
+        instanceChannel = channel
+        appId = agcAppId(binding.applicationContext)
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -78,6 +83,13 @@ class MobilePushPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 }
                 result.success(PushTokenService.takeAll(context))
             }
+            // 清掉本地 token 缓存（服务端回执判死后由 Dart 调用）：下一次 getPushToken
+            // 必须重新向 HMS 申请，杜绝把已判死的旧缓存 token 再报上去。
+            "invalidatePushToken" -> {
+                val context = appContext
+                if (context != null) clearCache(context)
+                result.success(true)
+            }
             "getPushToken" -> {
                 val context = appContext
                 val id = appId
@@ -85,20 +97,14 @@ class MobilePushPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     result.success(mapOf("provider" to PROVIDER, "configured" to false))
                     return
                 }
-                // 快路径：PushTokenService.onNewToken 已缓存 token（系统事件回调，
-                // 后台也会送达）→ 立即返回，无需等 getToken 网络握手
-                val cached = try {
-                    context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                        .getString(KEY_TOKEN, null)
-                } catch (_: Exception) {
-                    null
+                // 缓存只是镜像：app_id 不匹配（含无元数据的旧缓存）立即删除，绝不使用。
+                val cached = readCache(context)
+                if (cached != null && cached.appId != id) {
+                    clearCache(context)
                 }
-                if (!cached.isNullOrEmpty()) {
-                    result.success(mapOf("provider" to PROVIDER, "configured" to true, "token" to cached))
-                    return
-                }
-                // 慢路径：getToken 是阻塞调用（SDK 内部走网络），必须离开主线程；
-                // 成功后写缓存，供后续快路径命中；失败把 HMS 报错带出（远程诊断用）。
+                // 慢路径（唯一路径）：每次都以 HMS getToken 为准，不再有「缓存快路径」
+                // 和 TTL。getToken 是阻塞调用（SDK 内部走网络），必须离开主线程；
+                // 成功后写缓存（带 app_id），与旧值不同直接覆盖。
                 //
                 // 2026-11-22 加固：HMS 可能永不返回（见 tokenInFlight 注释）。这里
                 // 用「单线程闸 + 15s 超时」把挂死转成一条可见错误，Dart 侧照常退避
@@ -109,6 +115,7 @@ class MobilePushPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             "provider" to PROVIDER,
                             "configured" to true,
                             "token" to "",
+                            "source" to "none",
                             "err" to "getToken in flight (previous attempt still running)",
                         )
                     )
@@ -144,22 +151,30 @@ class MobilePushPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     var err = errRef.get()
                     if (err.isEmpty() && token.isEmpty()) err = "getToken returned empty"
                     if (token.isNotEmpty()) {
-                        try {
-                            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                                .edit().putString(KEY_TOKEN, token).apply()
-                        } catch (_: Exception) {
-                        }
+                        writeCache(context, token, id)
+                    } else {
+                        // 取不到可用 token：本地缓存已无法证明有效 → 立即删除，绝不回退上报。
+                        clearCache(context)
                     }
                     tokenInFlight = false
                     mainHandler.post {
-                        result.success(
-                            mapOf(
-                                "provider" to PROVIDER,
-                                "configured" to true,
-                                "token" to token,
-                                "err" to err,
-                            )
-                        )
+                        val payload = HashMap<String, Any?>()
+                        payload["provider"] = PROVIDER
+                        payload["configured"] = true
+                        if (token.isNotEmpty()) {
+                            payload["token"] = token
+                            payload["source"] = "hms"
+                            payload["stale"] = false
+                            payload["updatedAt"] = System.currentTimeMillis()
+                            if (err.isNotEmpty()) payload["err"] = err
+                        } else {
+                            payload["token"] = ""
+                            payload["source"] = "none"
+                            payload["stale"] = false
+                            payload["updatedAt"] = 0L
+                            payload["err"] = err
+                        }
+                        result.success(payload)
                     }
                 }
             }
@@ -168,8 +183,51 @@ class MobilePushPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
-        channel?.setMethodCallHandler(null)
+        val ch = channel
+        ch?.setMethodCallHandler(null)
+        if (instanceChannel === ch) instanceChannel = null
         channel = null
+    }
+
+    private data class CachedToken(val token: String, val appId: String, val savedAt: Long)
+
+    private fun readCache(context: Context): CachedToken? = try {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val token = prefs.getString(KEY_TOKEN, null)
+        if (token.isNullOrEmpty()) {
+            null
+        } else {
+            CachedToken(
+                token = token,
+                appId = prefs.getString(KEY_TOKEN_APP_ID, null) ?: "",
+                savedAt = prefs.getLong(KEY_TOKEN_AT, 0L),
+            )
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun writeCache(context: Context, token: String, appId: String) {
+        try {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_TOKEN, token)
+                .putString(KEY_TOKEN_APP_ID, appId)
+                .putLong(KEY_TOKEN_AT, System.currentTimeMillis())
+                .apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    /** 立即删除本地 token 缓存：不匹配 / 取不到可用 token 时都走这里。 */
+    private fun clearCache(context: Context) {
+        try {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .remove(KEY_TOKEN)
+                .remove(KEY_TOKEN_APP_ID)
+                .remove(KEY_TOKEN_AT)
+                .apply()
+        } catch (_: Exception) {
+        }
     }
 
     companion object {
@@ -177,8 +235,34 @@ class MobilePushPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         private const val PROVIDER = "huawei"
         const val PREFS = "pai_push"
         const val KEY_TOKEN = "hms_token"
+        const val KEY_TOKEN_APP_ID = "hms_token_app_id"
+        const val KEY_TOKEN_AT = "hms_token_at"
 
         /** 单次 getToken 的等待上限：超时按错误返回，不让 Dart 侧无限 await。 */
         private const val TOKEN_TIMEOUT_MS = 15_000L
+
+        /** 当前引擎的 MethodChannel（PushTokenService.onNewToken 回调 Dart 用） */
+        @Volatile
+        private var instanceChannel: MethodChannel? = null
+
+        /** 从 assets 读取 AGC 配置的应用 ID（getToken 需要）；缺文件 = 未配置推送 */
+        fun agcAppId(context: Context): String? = try {
+            val raw = context.assets.open("agconnect-services.json").bufferedReader().use { it.readText() }
+            JSONObject(raw).getJSONObject("client").optString("app_id").takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
+
+        /** onNewToken 刷新 token 后通知 Dart 立即重报（必须主线程投递） */
+        fun notifyTokenRefreshed(token: String) {
+            val ch = instanceChannel ?: return
+            Handler(Looper.getMainLooper()).post {
+                try {
+                    ch.invokeMethod("onTokenRefreshed", mapOf("token" to token))
+                } catch (_: Exception) {
+                    // 引擎可能已销毁，忽略
+                }
+            }
+        }
     }
 }

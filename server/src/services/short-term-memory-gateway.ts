@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Bm25LiteIndex } from "../agent/retrieval/bm25-lite.js";
 import { unifiedMemoryScore } from "./memory-record-utils.js";
 import { stripDisplayProtocol } from "../utils/stream-marker-guard.js";
-import { USER_FACT_RE, USER_PREFERENCE_RE, classifyMemorySentence } from "./memory-signal-rules.js";
+import { USER_FACT_RE, USER_PREFERENCE_RE, classifyMemorySentence, classifyTransientState } from "./memory-signal-rules.js";
 import {
   emotionalSalience,
   emotionMatchScore,
@@ -13,6 +13,23 @@ import {
   mergeEmotionSignals,
   type EmotionSignal,
 } from "./emotion-memory.js";
+import {
+  segmentEpisodes,
+  type EpisodicEpisodeSegment,
+} from "./episodic-segmenter.js";
+export type { EpisodicEpisodeSegment } from "./episodic-segmenter.js";
+
+export type EpisodicSearchHit = {
+  turn: EpisodicTurn;
+  /** 统一记忆打分（相关度×时效×情绪显著性），用于排序 */
+  score: number;
+  /** 纯相关度（0~1，未乘时效/情绪），用于阈值门控 */
+  relevance: number;
+  /** BM25 归一化原始分（0~1） */
+  bm25: number;
+  /** 命中轮次所属事件段 id（仅索引展示，注入的永远是原文） */
+  episodeId?: string;
+};
 
 export type TaskStackEntry = {
   taskId: string;
@@ -371,6 +388,8 @@ export class ShortTermMemoryGatewayService {
   private persistChain: Promise<void> = Promise.resolve();
   /** 会话级 BM25 索引缓存（searchEpisodic 用），key = sessionId */
   private episodicBmCache = new Map<string, { idx: Bm25LiteIndex; count: number; firstIdx: number }>();
+  /** 事件切段缓存（按 firstIdx/count 失效，确定性纯计算） */
+  private episodeCache = new Map<string, { firstIdx: number; count: number; episodes: EpisodicEpisodeSegment[] }>();
 
   constructor(filePath?: string) {
     this.filePath =
@@ -601,6 +620,13 @@ export class ShortTermMemoryGatewayService {
     sessionId: string,
     currentInput?: string,
     understanding?: import("../agent/task-router.js").TurnUnderstanding,
+    /**
+     * 2026-12-31 终稿：每轮注入收敛为「轮次引导」——只保留确定性行为信号
+     * （短 ping 防带跑、悬空问句抑制、话题切换信号）；active/paused/completed
+     * 等任务上下文（在办目标/任务摘要）不再每轮注入（与 12-31 待办下线同规）。
+     * full 仅保留给测试/显式查询路径。
+     */
+    mode: "full" | "guidance" = "full",
   ): string | undefined {
     const state = this.getTaskState(sessionId);
     const active = state.tasks.find((task) => task.taskId === state.activeTaskId) ?? null;
@@ -611,7 +637,7 @@ export class ShortTermMemoryGatewayService {
     // P2：读取路径 TTL 清理——陈年 openLoops/agentCommitments 到期即不再注入。
     if (memory) this.pruneLoopEntries(sessionId, memory);
     const focus = this.resolveTurnFocus(currentInput, active, memory);
-    const includeTaskScopedMemory = focus.includeTaskScopedMemory;
+    const includeTaskScopedMemory = focus.includeTaskScopedMemory && mode === "full";
 
     // P2 短 ping 防带跑：无活动任务时，称呼/寒暄式超短消息（"小弟"/"在吗"）
     // 结构上不携带新指令，显式告知 LLM 只回应这一声本身——"小弟"被拿去回答
@@ -896,6 +922,8 @@ export class ShortTermMemoryGatewayService {
       for (const sentence of this.splitSentences(userText)) {
         const s = sentence.replace(/[。！？!?]/g, "").trim();
         if (s.length >= 2 && s.length <= 24 && this.isEntityLike(s)) {
+          // 瞬时状态（好饿/在开会/在忙）只留在原话窗口，不进事实台账
+          if (classifyTransientState(s)) continue;
           candidates.push({ kind: "fact", sentence: s });
           break;
         }
@@ -977,6 +1005,15 @@ export class ShortTermMemoryGatewayService {
    * 前端修剪（超 EPISODIC_MAX_TURNS）时整体重建。
    */
   searchEpisodic(sessionId: string, query: string, k = EPISODIC_SEARCH_K): EpisodicTurn[] {
+    return this.searchEpisodicScored(sessionId, query, k).map((h) => h.turn);
+  }
+
+  /**
+   * 带分数的会话内检索（2026-12-31）：供程序侧召回控制器做阈值门控与预算裁剪。
+   * 排序口径不变（BM25 + 覆盖余弦兜底 + 情绪加成 + unifiedMemoryScore），
+   * 额外暴露 relevance（纯相关度）与 bm25 归一化分，命中轮次附事件段 id。
+   */
+  searchEpisodicScored(sessionId: string, query: string, k = EPISODIC_SEARCH_K): EpisodicSearchHit[] {
     const epi = this.data.episodic?.[sessionId];
     if (!epi || epi.turns.length === 0) return [];
     const q = normalizeInput(query);
@@ -989,14 +1026,21 @@ export class ShortTermMemoryGatewayService {
 
     // 触景生情（P1）：query 带情绪时，同情绪的历史轮次获得相关性加成。
     const queryEmotion = inferEmotionFromText(q);
+    const episodes = this.getEpisodes(sessionId);
+    const episodeByTurn = new Map<number, string>();
+    for (const episode of episodes) {
+      for (const idx of episode.turnIdxs) episodeByTurn.set(idx, episode.id);
+    }
 
     const scored = epi.turns.map((turn) => {
       const userScore = this.episodicCosine(turn.user, q);
       const assistantScore = this.episodicCosine(turn.assistant, q);
       const cosine = Math.max(userScore, assistantScore * 0.9);
       const rawBm25 = bm25Hits.get(String(turn.idx)) ?? 0;
-      // BM25 原始分平滑到 (0,1)（单调：分越高越接近 1），与余弦同尺度可比
-      const bm25Norm = rawBm25 > 0 ? rawBm25 / (rawBm25 + 3) : 0;
+      // BM25 原始分平滑到 (0,1)（单调：分越高越接近 1），与余弦同尺度可比。
+      // 2026-12-31 收紧标定（分母 3→8）：旧标定下单字面命中就有 ~0.5，无法做召回阈值门控；
+      // 收紧后单 token 命中 ≈0.25–0.3、多 token 命中才进 0.45+。
+      const bm25Norm = rawBm25 > 0 ? rawBm25 / (rawBm25 + 8) : 0;
       const lexical = Math.max(bm25Norm, cosine * 0.85);
       // 情绪相似度只在 query 有明显情绪时生效（中性 query 不改变排序）
       const emotionRelevance = emotionMatchScore(queryEmotion, turn.emotion) * 0.18;
@@ -1012,7 +1056,7 @@ export class ShortTermMemoryGatewayService {
               emotionalSalience: salience,
             })
           : 0;
-      return { turn, score };
+      return { turn, score, relevance, bm25: bm25Norm };
     });
 
     // 词法检索只保留有实际命中的轮次（>0），再按近因偏置排序（同分取更新的）
@@ -1023,13 +1067,41 @@ export class ShortTermMemoryGatewayService {
 
     // 去重：同一 idx 只保留一次
     const seen = new Set<number>();
-    const out: EpisodicTurn[] = [];
+    const out: EpisodicSearchHit[] = [];
     for (const h of hits) {
       if (seen.has(h.turn.idx)) continue;
       seen.add(h.turn.idx);
-      out.push(h.turn);
+      const episodeId = episodeByTurn.get(h.turn.idx);
+      out.push({ ...h, ...(episodeId ? { episodeId } : {}) });
     }
     return out;
+  }
+
+  /**
+   * 会话内事件切段（确定性、零 LLM）：按时间间隔/话题切换把逐轮流水切成事件段。
+   * 段内 gist/keywords 仅作检索索引，不参与注入；返回按时间升序。
+   */
+  getEpisodes(sessionId: string): EpisodicEpisodeSegment[] {
+    const epi = this.data.episodic?.[sessionId];
+    if (!epi || epi.turns.length === 0) return [];
+    const firstIdx = epi.turns[0]?.idx ?? -1;
+    const cached = this.episodeCache.get(sessionId);
+    if (cached && cached.firstIdx === firstIdx && cached.count === epi.turns.length) {
+      return cached.episodes;
+    }
+    const episodes = segmentEpisodes(epi.turns);
+    if (this.episodeCache.size >= 200) this.episodeCache.clear();
+    this.episodeCache.set(sessionId, { firstIdx, count: epi.turns.length, episodes });
+    return episodes;
+  }
+
+  /**
+   * 统一检索索引（recall-index）同步用：返回某会话的保真轮次原文只读视图。
+   * 不参与本会话检索（仍走 searchEpisodicScored）；只供索引投影逐轮 upsert。
+   */
+  getEpisodicTurns(sessionId: string): EpisodicTurn[] {
+    const epi = this.data.episodic?.[sessionId];
+    return epi ? epi.turns.slice() : [];
   }
 
   /** 词法相关度（分数>0 即视为命中）：英文 token 集合命中率 与 中文 2-gram 命中率 取最大值。

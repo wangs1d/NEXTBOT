@@ -1,0 +1,547 @@
+{
+  "code": "done",
+  "sessionId": "probe-butler-e2e4",
+  "text": "我下周要去杭州出差，帮我盯着高铁票，开售了就提醒我买",
+  "elapsedMs": 5299,
+  "done": {
+    "sessionId": "probe-butler-e2e4",
+    "finalText": "下周的日历我翻了一遍，目前没有查到你的日程记录。不过你让我盯着高铁票这件事，还缺几个关键信息。\n\n你从哪个城市出发？下周哪一天走、坐哪趟大概几点，以及是否要买返程票？\n\n等你把这些说清楚，我就把开售时间提醒设好，到点直接叫你。",
+    "messageId": "assistant-probe-mybnw1y5-b3",
+    "traceId": "probe-mybnw1y5",
+    "threadId": "probe-butler-e2e4",
+    "order": 1798727466463,
+    "bubbles": [
+      {
+        "id": "assistant-probe-mybnw1y5",
+        "text": "下周的日历我翻了一遍，目前没有查到你的日程记录。不过你让我盯着高铁票这件事，还缺几个关键信息。",
+        "order": 1798727466463
+      },
+      {
+        "id": "assistant-probe-mybnw1y5-b2",
+        "text": "你从哪个城市出发？下周哪一天走、坐哪趟大概几点，以及是否要买返程票？",
+        "order": 1798727466989
+      },
+      {
+        "id": "assistant-probe-mybnw1y5-b3",
+        "text": "等你把这些说清楚，我就把开售时间提醒设好，到点直接叫你。",
+        "order": 1798727467394
+      }
+    ],
+    "progressPreview": true,
+    "utterance": {
+      "id": "probe-mybnw1y5",
+      "segments": 1,
+      "keptSegments": 1,
+      "collapse": false,
+      "collapseReason": "none",
+      "bookkeepingOnly": false
+    },
+    "toolCalls": []
+  },
+  "toolCalls": [
+    {
+      "t": "+2.3s",
+      "name": "brain.recall",
+      "args": "\"\""
+    },
+    {
+      "t": "+2.3s",
+      "name": "clock.get_user_location",
+      "args": "\"\""
+    },
+    {
+      "t": "+3.2s",
+      "name": "calendar",
+      "args": "\"\""
+    }
+  ],
+  "events": [
+    {
+      "t": "+1.2s",
+      "type": "agent.location_tracking_config",
+      "payload": {
+        "mode": "continuous",
+        "intervalSec": 300
+      }
+    },
+    {
+      "t": "+1.2s",
+      "type": "agent.geofence_sync",
+      "payload": {
+        "fences": [],
+        "syncedAt": "2026-12-31T14:31:03.718Z"
+      }
+    },
+    {
+      "t": "+1.7s",
+      "type": "agent.embodiment.patch",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "mood": "listening",
+        "energy": 0.65,
+        "caption": "正在聆听…",
+        "source": "user_message"
+      }
+    },
+    {
+      "t": "+1.7s",
+      "type": "chat.message_received",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "messageId": "probe-mybnw1y5",
+        "receivedAt": 1798727464171,
+        "order": 1798727464159
+      }
+    },
+    {
+      "t": "+1.7s",
+      "type": "chat.turn_started",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4",
+        "t0": 1798727464171
+      }
+    },
+    {
+      "t": "+1.7s",
+      "type": "chat.intent_detected",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4",
+        "mode": "chat",
+        "reasons": [
+          "unified_turn"
+        ]
+      }
+    },
+    {
+      "t": "+1.7s",
+      "type": "agent.location_request",
+      "payload": {
+        "jobId": "c88c627b-ba7f-47f4-a11e-0aa99e28b955",
+        "reason": "turn:chat"
+      }
+    },
+    {
+      "t": "+2.3s",
+      "type": "tool.call",
+      "payload": {
+        "toolName": "brain.recall",
+        "input": {
+          "query": "用户出发城市 常住地 高铁 出差"
+        },
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4"
+      }
+    },
+    {
+      "t": "+2.3s",
+      "type": "chat.execution_event",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4",
+        "eventId": "evt-1798727464780-19",
+        "kind": "tool_call",
+        "at": 1798727464780,
+        "toolCall": {
+          "id": "probe-mybnw1y5:brain.recall",
+          "name": "brain.recall",
+          "argsPreview": "{\"query\":\"用户出发城市 常住地 高铁 出差\"}"
+        }
+      }
+    },
+    {
+      "t": "+2.3s",
+      "type": "tool.call",
+      "payload": {
+        "toolName": "clock.get_user_location",
+        "input": {},
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4"
+      }
+    },
+    {
+      "t": "+2.3s",
+      "type": "chat.execution_event",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4",
+        "eventId": "evt-1798727464781-20",
+        "kind": "tool_call",
+        "at": 1798727464781,
+        "toolCall": {
+          "id": "probe-mybnw1y5:clock.get_user_location",
+          "name": "clock.get_user_location",
+          "argsPreview": ""
+        }
+      }
+    },
+    {
+      "t": "+2.5s",
+      "type": "tool.result",
+      "payload": {
+        "toolName": "brain.recall",
+        "ok": true,
+        "result": {
+          "ok": true,
+          "actorId": "probe-butler-e2e4",
+          "query": "用户出发城市 常住地 高铁 出差",
+          "items": [],
+          "domain": "semantic",
+          "mode": "cross_domain",
+          "note": "历史记忆检索结果，可能来自较早的对话，并非用户本轮陈述；标注「助手当时说的」的条目是助手自己的历史发言（含未消解的『我/你』代词），不能当作用户事实；只回答用户这轮问的内容，不要罗列全部条目；与当前对话冲突时，以用户最新消息为准。"
+        },
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4"
+      }
+    },
+    {
+      "t": "+2.5s",
+      "type": "chat.execution_event",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4",
+        "eventId": "evt-1798727465005-21",
+        "kind": "tool_result",
+        "at": 1798727465005,
+        "toolResult": {
+          "id": "probe-mybnw1y5:brain.recall",
+          "name": "brain.recall",
+          "ok": true,
+          "elapsedMs": 0
+        }
+      }
+    },
+    {
+      "t": "+2.5s",
+      "type": "tool.result",
+      "payload": {
+        "toolName": "clock.get_user_location",
+        "ok": true,
+        "result": {
+          "ok": true,
+          "city": "杭州",
+          "district": "",
+          "region": "",
+          "country": "",
+          "address": "浙江省杭州市拱墅区天水街道天巢花苑",
+          "township": "天水街道",
+          "poi": "天巢花苑",
+          "poiDistanceMeters": 0,
+          "timezone": "",
+          "location": "浙江省杭州市拱墅区天水街道天巢花苑",
+          "latitude": 30.2741,
+          "longitude": 120.1551,
+          "geoSource": "client-gps",
+          "message": "根据GPS 定位，用户当前位于：浙江省杭州市拱墅区天水街道天巢花苑。用户问「我在哪」时应按 address/location 答到街道/门牌/地标这一级，不要只回答城市或区县；本结果只代表此刻位置，不代表家/公司；用户问家/公司在哪个城市时调用 place 工具按需查询，不要用本结果的城市顶替。经纬度仅供工具调用入参，禁止向用户展示坐标数字。"
+        },
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4"
+      }
+    },
+    {
+      "t": "+2.5s",
+      "type": "chat.execution_event",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4",
+        "eventId": "evt-1798727465006-22",
+        "kind": "tool_result",
+        "at": 1798727465006,
+        "toolResult": {
+          "id": "probe-mybnw1y5:clock.get_user_location",
+          "name": "clock.get_user_location",
+          "preview": "根据GPS 定位，用户当前位于：浙江省杭州市拱墅区天水街道天巢花苑。用户问「我在哪」时应按 address/location 答到街道/门牌/地标这一级，不要只回答城市或区县；本结果只代表此刻位置，不代表家/公司；用户问家/公司在哪个城市时调用 place 工具按需查询，不要用本结果的城市顶替。经纬度仅供工具调用入参，禁止向用户展示坐标数字。",
+          "ok": true,
+          "elapsedMs": 0
+        }
+      }
+    },
+    {
+      "t": "+3.2s",
+      "type": "tool.call",
+      "payload": {
+        "toolName": "calendar",
+        "input": {
+          "action": "list_tasks",
+          "from": "2026-12-31T22:31:04+08:00",
+          "to": "2027-01-15T23:59:00+08:00"
+        },
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4"
+      }
+    },
+    {
+      "t": "+3.2s",
+      "type": "chat.execution_event",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4",
+        "eventId": "evt-1798727465710-23",
+        "kind": "tool_call",
+        "at": 1798727465710,
+        "toolCall": {
+          "id": "probe-mybnw1y5:calendar",
+          "name": "calendar",
+          "argsPreview": "{\"action\":\"list_tasks\",\"from\":\"2026-12-31T22:31:04+08:00\",\"to\":\"2027-01-15T23:59:00+08:00\"}"
+        }
+      }
+    },
+    {
+      "t": "+3.2s",
+      "type": "tool.result",
+      "payload": {
+        "toolName": "calendar",
+        "ok": true,
+        "result": {
+          "ok": true,
+          "from": "2027-01-03T16:00:00.000Z",
+          "to": "2027-01-10T16:00:00.000Z",
+          "rangeLabel": "下周",
+          "rangeFromUserText": true,
+          "count": 0,
+          "tasks": [],
+          "action": "list_tasks"
+        },
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4"
+      }
+    },
+    {
+      "t": "+3.2s",
+      "type": "chat.execution_event",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4",
+        "eventId": "evt-1798727465713-24",
+        "kind": "tool_result",
+        "at": 1798727465713,
+        "toolResult": {
+          "id": "probe-mybnw1y5:calendar",
+          "name": "calendar",
+          "ok": true,
+          "elapsedMs": 0
+        }
+      }
+    },
+    {
+      "t": "+3.9s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "messageId": "assistant-probe-mybnw1y5",
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4",
+        "chunk": "下周的日历我翻了一遍，目前没有查到你的日程记录。",
+        "sequence": 1,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+3.9s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "messageId": "assistant-probe-mybnw1y5",
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4",
+        "chunk": "下周的日历我翻了一遍，目前没有查到你的日程记录。",
+        "sequence": 1,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+4.0s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "messageId": "assistant-probe-mybnw1y5",
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4",
+        "chunk": "不过你让我盯着高铁票这件事，还缺几个关键信息。",
+        "sequence": 2,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+4.0s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "messageId": "assistant-probe-mybnw1y5",
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4",
+        "chunk": "不过你让我盯着高铁票这件事，还缺几个关键信息。",
+        "sequence": 2,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+4.5s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "messageId": "assistant-probe-mybnw1y5",
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4",
+        "chunk": "你从哪个城市出发？",
+        "sequence": 3,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+4.5s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "messageId": "assistant-probe-mybnw1y5",
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4",
+        "chunk": "你从哪个城市出发？",
+        "sequence": 3,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+4.5s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "messageId": "assistant-probe-mybnw1y5",
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4",
+        "chunk": "下周哪一天走、坐哪趟大概几点，以及是否要买返程票？",
+        "sequence": 4,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+4.5s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "messageId": "assistant-probe-mybnw1y5",
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4",
+        "chunk": "下周哪一天走、坐哪趟大概几点，以及是否要买返程票？",
+        "sequence": 4,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+4.9s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "messageId": "assistant-probe-mybnw1y5",
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4",
+        "chunk": "等你把这些说清楚，我就把开售时间提醒设好，到点直接叫你。",
+        "sequence": 5,
+        "phase": "stream",
+        "final": false
+      }
+    },
+    {
+      "t": "+4.9s",
+      "type": "chat.turn_progress",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "messageId": "assistant-probe-mybnw1y5",
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4",
+        "chunk": "等你把这些说清楚，我就把开售时间提醒设好，到点直接叫你。",
+        "sequence": 5,
+        "phase": "stream",
+        "kind": "text",
+        "final": false
+      }
+    },
+    {
+      "t": "+4.9s",
+      "type": "agent.embodiment.patch",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "mood": "happy",
+        "energy": 0.55,
+        "caption": null,
+        "source": "assistant_done"
+      }
+    },
+    {
+      "t": "+4.9s",
+      "type": "chat.assistant_speech",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "messageId": "assistant-probe-mybnw1y5",
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4",
+        "chunk": "",
+        "sequence": 6,
+        "phase": "stream",
+        "final": true,
+        "finalText": "下周的日历我翻了一遍，目前没有查到你的日程记录。不过你让我盯着高铁票这件事，还缺几个关键信息。\n\n你从哪个城市出发？下周哪一天走、坐哪趟大概几点，以及是否要买返程票？\n\n等你把这些说清楚，我就把开售时间提醒设好，到点直接叫你。",
+        "hasIncrements": true
+      }
+    },
+    {
+      "t": "+4.9s",
+      "type": "chat.assistant_done",
+      "payload": {
+        "sessionId": "probe-butler-e2e4",
+        "finalText": "下周的日历我翻了一遍，目前没有查到你的日程记录。不过你让我盯着高铁票这件事，还缺几个关键信息。\n\n你从哪个城市出发？下周哪一天走、坐哪趟大概几点，以及是否要买返程票？\n\n等你把这些说清楚，我就把开售时间提醒设好，到点直接叫你。",
+        "messageId": "assistant-probe-mybnw1y5-b3",
+        "traceId": "probe-mybnw1y5",
+        "threadId": "probe-butler-e2e4",
+        "order": 1798727466463,
+        "bubbles": [
+          {
+            "id": "assistant-probe-mybnw1y5",
+            "text": "下周的日历我翻了一遍，目前没有查到你的日程记录。不过你让我盯着高铁票这件事，还缺几个关键信息。",
+            "order": 1798727466463
+          },
+          {
+            "id": "assistant-probe-mybnw1y5-b2",
+            "text": "你从哪个城市出发？下周哪一天走、坐哪趟大概几点，以及是否要买返程票？",
+            "order": 1798727466989
+          },
+          {
+            "id": "assistant-probe-mybnw1y5-b3",
+            "text": "等你把这些说清楚，我就把开售时间提醒设好，到点直接叫你。",
+            "order": 1798727467394
+          }
+        ],
+        "progressPreview": true,
+        "utterance": {
+          "id": "probe-mybnw1y5",
+          "segments": 1,
+          "keptSegments": 1,
+          "collapse": false,
+          "collapseReason": "none",
+          "bookkeepingOnly": false
+        },
+        "toolCalls": []
+      }
+    }
+  ]
+}

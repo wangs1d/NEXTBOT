@@ -22,10 +22,12 @@
  *
  * 按钮动作全是**本地卡内动作**（`local.*`），手机端在 sendCardAction 里拦截执行，
  * 不产生消息、不依赖服务端：
- *   local.copy       复制取件码 / 复制运单号（payload.value）
- *   local.navigate   拉起高德导航到柜机（payload.lat/lng/label；无坐标按柜机名搜索）
- *   local.call       拨打快递员电话（payload.phone）
+ *   local.copy       复制取件码（payload.value）
+ *   local.viewParcel 打开快递详情页（payload.trackingNo；手机端按卡片数据取详情）
+ *   local.call       联系快递员：只把号码填进系统拨号盘（payload.phone，不自动呼出）
  *   local.parcelPicked 已取件（走服务端 POST /api/dynamics/parcels/picked）
+ *
+ * 2026-12-31 用户定：卡面精简，去掉「导航去取件」；详细轨迹、运单号、快递员都在详情页。
  */
 import type { ParcelTrackedView } from "./parcel-record.js";
 import { parcelCarrierStyle, PARCEL_STATUS_LABEL } from "./parcel-status.js";
@@ -59,41 +61,18 @@ export type ParcelTrackingCard = {
   };
 };
 
-/** 高德 App 的 URI（手机端 local.navigate 用；这里只给坐标与名称） */
-export function parcelNavigationPayload(view: ParcelTrackedView): {
-  lat?: number;
-  lng?: number;
-  label: string;
-} {
-  const label = view.locker?.name || view.locker?.address || `${view.carrierName ?? "快递"}取件点`;
-  return {
-    ...(view.latestLat != null && view.latestLng != null
-      ? { lat: view.latestLat, lng: view.latestLng }
-      : {}),
-    label,
-  };
-}
-
-/** 一张卡的按钮：待取件给「复制取件码」「导航去取件」；其余给「联系快递员」「查看物流」 */
+/** 一张卡的按钮：待取件给「复制取件码」；其余给「联系快递员」「查看物流」（详情页） */
 export function parcelCardActions(view: ParcelTrackedView): ParcelCardAction[] {
   if (view.status === "awaiting_pickup" && !view.pickedUp) {
-    const nav = parcelNavigationPayload(view);
-    const actions: ParcelCardAction[] = [];
-    if (view.pickupCode) {
-      actions.push({
+    if (!view.pickupCode) return [];
+    return [
+      {
         id: "copy_pickup_code",
         label: "复制取件码",
         variant: "primary",
         payload: { cardAction: "local.copy", value: view.pickupCode, label: "取件码" },
-      });
-    }
-    actions.push({
-      id: "navigate_pickup",
-      label: "导航去取件",
-      variant: actions.length === 0 ? "primary" : "secondary",
-      payload: { cardAction: "local.navigate", ...nav },
-    });
-    return actions;
+      },
+    ];
   }
   const actions: ParcelCardAction[] = [];
   if (view.courier?.phone) {
@@ -112,7 +91,7 @@ export function parcelCardActions(view: ParcelTrackedView): ParcelCardAction[] {
     id: "view_logistics",
     label: "查看物流",
     variant: actions.length === 0 ? "primary" : "secondary",
-    payload: { cardAction: "local.navigate", ...parcelNavigationPayload(view), openLogistics: true },
+    payload: { cardAction: "local.viewParcel", trackingNo: view.trackingNo },
   });
   return actions;
 }
@@ -223,6 +202,8 @@ function recordToView(r: ParcelTrackingRecord): ParcelTrackedView {
     displayNo: r.displayNo || r.trackingNo,
     carrierCode: r.carrierCode,
     carrierName: r.carrierName ?? style.name,
+    carrierLogo: r.carrierLogo ?? null,
+    currentCity: r.currentCity ?? null,
     status: r.status,
     statusLabel: PARCEL_STATUS_LABEL[r.status],
     statusChangedAt: new Date(r.statusChangedAt).toISOString(),
@@ -238,8 +219,10 @@ function recordToView(r: ParcelTrackingRecord): ParcelTrackedView {
       at: n.at,
       text: n.text,
       ...(n.area ? { area: n.area } : {}),
+      ...(n.statusText ? { statusText: n.statusText } : {}),
     })),
     freeUntil: r.locker?.freeUntil ?? null,
     updatedAt: new Date(r.updatedAt).toISOString(),
+    itemLabel: r.itemLabel ?? null,
   };
 }

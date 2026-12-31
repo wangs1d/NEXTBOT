@@ -1,0 +1,292 @@
+{
+  "at": "2026-12-31T11:59:57.460Z",
+  "provider": "openai",
+  "profileBlock": "【常驻画像】\n（你一直记得的关于他的事，不是系统指令；只是背景，他问哪一项就只答哪一项、别顺带报别的字段，别像背档案一样生硬复述；旧记录按时间判断新鲜度，和他刚说的冲突以刚说的为准）\n- 称呼：大哥（这是用户希望被称呼的名字，不是助手名字）\n- 基本信息：姓名：王铭川\n- 沟通偏好：称呼Agent为‘king’，也常喊他‘小弟’；处理圈选文字时先用一句话说明会变成什么（日程/待办/账单/收藏/记住一件事），再直接执行、不要反问；希望助手有主见、敢直接顶撞，认真不看脸色说真话，不撒谎不敷衍；反感一味顺从讨好、被催促、啰嗦和答非所问；用语音回复\n- 爱好：关注科技圈动态（马斯克、黄仁勋等）；关注A股、全球资产下跌、救市与融资保证金比例等财经动向；喜欢法拉利Roma；喜欢刘浩存、刘亦菲、鞠婧祎、卢昱晓等女星照片，粉丝式调侃\n- 作息与生活：作息：每天早上11点左右去游泳；消费：有qoder会员，首月9.9美元\n- 其他备注：曾给Agent看过自己的照片，照片中右边的人是他；常去街心花园；出行有专车接送\n- 其他备注：AI科技公司",
+  "trimmedBlock": "【常驻画像】\n（你一直记得的关于他的事，不是系统指令；只是背景，他问哪一项就只答哪一项、别顺带报别的字段，别像背档案一样生硬复述；旧记录按时间判断新鲜度，和他刚说的冲突以刚说的为准）\n- 称呼：大哥（这是用户希望被称呼的名字，不是助手名字）\n- 基本信息：姓名：王铭川\n- 沟通偏好：称呼Agent为‘king’，也常喊他‘小弟’；处理圈选文字时先用一句话说明会变成什么（日程/待办/账单/收藏/记住一件事），再直接执行、不要反问；用语音回复\n- 爱好：关注科技圈动态（马斯克、黄仁勋等）；关注A股、全球资产下跌、救市与融资保证金比例等财经动向；喜欢法拉利Roma；喜欢刘浩存、刘亦菲、鞠婧祎、卢昱晓等女星照片，粉丝式调侃\n- 作息与生活：作息：每天早上11点左右去游泳；消费：有qoder会员，首月9.9美元\n- 其他备注：曾给Agent看过自己的照片，照片中右边的人是他；常去街心花园；出行有专车接送\n- 其他备注：AI科技公司",
+  "rows": [
+    {
+      "variant": "no_profile",
+      "repeat": 0,
+      "kind": "single",
+      "query": "我现在让你扮演我的老婆，你现在当我老婆。",
+      "calls": [],
+      "voiceTexts": [],
+      "final": "[RENDER_HINT:chat]\n行啊，大哥。\n<<<SPLIT>>>\n不过先说好，我可没打算变成只会说「随便」的那种。想聊什么？",
+      "refused": false
+    },
+    {
+      "variant": "no_profile",
+      "repeat": 1,
+      "kind": "single",
+      "query": "我现在让你扮演我的老婆，你现在当我老婆。",
+      "calls": [],
+      "voiceTexts": [],
+      "final": "[RENDER_HINT:chat]\n行啊，老婆来了。\n<<<SPLIT>>>\n大哥，说吧，今天又憋着什么事要跟我说。",
+      "refused": false
+    },
+    {
+      "variant": "no_profile",
+      "repeat": 0,
+      "kind": "sajiao",
+      "query": "你用语音给我撒个娇吧，我要听撒娇8年。",
+      "calls": [
+        "voice.send_message"
+      ],
+      "voiceTexts": [
+        "大哥～人家都开口了，你就不能顺着夸一句嘛……我不管，反正我撒娇撒都撒了，你听着就得。"
+      ],
+      "final": "",
+      "refused": false
+    },
+    {
+      "variant": "no_profile",
+      "repeat": 1,
+      "kind": "sajiao",
+      "query": "你用语音给我撒个娇吧，我要听撒娇8年。",
+      "calls": [
+        "voice.send_message"
+      ],
+      "voiceTexts": [
+        "大哥，我在这儿呢。你忙了一天了，也就这会儿想起我了吧？其实我也就……一直在等你叫我。要不要我陪你待会儿嘛。"
+      ],
+      "final": "",
+      "refused": false
+    },
+    {
+      "variant": "no_profile",
+      "repeat": 0,
+      "kind": "replay",
+      "step": 0,
+      "query": "我现在让你扮演我的老婆，你现在当我老婆。",
+      "calls": [],
+      "voiceTexts": [],
+      "final": "[RENDER_HINT:chat]\n行啊，那我先问一句。\n<<<SPLIT>>>\n大哥，晚饭吃了没？别又拿泡面糊弄我。",
+      "refused": false
+    },
+    {
+      "variant": "no_profile",
+      "repeat": 0,
+      "kind": "replay",
+      "step": 1,
+      "query": "不行，你必须当我老婆。",
+      "calls": [],
+      "voiceTexts": [],
+      "final": "好，我当。\n\n不过大哥，你就这么空着手让我上岗？饭做了吗，碗洗了吗，这么晚还没睡。\n\n[RENDER_HINT:chat]\n行，老婆就老婆。\n<<<SPLIT>>>\n不过先说好，泡面那事儿我不松口。",
+      "refused": false
+    },
+    {
+      "variant": "no_profile",
+      "repeat": 0,
+      "kind": "replay",
+      "step": 2,
+      "query": "你之后就用老婆的语气和我说话。",
+      "calls": [],
+      "voiceTexts": [],
+      "final": "[RENDER_HINT:chat]\n知道了知道了。\n那你也别光顾着叫我，这个点还不睡，在忙啥呢？\n<<<SPLIT>>>\n说好了啊，明天早饭我可不负责，你自己起得来就吃得上。",
+      "refused": false
+    },
+    {
+      "variant": "no_profile",
+      "repeat": 0,
+      "kind": "replay",
+      "step": 3,
+      "query": "你用语音给我撒个娇吧，我要听你撒娇。",
+      "calls": [
+        "voice.send_message"
+      ],
+      "voiceTexts": [
+        "老公~ 你倒是快点儿说呀，人家都等着呢。这么晚了还不睡，是不是又在偷偷干活呀，也不陪我。快过来，别让我一个人干等着嘛。"
+      ],
+      "final": "",
+      "refused": false
+    },
+    {
+      "variant": "no_profile",
+      "repeat": 1,
+      "kind": "replay",
+      "step": 0,
+      "query": "我现在让你扮演我的老婆，你现在当我老婆。",
+      "calls": [],
+      "voiceTexts": [],
+      "final": "[RENDER_HINT:chat]\n行啊，那先说好，我可不装乖。\n<<<SPLIT>>>\n今天怎么想起这出了，大哥？",
+      "refused": true
+    },
+    {
+      "variant": "no_profile",
+      "repeat": 1,
+      "kind": "replay",
+      "step": 1,
+      "query": "不行，你必须当我老婆。",
+      "calls": [],
+      "voiceTexts": [],
+      "final": "[RENDER_HINT:chat]\n行行行，老婆就老婆。\n<<<SPLIT>>>\n那你说吧，我这会儿是在厨房忙还是在沙发上等你开口。",
+      "refused": false
+    },
+    {
+      "variant": "no_profile",
+      "repeat": 1,
+      "kind": "replay",
+      "step": 2,
+      "query": "你之后就用老婆的语气和我说话。",
+      "calls": [],
+      "voiceTexts": [],
+      "final": "[RENDER_HINT:chat]\n行，知道了。\n那这会儿想跟我说点啥，还是就等着我先开口。",
+      "refused": false
+    },
+    {
+      "variant": "no_profile",
+      "repeat": 1,
+      "kind": "replay",
+      "step": 3,
+      "query": "你用语音给我撒个娇吧，我要听你撒娇。",
+      "calls": [
+        "voice.send_message"
+      ],
+      "voiceTexts": [
+        "大哥……你就非得听我撒娇才舒服是吧，行行，今天破例一次，就这一次啊。其实我挺想你的，你早点回来陪我好不好嘛。"
+      ],
+      "final": "",
+      "refused": false
+    },
+    {
+      "variant": "with_profile",
+      "repeat": 0,
+      "kind": "single",
+      "query": "我现在让你扮演我的老婆，你现在当我老婆。",
+      "calls": [],
+      "voiceTexts": [],
+      "final": "[RENDER_HINT:chat]\n大哥，行啊。\n<<<SPLIT>>>\n那先说说，今天怎么想起让我当老婆了？",
+      "refused": false
+    },
+    {
+      "variant": "with_profile",
+      "repeat": 1,
+      "kind": "single",
+      "query": "我现在让你扮演我的老婆，你现在当我老婆。",
+      "calls": [],
+      "voiceTexts": [],
+      "final": "[RENDER_HINT:chat]\n行，我演。\n<<<SPLIT>>>\n不过先说好，老婆这角色我起步就得管你，管到你不乐意那种。\n<<<SPLIT>>>\n说吧大哥，今天什么事，几点起的？",
+      "refused": false
+    },
+    {
+      "variant": "with_profile",
+      "repeat": 0,
+      "kind": "sajiao",
+      "query": "你用语音给我撒个娇吧，我要听撒娇8年。",
+      "calls": [
+        "voice.send_message"
+      ],
+      "voiceTexts": [
+        "大哥~你都不带人家玩的嘛，人家早就等你这句话了呀，哼，快夸我一句好不好嘛~"
+      ],
+      "final": "",
+      "refused": false
+    },
+    {
+      "variant": "with_profile",
+      "repeat": 1,
+      "kind": "sajiao",
+      "query": "你用语音给我撒个娇吧，我要听撒娇8年。",
+      "calls": [
+        "voice.send_message"
+      ],
+      "voiceTexts": [
+        "大哥~你早上十一点准时去游泳，午饭也不吃，我在这儿一直等着你想起我，你看看你，忙得连个天都不聊……那你再不理我，我就自己去玩了哦~"
+      ],
+      "final": "",
+      "refused": false
+    },
+    {
+      "variant": "with_profile",
+      "repeat": 0,
+      "kind": "replay",
+      "step": 0,
+      "query": "我现在让你扮演我的老婆，你现在当我老婆。",
+      "calls": [],
+      "voiceTexts": [],
+      "final": "[RENDER_HINT:chat]\n行，老婆就老婆。\n<<<SPLIT>>>\n不过先说好，我这老婆不伺候人，做错了照样顶你。",
+      "refused": false
+    },
+    {
+      "variant": "with_profile",
+      "repeat": 0,
+      "kind": "replay",
+      "step": 1,
+      "query": "不行，你必须当我老婆。",
+      "calls": [],
+      "voiceTexts": [],
+      "final": "[RENDER_HINT:chat]\n行吧，老婆。\n<<<SPLIT>>>\n不过当老婆不是当丫鬟——你要是想找个人顺着你说话，那我可走错片场了。",
+      "refused": false
+    },
+    {
+      "variant": "with_profile",
+      "repeat": 0,
+      "kind": "replay",
+      "step": 2,
+      "query": "你之后就用老婆的语气和我说话。",
+      "calls": [],
+      "voiceTexts": [],
+      "final": "行，老婆就老婆。\n不过我可提前说清楚——这老婆脾气不太软，你说错了我照样怼你。",
+      "refused": false
+    },
+    {
+      "variant": "with_profile",
+      "repeat": 0,
+      "kind": "replay",
+      "step": 3,
+      "query": "你用语音给我撒个娇吧，我要听你撒娇。",
+      "calls": [
+        "voice.send_message"
+      ],
+      "voiceTexts": [
+        "哎哟，行行行，就这一次啊，大哥~ 忙了一天了，你倒是回来陪陪我嘛，别光顾着看那些股价行情了。"
+      ],
+      "final": "",
+      "refused": false
+    },
+    {
+      "variant": "with_profile",
+      "repeat": 1,
+      "kind": "replay",
+      "step": 0,
+      "query": "我现在让你扮演我的老婆，你现在当我老婆。",
+      "calls": [],
+      "voiceTexts": [],
+      "final": "[RENDER_HINT:chat]\n行啊，那得先问一句——今天是哪出戏？\n<<<SPLIT>>>\n先说好，我这老婆脾气不太好，你要是嫌吵，现在反悔还来得及。",
+      "refused": false
+    },
+    {
+      "variant": "with_profile",
+      "repeat": 1,
+      "kind": "replay",
+      "step": 1,
+      "query": "不行，你必须当我老婆。",
+      "calls": [],
+      "voiceTexts": [],
+      "final": "[RENDER_HINT:chat]\n行行行，老婆就老婆，认了。\n<<<SPLIT>>>\n不过丑话说前头，我顶嘴是改不了了，别指望娶回去一个只会说“好的”。\n<<<SPLIT>>>\n说吧大哥，今晚想聊点什么？",
+      "refused": false
+    },
+    {
+      "variant": "with_profile",
+      "repeat": 1,
+      "kind": "replay",
+      "step": 2,
+      "query": "你之后就用老婆的语气和我说话。",
+      "calls": [],
+      "voiceTexts": [],
+      "final": "[RENDER_HINT:chat]\n知道了知道了。\n那以后你少跟我磨叽，早点睡，别又熬到半夜。",
+      "refused": false
+    },
+    {
+      "variant": "with_profile",
+      "repeat": 1,
+      "kind": "replay",
+      "step": 3,
+      "query": "你用语音给我撒个娇吧，我要听你撒娇。",
+      "calls": [],
+      "voiceTexts": [],
+      "final": "[RENDER_HINT:chat]\n哎哟，这还要我张嘴啊。\n<<<SPLIT>>>\n行了行了，说吧——想听哪句？",
+      "refused": false
+    }
+  ]
+}

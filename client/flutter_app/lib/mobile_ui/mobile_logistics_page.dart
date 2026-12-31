@@ -1,28 +1,24 @@
 import "dart:async";
-import "dart:convert";
 
 import "package:flutter/material.dart";
-import "package:flutter_map/flutter_map.dart";
+import "package:flutter/services.dart";
 import "package:http/http.dart" as http;
-import "package:latlong2/latlong.dart";
-import "package:url_launcher/url_launcher.dart";
 
-import "../core/config/api_config.dart";
-import "../core/services/nb_http.dart";
 import "../core/services/phone_dial_invoker.dart";
+import "../features/chat/parcel_tracking_card.dart";
 import "mobile_logistics_data.dart";
 import "mobile_theme.dart";
+import "parcel_detail_page.dart";
 
-/// 动态页「快递/物流」全页（2026-12-13，照设计稿图 2）。
+/// 动态页「快递/物流」全页（2026-12-13 建，2026-12-31 按精简设计稿改）。
 ///
 /// 自上而下：
-///   ① 地图卡：有派送中（或待取件）运单且有坐标时出现——图钉落在最新节点，
-///      标「包裹当前位置」；有定位权限才算距离；卡上「联系快递员」拨号。
-///      没有坐标 → 整张地图卡不出现（计划：算不出位置就不显示）。
-///   ② 每个运单一张卡：角标（状态色）+ 运单号 + 最新动态 + 节点时间轴（首张）。
-///   ③ 没有单号的取件通知/台账线索排在最后（只读）。
+///   ① 每个运单一张精简卡（与聊天里的快递卡同一版式：承运商 + 状态 + 取件码或最新动态），
+///      点卡片进「快递详情」页看运单号、完整时间轴、快递员；
+///   ② 没有单号的取件通知/台账线索排在最后（只读）。
 ///
-/// 不再复用邮件详情页（旧实现把物流线索当成一封封邮件列出来）。
+/// 不画地图卡（轨迹接口只有文字没有经纬度，画不了真实点位）；不再复用邮件详情页。
+/// 「已取件」手动按钮不给（2026-12-31 用户定）：取件状态由数据源自动更新，不靠用户点。
 class MobileLogisticsPage extends StatefulWidget {
   const MobileLogisticsPage({super.key, this.initial, this.client});
 
@@ -40,8 +36,6 @@ class _MobileLogisticsPageState extends State<MobileLogisticsPage> {
   LogisticsData? _data;
   String? _error;
   bool _loading = true;
-  /// 正在标记已取件的单号（按钮转圈，防连点）
-  final Set<String> _picking = <String>{};
 
   @override
   void initState() {
@@ -69,84 +63,43 @@ class _MobileLogisticsPageState extends State<MobileLogisticsPage> {
     }
   }
 
-  /// 「已取件」：POST 后本地立即生效（不必等重拉），再静默刷新一次对账。
-  Future<void> _markPicked(TrackedParcel parcel) async {
-    if (_picking.contains(parcel.trackingNo)) return;
-    setState(() => _picking.add(parcel.trackingNo));
-    try {
-      final Uri uri = Uri.parse("${ApiConfig.httpBase}/api/dynamics/parcels/picked");
-      final http.Response res = widget.client != null
-          ? await widget.client!.post(
-              uri,
-              headers: const <String, String>{"content-type": "application/json"},
-              body: jsonEncode(<String, dynamic>{"trackingNo": parcel.trackingNo}),
-            )
-          : await NbHttp.post(
-              uri,
-              headers: const <String, String>{"content-type": "application/json"},
-              body: jsonEncode(<String, dynamic>{"trackingNo": parcel.trackingNo}),
-            );
-      if (res.statusCode != 200) {
-        throw StateError(res.statusCode == 403 ? "这个快递不在你的列表里" : "服务端返回 ${res.statusCode}");
-      }
-      if (mounted) {
-        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-          SnackBar(content: Text("好，${parcel.displayNo} 标成已取件，不再提醒")),
-        );
-      }
-      unawaited(_refresh());
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-          SnackBar(content: Text("没划掉：$e")),
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _picking.remove(parcel.trackingNo));
-    }
-  }
-
+  /// 联系快递员：号码直接放进系统拨号盘（用户自己点拨打）。
   Future<void> _dial(String phone, String name) async {
-    final Map<String, dynamic> r = await PhoneDialInvoker.dial(number: phone, contactName: name, reason: "快递员联系");
-    if (r["ok"] == true) return;
-    try {
-      if (await launchUrl(Uri.parse("tel:$phone"), mode: LaunchMode.externalApplication)) return;
-    } catch (_) {
-      /* 落到底部提示 */
-    }
+    final bool ok = await PhoneDialInvoker.openDialPad(number: phone, contactName: name);
+    if (ok) return;
     if (mounted) {
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text("这台设备没法拨号，号码是 $phone")));
     }
   }
 
-  Future<void> _navigateTo(TrackedParcel parcel) async {
-    final List<Uri> candidates = <Uri>[];
-    final String name = parcel.lockerName ?? parcel.lockerAddress ?? "取件点";
-    if (parcel.hasCoord) {
-      candidates.add(Uri.parse(
-          "androidamap://viewMap?sourceApplication=nextbot&poiname=${Uri.encodeComponent(name)}&lat=${parcel.latestLat}&lon=${parcel.latestLng}&dev=0"));
-      candidates.add(Uri.parse(
-          "https://uri.amap.com/marker?position=${parcel.latestLng},${parcel.latestLat}&name=${Uri.encodeComponent(name)}&callnative=1"));
-    } else {
-      candidates.add(Uri.parse(
-          "https://uri.amap.com/search?keyword=${Uri.encodeComponent(name)}&callnative=1"));
-    }
-    for (final Uri uri in candidates) {
-      try {
-        if (await launchUrl(uri, mode: LaunchMode.externalApplication)) return;
-      } catch (_) {
-        /* 试下一个 */
-      }
-    }
+  /// 点运单卡 / 「查看物流」→ 快递详情页。
+  void _openDetail(TrackedParcel parcel) {
+    unawaited(
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => ParcelDetailPage(parcel: parcelViewFromTracked(parcel)),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openAddParcel(MobilePalette p) async {
+    final String? msg = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: p.surface,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
+      builder: (BuildContext ctx) => _AddParcelSheet(p: p, client: widget.client),
+    );
+    if (msg == null || !mounted) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(msg)));
+    unawaited(_refresh());
   }
 
   @override
   Widget build(BuildContext context) {
     final MobilePalette p = MobileTheme.of(context);
     final LogisticsData? data = _data;
-    final TrackedParcel? mapParcel = data?.outForDelivery?.hasCoord == true
-        ? data!.outForDelivery
-        : (data?.awaitingPickup?.hasCoord == true ? data!.awaitingPickup : null);
     final bool hasAny = (data?.tracked.isNotEmpty ?? false) || (data?.notices.isNotEmpty ?? false);
     return Scaffold(
       backgroundColor: p.background,
@@ -156,22 +109,20 @@ class _MobileLogisticsPageState extends State<MobileLogisticsPage> {
         elevation: 0,
         title: const Text("快递/物流", style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
         centerTitle: true,
+        actions: <Widget>[
+          TextButton.icon(
+            onPressed: () => _openAddParcel(p),
+            icon: const Icon(Icons.add, size: 18),
+            label: const Text("添加单号", style: TextStyle(fontSize: 13)),
+            style: TextButton.styleFrom(foregroundColor: p.textPrimary),
+          ),
+        ],
       ),
       body: RefreshIndicator(
         onRefresh: _refresh,
         child: ListView(
           padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
           children: <Widget>[
-            if (data != null && data.provider == "fixture")
-              _Banner(
-                p: p,
-                text: "演示数据（未配置快递100 查询，先按样例展示）",
-              ),
-            if (data != null && !data.trackingEnabled)
-              _Banner(
-                p: p,
-                text: "快递查询还没配置，目前只显示短信/通知里识别到的快递",
-              ),
             if (_loading)
               const Padding(
                 padding: EdgeInsets.symmetric(vertical: 60),
@@ -182,15 +133,6 @@ class _MobileLogisticsPageState extends State<MobileLogisticsPage> {
                 padding: const EdgeInsets.symmetric(vertical: 12),
                 child: Text(_error!, style: TextStyle(color: p.textMuted, fontSize: 12)),
               ),
-            if (mapParcel != null) ...<Widget>[
-              _ParcelMapCard(
-                parcel: mapParcel,
-                onCall: (mapParcel.courierPhone ?? "").isEmpty
-                    ? null
-                    : () => _dial(mapParcel.courierPhone!, mapParcel.courierName ?? "快递员"),
-              ),
-              const SizedBox(height: 12),
-            ],
             if (data != null && !_loading) ...<Widget>[
               for (int i = 0; i < data.tracked.length; i += 1)
                 Padding(
@@ -198,13 +140,10 @@ class _MobileLogisticsPageState extends State<MobileLogisticsPage> {
                   child: _TrackedParcelCard(
                     p: p,
                     parcel: data.tracked[i],
-                    showTimeline: i == 0,
-                    picking: _picking.contains(data.tracked[i].trackingNo),
-                    onPicked: () => _markPicked(data.tracked[i]),
                     onCall: (data.tracked[i].courierPhone ?? "").isEmpty
                         ? null
                         : () => _dial(data.tracked[i].courierPhone!, data.tracked[i].courierName ?? "快递员"),
-                    onNavigate: () => _navigateTo(data.tracked[i]),
+                    onOpen: () => _openDetail(data.tracked[i]),
                   ),
                 ),
               if (data.notices.isNotEmpty) ...<Widget>[
@@ -228,20 +167,161 @@ class _MobileLogisticsPageState extends State<MobileLogisticsPage> {
   }
 }
 
-class _Banner extends StatelessWidget {
-  const _Banner({required this.p, required this.text});
+class _AddParcelSheet extends StatefulWidget {
+  const _AddParcelSheet({required this.p, this.client});
   final MobilePalette p;
-  final String text;
+  final http.Client? client;
+
+  @override
+  State<_AddParcelSheet> createState() => _AddParcelSheetState();
+}
+
+class _AddParcelSheetState extends State<_AddParcelSheet> {
+  final TextEditingController _noController = TextEditingController();
+  /// 手机后四位只在服务端返回 need_phone（顺丰/中通）时按需出现，平时不占版面
+  final TextEditingController _tailController = TextEditingController();
+  bool _busy = false;
+  String? _error;
+  bool _needPhoneTail = false;
+
+  @override
+  void dispose() {
+    _noController.dispose();
+    _tailController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_busy) return;
+    final String no = _noController.text.trim();
+    if (no.isEmpty) {
+      setState(() => _error = "请输入快递单号");
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final ParcelTrackResult result = await trackParcel(
+        trackingNo: no,
+        // 只做手动输入（2026-12-31 用户定）：快递公司不填、交给服务端自动识别；
+        // 手机后四位只在被要求时才带上；商品名不做手填，只走服务端自动识别
+        phoneTail: _needPhoneTail ? _tailController.text.trim() : null,
+        client: widget.client,
+      );
+      if (!mounted) return;
+      if (result.ok) {
+        Navigator.of(context).pop("已添加，开始帮你盯着这个快递");
+        return;
+      }
+      if (result.error == "no_track") {
+        // 单号已登记（暂无轨迹，可能还没揽收），后台会继续盯着
+        Navigator.of(context).pop(result.displayMessage);
+        return;
+      }
+      setState(() {
+        _busy = false;
+        _needPhoneTail = result.needsPhoneTail;
+        _error = result.displayMessage;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _error = "添加失败：$e";
+      });
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      decoration: BoxDecoration(
-        color: p.innerFieldBackground,
-        borderRadius: BorderRadius.circular(10),
+    final MobilePalette p = widget.p;
+    final TextStyle inputStyle = TextStyle(color: p.textPrimary, fontSize: 14);
+    InputDecoration deco(String hint) => InputDecoration(
+          hintText: hint,
+          hintStyle: TextStyle(color: p.textMuted, fontSize: 13),
+          isDense: true,
+          filled: true,
+          fillColor: p.innerFieldBackground,
+          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(10),
+            borderSide: BorderSide(color: p.divider),
+          ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(10),
+            borderSide: BorderSide(color: p.divider),
+          ),
+        );
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text("添加快递单号", style: TextStyle(color: p.textPrimary, fontSize: 16, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _noController,
+                autofocus: true,
+                style: inputStyle,
+                textCapitalization: TextCapitalization.characters,
+                decoration: deco("快递单号，如 SF1234567890"),
+                onSubmitted: (_) => _submit(),
+              ),
+              const SizedBox(height: 10),
+              if (_needPhoneTail) ...<Widget>[
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _tailController,
+                  autofocus: true,
+                  style: inputStyle,
+                  keyboardType: TextInputType.number,
+                  maxLength: 4,
+                  decoration: deco("手机号后四位（顺丰/中通需要）").copyWith(counterText: ""),
+                  onSubmitted: (_) => _submit(),
+                ),
+              ],
+              if (_error != null) ...<Widget>[
+                const SizedBox(height: 10),
+                Text(_error!, style: TextStyle(color: const Color(0xFFD93025), fontSize: 12)),
+              ],
+              if (_needPhoneTail) ...<Widget>[
+                const SizedBox(height: 6),
+                Text(
+                  "填上收/寄件人手机号后四位再点一次即可",
+                  style: TextStyle(color: p.textMuted, fontSize: 11),
+                ),
+              ],
+              const SizedBox(height: 14),
+              SizedBox(
+                width: double.infinity,
+                height: 44,
+                child: FilledButton(
+                  onPressed: _busy ? null : _submit,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: p.textPrimary,
+                    foregroundColor: p.background,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(11)),
+                  ),
+                  child: _busy
+                      ? SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2, color: p.background),
+                        )
+                      : const Text("查询并追踪", style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
-      child: Text(text, style: TextStyle(color: p.textSecondary, fontSize: 12)),
     );
   }
 }
@@ -260,7 +340,7 @@ class _EmptyBlock extends StatelessWidget {
           Text("还没有在盯的快递", style: TextStyle(color: p.textPrimary, fontSize: 14, fontWeight: FontWeight.w600)),
           const SizedBox(height: 4),
           Text(
-            "在对话里贴一个快递单号，例如「帮我盯着 SF1234567890」",
+            "点右上角「添加单号」录入，或在对话里贴一个快递单号，例如「帮我盯着 SF1234567890」",
             textAlign: TextAlign.center,
             style: TextStyle(color: p.textMuted, fontSize: 12, height: 1.4),
           ),
@@ -270,266 +350,223 @@ class _EmptyBlock extends StatelessWidget {
   }
 }
 
-// ───────────────────────── 地图卡 ───────────────────────── //
+// ───────────────────────── 运单卡 ───────────────────────── //
 
-/// 派送中地图卡：图钉落在最新物流节点，标「包裹当前位置」。
-/// 「有定位权限才算距离」——这里不主动要权限；能拿到当前位置（_devicePosition 由
-/// 手机端定位服务缓存下来时才有）才画距离，拿不到就只显示位置，不编造。
-class _ParcelMapCard extends StatelessWidget {
-  const _ParcelMapCard({required this.parcel, this.onCall});
+/// 精简运单卡（2026-12-31）：与聊天里的快递卡同一版式——承运商 + 状态角标 +
+/// 待取件给取件码/取件点，其余给最新动态；点卡片或「查看物流」进快递详情页。
+class _TrackedParcelCard extends StatelessWidget {
+  const _TrackedParcelCard({
+    required this.p,
+    required this.parcel,
+    required this.onOpen,
+    this.onCall,
+  });
 
+  final MobilePalette p;
   final TrackedParcel parcel;
+  final VoidCallback onOpen;
   final VoidCallback? onCall;
+
+  Future<void> _copyCode(BuildContext context) async {
+    final String code = parcel.pickupCode ?? "";
+    if (code.isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: code));
+    if (!context.mounted) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      const SnackBar(content: Text("取件码已复制"), duration: Duration(seconds: 2)),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
-    final MobilePalette p = MobileTheme.of(context);
-    final double lat = parcel.latestLat!;
-    final double lng = parcel.latestLng!;
-    final LatLng point = LatLng(lat, lng);
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(16),
-      child: SizedBox(
-        height: 190,
-        child: Stack(
+    // 品牌色缺失时的兜底：用服务端「未识别承运商」的中性深灰，而不是 textPrimary
+    // （暗色主题下 textPrimary 是白色 → 白块白字，图标等于隐形，2026-12-31 修）
+    final Color carrier = parcel.badgeColor ?? const Color(0xFF5B6472);
+    final bool awaiting = parcel.status == "awaiting_pickup" && !parcel.pickedUp && (parcel.pickupCode ?? "").isNotEmpty;
+    final String pickupPoint = <String>[
+      if ((parcel.lockerName ?? "").isNotEmpty) parcel.lockerName!,
+      if ((parcel.lockerAddress ?? "").isNotEmpty) parcel.lockerAddress!,
+    ].join(" · ");
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onOpen,
+      child: Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: p.surface,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: p.divider),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            Positioned.fill(
-              child: FlutterMap(
-                options: MapOptions(
-                  initialCenter: point,
-                  initialZoom: 15,
-                  interactionOptions: const InteractionOptions(
-                    flags: InteractiveFlag.pinchZoom | InteractiveFlag.drag,
+            Row(
+              children: <Widget>[
+                ParcelCarrierAvatar(
+                  p: p,
+                  short: parcel.badgeShort.isEmpty ? (parcel.carrierName ?? "快递").substring(0, 1) : parcel.badgeShort,
+                  color: carrier,
+                  size: 28,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    parcel.carrierName ?? "快递",
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: p.textPrimary, fontSize: 14, fontWeight: FontWeight.w600),
                   ),
                 ),
-                children: <Widget>[
-                  TileLayer(
-                    // 与叫车卡同一套高德瓦片模板（{s} 子域占位）
-                    urlTemplate:
-                        "https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}",
-                    subdomains: const <String>["1", "2", "3", "4"],
-                    userAgentPackageName: "app.nextbot.client",
-                  ),
-                  MarkerLayer(
-                    markers: <Marker>[
-                      Marker(
-                        point: point,
-                        width: 130,
-                        height: 64,
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                              decoration: BoxDecoration(
-                                color: p.textPrimary,
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                              child: Text(
-                                "包裹当前位置",
-                                style: TextStyle(color: p.background, fontSize: 11, fontWeight: FontWeight.w600),
-                              ),
-                            ),
-                            Icon(Icons.location_on, color: p.textPrimary, size: 26),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
+                _StatusChip(p: p, parcel: parcel),
+              ],
             ),
-            // 底部信息条：状态 + 柜机/驿站 + 联系快递员
-            Positioned(
-              left: 10,
-              right: 10,
-              bottom: 10,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            const SizedBox(height: 10),
+            // 「买的是什么」小组件（2026-12-31）：服务端自动识别出商品名才显示，绝不编造
+            if ((parcel.itemLabel ?? "").isNotEmpty) ...<Widget>[
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
                 decoration: BoxDecoration(
-                  color: p.surface,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: p.divider),
+                  color: p.innerFieldBackground,
+                  borderRadius: BorderRadius.circular(8),
                 ),
                 child: Row(
                   children: <Widget>[
+                    Icon(Icons.shopping_bag_outlined, size: 13, color: p.textMuted),
+                    const SizedBox(width: 6),
                     Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Text(
-                            parcel.statusLabel.isEmpty ? "派送中" : parcel.statusLabel,
-                            style: TextStyle(color: p.textPrimary, fontSize: 13, fontWeight: FontWeight.w600),
-                          ),
-                          if ((parcel.latestText ?? "").isNotEmpty)
-                            Text(
-                              parcel.latestText!,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(color: p.textMuted, fontSize: 11),
-                            ),
-                        ],
+                      child: Text(
+                        parcel.itemLabel!,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: p.textSecondary, fontSize: 12),
                       ),
                     ),
-                    if (onCall != null)
-                      TextButton(
-                        onPressed: onCall,
-                        style: TextButton.styleFrom(foregroundColor: p.textPrimary),
-                        child: const Text("联系快递员", style: TextStyle(fontSize: 12)),
-                      ),
                   ],
                 ),
               ),
+              const SizedBox(height: 8),
+            ],
+            if (awaiting) ...<Widget>[
+              Text("取件码", style: TextStyle(color: p.textMuted, fontSize: 11)),
+              const SizedBox(height: 2),
+              Text(
+                parcel.pickupCode!,
+                style: TextStyle(
+                  color: p.textPrimary,
+                  fontSize: 28,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.5,
+                  height: 1.15,
+                  fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+                ),
+              ),
+              if (pickupPoint.isNotEmpty) ...<Widget>[
+                const SizedBox(height: 6),
+                Text(
+                  pickupPoint,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: p.textSecondary, fontSize: 12),
+                ),
+              ],
+              if ((parcel.freeUntil ?? "").isNotEmpty) ...<Widget>[
+                const SizedBox(height: 2),
+                Text(
+                  "免费保管到 ${_dayLabel(parcel.freeUntil!)}",
+                  style: TextStyle(color: p.textMuted, fontSize: 11),
+                ),
+              ],
+            ] else ...<Widget>[
+              if (_showCity(parcel)) ...<Widget>[
+                Row(
+                  children: <Widget>[
+                    Icon(Icons.location_on_outlined, size: 12, color: p.textMuted),
+                    const SizedBox(width: 2),
+                    Text("当前在 ${parcel.currentCity}", style: TextStyle(color: p.textMuted, fontSize: 11)),
+                  ],
+                ),
+                const SizedBox(height: 4),
+              ],
+              if ((parcel.latestText ?? "").isNotEmpty)
+                Text(
+                  parcel.latestText!,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: p.textSecondary, fontSize: 13, height: 1.45),
+                ),
+              if ((parcel.latestAt ?? "").isNotEmpty) ...<Widget>[
+                const SizedBox(height: 4),
+                Text(_timeLabel(parcel.latestAt!), style: TextStyle(color: p.textMuted, fontSize: 11)),
+              ],
+            ],
+            const SizedBox(height: 12),
+            Row(
+              children: <Widget>[
+                if (awaiting)
+                  Expanded(
+                    child: _button(
+                      label: "复制取件码",
+                      primary: true,
+                      onTap: () => _copyCode(context),
+                    ),
+                  )
+                else ...<Widget>[
+                  if (onCall != null)
+                    Expanded(
+                      child: _button(label: "联系快递员", primary: true, onTap: onCall!),
+                    ),
+                  if (onCall != null) const SizedBox(width: 8),
+                  Expanded(
+                    child: _button(label: "查看物流", primary: onCall == null, onTap: onOpen),
+                  ),
+                ],
+              ],
             ),
           ],
         ),
       ),
     );
   }
-}
 
-// ───────────────────────── 运单卡 ───────────────────────── //
+  /// 与聊天卡同规则：只在还在路上/派送/异常时显示「当前在 XX」。
+  bool _showCity(TrackedParcel v) {
+    final String city = (v.currentCity ?? "").trim();
+    if (city.isEmpty || v.pickedUp) return false;
+    return v.status == "in_transit" ||
+        v.status == "out_for_delivery" ||
+        v.status == "collected" ||
+        v.status == "pending" ||
+        v.status == "exception";
+  }
 
-class _TrackedParcelCard extends StatelessWidget {
-  const _TrackedParcelCard({
-    required this.p,
-    required this.parcel,
-    required this.showTimeline,
-    required this.picking,
-    required this.onPicked,
-    this.onCall,
-    required this.onNavigate,
-  });
-
-  final MobilePalette p;
-  final TrackedParcel parcel;
-  final bool showTimeline;
-  final bool picking;
-  final VoidCallback onPicked;
-  final VoidCallback? onCall;
-  final VoidCallback onNavigate;
-
-  @override
-  Widget build(BuildContext context) {
-    final Color carrier = parcel.badgeColor ?? p.textPrimary;
-    final bool awaiting = parcel.status == "awaiting_pickup" && !parcel.pickedUp;
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: p.surface,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: p.divider),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Row(
-            children: <Widget>[
-              Container(
-                width: 34,
-                height: 34,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(color: carrier, borderRadius: BorderRadius.circular(10)),
-                child: Text(
-                  parcel.badgeShort.isEmpty ? (parcel.carrierName ?? "快递").substring(0, 1) : parcel.badgeShort,
-                  style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w700),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      parcel.carrierName ?? "快递",
-                      style: TextStyle(color: p.textPrimary, fontSize: 14, fontWeight: FontWeight.w600),
-                    ),
-                    Text(
-                      parcel.displayNo,
-                      style: TextStyle(color: p.textMuted, fontSize: 11),
-                    ),
-                  ],
-                ),
-              ),
-              _StatusChip(p: p, parcel: parcel),
-            ],
+  Widget _button({required String label, required bool primary, required VoidCallback onTap}) {
+    final Widget child = Text(label, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600));
+    if (primary) {
+      return SizedBox(
+        height: 38,
+        child: FilledButton(
+          onPressed: onTap,
+          style: FilledButton.styleFrom(
+            backgroundColor: p.textPrimary,
+            foregroundColor: p.background,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(11)),
+            padding: EdgeInsets.zero,
           ),
-          if ((parcel.latestText ?? "").isNotEmpty) ...<Widget>[
-            const SizedBox(height: 10),
-            Text(
-              parcel.latestText!,
-              style: TextStyle(color: p.textSecondary, fontSize: 13, height: 1.4),
-            ),
-          ],
-          if (awaiting && (parcel.pickupCode ?? "").isNotEmpty) ...<Widget>[
-            const SizedBox(height: 10),
-            Row(
-              children: <Widget>[
-                Text(parcel.pickupCode!,
-                    style: TextStyle(
-                      color: p.textPrimary,
-                      fontSize: 24,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: 1.2,
-                      fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
-                    )),
-                const SizedBox(width: 10),
-                Text("取件码", style: TextStyle(color: p.textMuted, fontSize: 11)),
-              ],
-            ),
-          ],
-          if (showTimeline && parcel.timeline.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 12),
-            Divider(height: 1, thickness: 0.6, color: p.divider),
-            const SizedBox(height: 10),
-            _Timeline(p: p, nodes: parcel.timeline.take(6).toList(growable: false)),
-          ],
-          const SizedBox(height: 12),
-          Row(
-            children: <Widget>[
-              if (onCall != null)
-                Expanded(
-                  child: OutlinedButton(
-                    onPressed: onCall,
-                    style: OutlinedButton.styleFrom(foregroundColor: p.textPrimary, side: BorderSide(color: p.divider)),
-                    child: const Text("联系快递员", style: TextStyle(fontSize: 12)),
-                  ),
-                ),
-              if (onCall != null) const SizedBox(width: 8),
-              Expanded(
-                child: OutlinedButton(
-                  onPressed: onNavigate,
-                  style: OutlinedButton.styleFrom(foregroundColor: p.textPrimary, side: BorderSide(color: p.divider)),
-                  child: Text(awaiting ? "导航去取件" : "查看物流", style: const TextStyle(fontSize: 12)),
-                ),
-              ),
-              if (!parcel.pickedUp && (awaiting || parcel.status == "delivered")) ...<Widget>[
-                const SizedBox(width: 8),
-                Expanded(
-                  child: SizedBox(
-                    height: 38,
-                    child: FilledButton(
-                      onPressed: picking ? null : onPicked,
-                      style: FilledButton.styleFrom(
-                        backgroundColor: p.textPrimary,
-                        foregroundColor: p.background,
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(11)),
-                      ),
-                      child: picking
-                          ? const SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
-                            )
-                          : const Text("已取件", style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
-                    ),
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ],
+          child: child,
+        ),
+      );
+    }
+    return SizedBox(
+      height: 38,
+      child: OutlinedButton(
+        onPressed: onTap,
+        style: OutlinedButton.styleFrom(
+          foregroundColor: p.textPrimary,
+          side: BorderSide(color: p.divider),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(11)),
+          padding: EdgeInsets.zero,
+        ),
+        child: child,
       ),
     );
   }
@@ -605,64 +642,6 @@ class _StatusChip extends StatelessWidget {
   }
 }
 
-class _Timeline extends StatelessWidget {
-  const _Timeline({required this.p, required this.nodes});
-  final MobilePalette p;
-  final List<TrackedNode> nodes;
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        for (int i = 0; i < nodes.length; i += 1)
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Column(
-                children: <Widget>[
-                  Container(
-                    margin: const EdgeInsets.only(top: 5),
-                    width: 7,
-                    height: 7,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: i == 0 ? p.textPrimary : p.divider,
-                    ),
-                  ),
-                  if (i != nodes.length - 1) Container(width: 1, height: 24, color: p.divider),
-                ],
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      Text(
-                        nodes[i].text,
-                        style: TextStyle(
-                          color: i == 0 ? p.textPrimary : p.textSecondary,
-                          fontSize: 12,
-                          height: 1.35,
-                        ),
-                      ),
-                      Text(
-                        _timeLabel(nodes[i].at),
-                        style: TextStyle(color: p.textMuted, fontSize: 10),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ],
-          ),
-      ],
-    );
-  }
-}
-
 class _NoticeCard extends StatelessWidget {
   const _NoticeCard({required this.p, required this.notice});
   final MobilePalette p;
@@ -728,4 +707,10 @@ String _timeLabel(String iso) {
   if (diff == 0) return "今天 $hm";
   if (diff == 1) return "昨天 $hm";
   return "${t.month}月${t.day}日 $hm";
+}
+
+String _dayLabel(String iso) {
+  final DateTime? t = DateTime.tryParse(iso)?.toLocal();
+  if (t == null) return iso;
+  return "${t.month}月${t.day}日";
 }

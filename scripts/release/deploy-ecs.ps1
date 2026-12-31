@@ -93,6 +93,9 @@ $gateTests = @(
   'test/chat-thread-store.test.ts',
   'test/memory-context-compiler.test.ts',
   'test/memory-slots.test.ts',
+  # 2026-12-31：记忆链路防串台不变量（敏感不进常驻/概览、covered_by_resident、
+  # 无关问句零召回、only_when_asked 不隐式注入）——召回大修后靠它挡回归。
+  'test/memory-invariants.test.ts',
   'test/active-goals-injection.test.ts',
   'test/reminder-receipt-integration.test.ts'
 )
@@ -106,7 +109,21 @@ Pop-Location
 if ($gateFailed.Count -gt 0) {
   throw ("关键回归测试未通过，禁止部署：" + ($gateFailed -join ', '))
 }
-Write-Host ("关键回归门禁 OK（{0} 项：换行/硬截断/玩笑不落事实/统一渲染金样/流式净化/信封可逆）" -f $gateTests.Count)
+Write-Host ("关键回归门禁 OK（{0} 项：换行/硬截断/玩笑不落事实/统一渲染金样/流式净化/信封可逆/记忆不变量）" -f $gateTests.Count)
+
+# ── 0.65 词法召回基准门禁（2026-12-31）──
+# 召回链路的 recall@k 用确定性基准把关：夹具画像 + 隐式/显式/负例，阈值
+# recall@1>=0.8 且负例零串台。语义向量路本地测不了，部署后在服务器侧由
+# eval-recall-quality.server.mjs（步骤 3.5）把关。
+Write-Host '== [0.65/5] 词法召回基准门禁 =='
+Push-Location (Join-Path $Repo 'server')
+& node --import tsx scripts/eval-recall-quality.mts | Select-Object -Last 4
+$recallGateExit = $LASTEXITCODE
+Pop-Location
+if ($recallGateExit -ne 0) {
+  throw '词法召回基准未过闸（recall@1 低于阈值或负例串台），禁止部署'
+}
+Write-Host '词法召回基准门禁 OK'
 
 # ── 1. 打包（源码无关：dist/配置/锁文件；node_modules 在服务器端按 Linux 重装） ──
 if (-not $SkipPackage) {
@@ -134,6 +151,8 @@ if (-not $SkipPackage) {
     # 路由按 serverRoot()/web/ 读文件，不随 dist 编译——漏打包线上就是 404。
     'server/web',
     'server/scripts/admin-set-password.mjs',
+    # 2026-12-31：服务器侧召回质量闸门（部署终验后跑，见 remoteScript 3.5 步）
+    'server/scripts/eval-recall-quality.server.mjs',
     # agent/SOUL.md：人格冻结层唯一来源（soul-store.ts 读 <serverRoot>/agent/SOUL.md
     # 或 <serverRoot>/../agent/SOUL.md）。2026-12-22 实证：清单缺它 → 线上 readSoulDoc()
     # 恒 null → 人设页 SOUL 空白、对话【人格】prompt 只剩名字+处事。解包后落
@@ -394,6 +413,15 @@ done
 # instead of shipping a regression the user only discovers mid-chat.
 if curl -sf -m 15 http://127.0.0.1:3000/api/browser/health | grep -q '"ok":true'; then
   echo '[ecs] browser health OK (chromium launches)'
+  # ── 3.5 召回质量闸门（2026-12-31）：真实账号记忆库只读副本 + 生产语义向量路 ──
+  # 本地词法基准测不了的「生日→6月18」类词面失配在这里把关；失败即部署失败。
+  echo '[ecs] recall quality gate (real actor DB + semantic vectors)...'
+  if node /opt/nextbot/server/scripts/eval-recall-quality.server.mjs --min-recall1 0.75; then
+    echo '[ecs] recall gate OK'
+  else
+    echo '[ecs] recall gate FAILED (recall@1 below threshold or negative leak; see output above)' >&2
+    exit 1
+  fi
   # 服务器不留任何备份（2026-12-18 用户硬规则）：pre-deploy 数据快照与 .env 备份
   # 只在本次部署窗口内提供回滚价值，终验通过即清理。不要在服务器上累积它们。
   rm -rf /opt/nextbot/backup/pre-deploy 2>/dev/null

@@ -2,8 +2,10 @@ package com.example.private_ai_app
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioManager
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.VibrationEffect
@@ -137,6 +139,79 @@ object PhoneDataReader {
             ListResult(true, out, hasMore = hasMore, nextCursor = if (hasMore) nextCursor else null)
         } catch (e: Exception) {
             ListResult(false, JSONArray(), "calllog_query_error:${e.message}")
+        }
+    }
+
+    // ─── 真实可读性探测（2026-12-31） ───
+
+    /**
+     * 授权通过后「数据源到底能不能读到」的探针结果。
+     *
+     * 背景：纯血鸿蒙的卓易通容器里，`checkSelfPermission(READ_SMS/READ_CALL_LOG)`
+     * 返回已授予、系统授权窗也能点允许，但 ContentProvider 查询恒返回 0 行且不报错。
+     * 只看权限态会误显示「已连接」，实际一条数据都读不到。
+     */
+    data class ProbeResult(
+        val granted: Boolean,
+        val queryOk: Boolean,
+        val rowCount: Int,
+        val reason: String? = null,
+        /** 已授权但读不到，且设备上连默认短信/拨号应用都不存在 → 疑似容器/受限环境 */
+        val containerSuspected: Boolean = false,
+    )
+
+    /** 短信：权限 + 真查 1 条（sinceMs=0），同时看系统是否有默认短信应用。 */
+    fun probeSms(context: Context): ProbeResult {
+        if (!hasPermission(context, Manifest.permission.READ_SMS)) {
+            return ProbeResult(false, false, 0, "permission_denied:READ_SMS")
+        }
+        return try {
+            val r = smsList(context, 1, 0, null)
+            if (!r.ok) return ProbeResult(true, false, 0, r.error)
+            val count = r.items.length()
+            val defaultSms = try {
+                Telephony.Sms.getDefaultSmsPackage(context)
+            } catch (_: Exception) {
+                null
+            }
+            val smsApps = try {
+                context.packageManager.queryIntentActivities(
+                    Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:10086")), 0,
+                ).size
+            } catch (_: Exception) {
+                0
+            }
+            ProbeResult(
+                true, true, count, null,
+                containerSuspected = count == 0 && (defaultSms == null || smsApps == 0),
+            )
+        } catch (e: Exception) {
+            ProbeResult(true, false, 0, "sms_probe_error:${e.message}")
+        }
+    }
+
+    /** 通话记录：权限 + 真查 1 条（sinceMs=0），同时看系统是否有拨号应用。 */
+    fun probeCallLog(context: Context): ProbeResult {
+        if (!hasPermission(context, Manifest.permission.READ_CALL_LOG)) {
+            return ProbeResult(false, false, 0, "permission_denied:READ_CALL_LOG")
+        }
+        return try {
+            val r = callLog(context, 1, 0, null)
+            if (!r.ok) return ProbeResult(true, false, 0, r.error)
+            val count = r.items.length()
+            val dialApps = try {
+                context.packageManager.queryIntentActivities(
+                    Intent(Intent.ACTION_DIAL), 0,
+                ).size
+            } catch (_: Exception) {
+                0
+            }
+            ProbeResult(
+                true, true, count, null,
+                containerSuspected = count == 0 && dialApps == 0,
+            )
+        } catch (e: Exception) {
+            ProbeResult(true, false, 0, "calllog_probe_error:${e.message}")
         }
     }
 

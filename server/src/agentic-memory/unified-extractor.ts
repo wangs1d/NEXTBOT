@@ -19,6 +19,7 @@
 
 import type { ClaimMetadata, EvidenceSource } from "./claim-metadata.js";
 import { groundUnifiedExtraction } from "./claim-grounding.js";
+import { isProfileBoardField } from "../memory-primary/memory-boards.js";
 export const UNIFIED_EXTRACTION_BODY_LIMIT = 8_000;
 
 import {
@@ -291,7 +292,21 @@ export interface UnifiedProfileOp {
 export const PROFILE_EXTRACT_HINT_RE =
   /我叫|我(?:今年)?(?:\d{1,3}|[一二三四五六七八九十百]{1,4})岁|我的(名字|小名|生日|猫|狗|爱好|工作|职业|公司|学校|专业|老婆|老公|男朋友|女朋友|女儿|儿子|家人|爸妈)|我是(一名|做|搞|学)|住在|在.{0,10}上班|喜欢|讨厌|害怕|最近在(学|练|看|读|准备|找)|养了|要考|结婚|订婚|分手|搬家|换工作|辞职|入职|毕业|记错|搞错|其实|直接一?点|绕弯子|现在(在|不|是)|以后(就|在)|长住|定居|转行|改行|搬(到|去|家)|转让|不干了|改(成|开|做)|换成/;
 
+/**
+ * 角色扮演/身份请求（2026-12-31 根源修复）：用户在让助手「扮演/当」某个角色，
+ * 不是在陈述自己的身份或关系。它常命中 PROFILE_EXTRACT_HINT_RE 的「我的老婆/老公/…」
+ * （「我现在让你扮演我的老婆」），如果按画像候选送进抽取，模型很容易把扮演请求
+ * 沉淀成「理解·老婆」之类长期设定——真实事故的来源。
+ */
+export const ROLEPLAY_REQUEST_RE =
+  /(?:扮演|假装|角色扮演|cosplay|cos\s*一?下)|(?:当|做)我(?:的)?(?:老婆|老公|女朋友|男朋友|女友|男友|哥哥|姐姐|弟弟|妹妹|爸爸|妈妈|宠物|狗|猫)|(?:你现在|以后都?)(?:当|做|是)我的?(?:老婆|老公|女朋友|男朋友|女友|男友)/i;
+
+export function isRoleplayRequest(text: string): boolean {
+  return ROLEPLAY_REQUEST_RE.test(text ?? "");
+}
+
 export function isProfileExtractHint(text: string): boolean {
+  if (isRoleplayRequest(text)) return false;
   return PROFILE_EXTRACT_HINT_RE.test(text ?? "");
 }
 
@@ -338,6 +353,9 @@ const PROFILE_OPS_PROMPT = [
   "  // 临时状态（感冒/累了）、任务结果（比价/查询结果）、过期行程计划不进画像；居住地址只能写居住地，绝不能写进爱好/备注；未归类长句不要硬塞多值槽位",
   "  // 用户纠正旧信息时必须 DELETE 旧条目再 ADD 新值；身份类字段只在用户明确自述时写入",
   "  // 生命周期铁律：用户说「不做了/停了/戒了/不去了/不学了/不练了/不吃了/换掉了/不喜欢了/不再…了」等停止或改变信号时，必须对旧画像条目输出 UPDATE 或 DELETE（或 facts 的新值），绝不能把旧状态继续当成现状保留；活跃习惯（健身/运动/学习/打卡等）会按半衰期快速过期，用户再次提到仍在坚持时再输出 ADD/UPDATE 刷新确认时间",
+  // 2026-12-31 派生字段禁存：年龄由生日派生（库内出现「生日：6月18」与「年龄：20岁」并存，
+  // 年龄条目会随时间腐烂且与新对话冲突）。用户报年龄时若能推知出生年则记生日，否则记 备注；已有年龄条目在获得生日后 DELETE。
+  "  // 派生字段禁存铁律：年龄不单独入库（可由生日派生）。用户说「我20岁」→ 若对话可推知出生年月则写 生日：，推不出就写 备注：今年20岁（带时间锚，不入 basic/年龄）；画像里已有 年龄： 条目且本次获得生日 → 输出 DELETE 年龄 + ADD 生日",
   "  // 无值得记录的信息时输出空数组",
 ].join("\n");
 
@@ -398,7 +416,7 @@ const SYSTEM_PROMPT = [
   "  // claim 与 text 的分工：text 保留语气/性质/上下文（可能接近引文）；claim 是**去掉口语噪声的第三人称归一陈述**（≤40字，可直接读给用户听），例：text「用户半开玩笑地自称老婆是明星刘浩存（粉丝式称呼）」→ claim「用户以粉丝式玩笑称呼刘浩存为老婆」。claim 必须能从 evidenceQuote 直接读出，不得引入原话没有的实体、否定或程度词；做不到就省略 claim。",
   '"understandings":[{"topic":"话题词（用原话核心称谓，如 老婆|工作|居住地）","note":"第三人称理解，保留语气与性质判断","kind":"literal|joke|fandom|figurative|preference|correction|other","confidence":0到1}]',
   "  // 明星/公众人物被冠亲属称谓（老婆/老公/女儿…）默认 kind=fandom，note 写明「粉丝式称呼，并非真实关系」（除非用户明确是真实关系）；玩笑/调侃/自嘲/反讽=joke（「我真是个大聪明，又把钥匙锁屋里了」→ topic:自嘲, kind:joke, note:用户在自嘲自己记性差）；比喻夸张=figurative；改口=correction（写明从什么改成什么）；字面陈述=literal",
-  "  // 理解不是记忆：自嘲、反讽、夸张玩笑即使 decision 判 reject 或 decay，也必须在 understandings 输出 kind=joke（topic 用话题词），不得因为不进长期记忆就把理解留空",
+  "  // 理解板块写入慎重（2026-12-31）：只输出可长期复用的理解（literal/preference/correction，confidence≥0.7）；自嘲、反讽、夸张玩笑、粉丝式调侃、比喻、临时情绪一律不要输出 understandings（它们留在 memories 的引文里即可），更不得把一次玩笑/角色扮演要求写成长期偏好；若模型仍输出 joke/fandom/figurative/other，系统会拒收，不进理解档案",
   '"facts":[{"field":"档案字段名","value":"确定值","temporal":"current|past|upcoming","eventTime":"时间线索或省略","validFrom":"YYYY-MM-DD 或 YYYY-MM","validTo":"同上或省略","confidence":0到1}]',
   '"relations":[{"subject":"主体实体名（必须逐字取自该发言的发言人名/主体原文；用户本人未给名写 我）","predicate":"关系或属性（朋友/同事/老板/职业/公司/喜欢/宠物/配偶/参加/居住 或简短英文）","object":"宾语实体或核心名词短语（必须从原句逐字截取连续原文，禁止翻译！英文原句就写英文短语如 LGBTQ support group）","evidenceQuote":"包含该宾语的逐字原句","validFrom":"可选YYYY-MM"}]',
   "  // 只收用户自身的字面陈述：我叫X→姓名:X；请叫我X→称呼:X；我住X→居住地:X；我是做后端的→职业:后端开发；我用TS和Python→技术栈:TypeScript和Python；我收拾得快20分钟就能出门→出门准备:20分钟；我喜欢看科幻小说，最喜欢三体→爱好:科幻小说（value 只写核心名词，不要把后半句评价拼进去）",
@@ -406,7 +424,7 @@ const SYSTEM_PROMPT = [
   "  // 【证据铁律】计划不得写成已发生：「我要搬去成都」只能 upcoming，除非「我已经搬过来了/我到了」；validFrom/validTo 只写用户明确给出的时间，把去年/上个月按给定当前时间换算成绝对时间，至今→省略 validTo，无法确定就省略，不要编日期",
   "  // 疑问/玩笑/粉丝式称呼/比喻/假设不进 facts；助手建议昵称且用户沉默/继续聊天不算接受，只有用户明确认可才可记录称呼。身份姓名与希望被叫的称呼分别记录为姓名、称呼。",
   "  // 【称呼方向铁律】「喊我X/叫我X/以后叫我X/称呼我X」= 用户指定 Agent 对用户的称呼 → 称呼:X（方向 Agent→用户，X 是喊用户的那个称呼）。绝不能反向写成「用户把助手称作X/用户称呼助手为X」，这类反向描述也不进 memories/understandings",
-  "  // field 用 ≤6 字短字段名（称呼|职业|居住地|技术栈|生日|公司|学历|出门准备…）；「我20分钟就能出门/我收拾要半小时」→ 出门准备:20分钟|30分钟，value ≤20 字并改写成无主语短值（我在兴义→居住地:兴义），禁止以「我/我的/我在」开头；用户更正旧信息时输出新值（字段级覆盖由系统完成）",
+  "  // field 只允许规范档案字段（称呼|姓名|年龄|生日|居住地|家乡|职业|公司|工作地|学历|技术栈|爱好|饮食偏好|忌口|作息|健康|沟通偏好|禁忌话题|宠物|计划|持仓|消费|收入|备注|出门准备 等固定短字段名，≤6 字）；「我20分钟就能出门/我收拾要半小时」→ 出门准备:20分钟|30分钟，value ≤20 字并改写成无主语短值（我在兴义→居住地:兴义），禁止以「我/我的/我在」开头；用户更正旧信息时输出新值（字段级覆盖由系统完成）；无法归入规范字段的叙述不要写进 facts（一次性琐事/描述句/第三方闲聊都不进长期画像）",
   '"forget":["字段名"],  // 仅用户明确要求忘掉/清除档案字段时输出（「别记我住哪了」→["居住地"]），拿不准就不删；与 facts 同轮冲突时以 forget 为准',
   '"referents":[{"role":"称谓","name":"人名","confidence":0到1}],',
   "  // 用户用角色/亲属称谓指代具体人物：「我老婆是刘浩存」→ role:老婆 name:刘浩存；粉丝式称呼同样输出——只记录「用户这么指代」，不断言真实关系；role 用原话称谓（≤12 字），name 是能唯一定位的专名/人名（≤40 字，泛指如「我妈」不输出）；无则空数组",
@@ -414,12 +432,21 @@ const SYSTEM_PROMPT = [
   "}",
   "规则：memories 合并重复信息、拒绝寒暄；",
   "归属铁律：Assistant 话中的「我」指 Agent、「你」指用户——Agent 的自述/建议/行为（订了票/推荐了X）绝不进 facts、memories、understandings，它们只记录用户；助手说「喊你X/叫你X」是 Agent 对用户的称呼（方向 Agent→用户），不得反写成用户对 Agent 的称呼；",
-  "裁决基准：持久性与影响范围双低的琐事（天气/吃了什么/喝咖啡/寒暄/今天心情）必须 reject；今天的安排/临时事项 decay；只有长期有效且影响未来回答的信息才 remember；用户明确说「记住/别忘了/记一下」并给出个人信息（生日/姓名/偏好等）属于明确要求记住，必须 remember 并抽取对应 facts/画像，不得 reject；",
+  "【先判断这段话在对话中的性质——必须结合对话上下文与助手回应，再决定写不写】",
+  "  // 自述：用户认真陈述关于自己的稳定事实/偏好/经历/关系 → 按板块抽取；",
+  "  // 请求/指令：用户在让助手做事或换说法（「用老婆的语气跟我说话」「以后回答简短点」「叫我X」）→ 这轮是请求，不是用户身份或关系；请求里出现的角色、关系、称谓（老婆、老公、表弟、哥哥、弟弟…）绝不写成 facts/关系/理解，只有用户明确要求长期保持的称呼或说话方式才写「称呼」「沟通偏好」槽位；",
+  "  // 玩笑/调侃/角色扮演/测试/反问/粉丝梗（结合上下文明辨）：任何长期板块（档案事实、画像条目、理解）都不写，最多留在 memories 里并保留「玩笑/扮演」语气；",
+  "  // 转述第三方、疑问、情绪宣泄、临时状态（今天累/感冒/下雨）→ 不进任何长期板块；",
+  "  // 上下文里助手的话只是语境（帮助判断指代与语气），不是用户事实、不能当证据；证据只能逐字取自本轮用户发言；",
+  "【对用户的了解（understandings）】这是对「用户这个人稳定特点」的提炼：长期偏好、沟通风格、习惯、性格、在意的事；不是对单句的字面复述（那是 facts 的职责），也不是一时情绪/玩笑/请求。只收用户明确自述且跨会话仍成立的：kind 只用 preference（长期偏好/风格/习惯）、correction（推翻既有理解）、literal（没有档案槽位的稳定自我描述，如「我性子急」）；note 写具体可用的第三人称短句（≤50 字，例：用户自认急性子，做事想一步到位；用户很在意效率，铺垫太多容易不耐烦；用户对技术细节接受度高，喜欢直接看代码）；一轮最多 2 条；禁止复述 facts 已写的称呼/居住地/职业等槽位，禁止把请求、玩笑、粉丝梗、情绪写成理解；",
+  "裁决基准：持久性与影响范围双低的琐事（天气/吃了什么/喝咖啡/寒暄/今天心情/感冒等临时身体状态/一次性的玩笑与角色扮演要求）必须 reject；今天的安排/临时事项 decay；只有长期有效且影响未来回答的信息才 remember；用户明确说「记住/别忘了/记一下」并给出个人信息（生日/姓名/偏好等）属于明确要求记住，必须 remember 并抽取对应 facts/画像，不得 reject；写入慎重：能写进长期板块的只有「用户本人明确自述、可长期复用」的档案事实/偏好/纠正，推测与一次性的小事一律不进长期画像；",
   "corrections 仅在否定/更正旧信息时输出（「不对，会议改到周三了」），旧陈述原文不确定时用最接近的概括。",
   "事实与关系三元组区分：facts 只放用户本人的档案字段（如用户本人居住地）；relations 放「某实体A —关系→ 实体B」以及「第三方人物自己的属性」（如 用户的朋友小林、小林在腾讯工作→{subject:'小林',predicate:'职业',object:'腾讯'}、小林喜欢摄影→{subject:'小林',predicate:'喜欢',object:'摄影'}）。第三方的人/宠物/同事关系必须进 relations（不要只放 memories），subject 写该实体名字或「我」，object 逐字取自原话（≤30字，不要整句），最多12条；只有纯闲聊没有任何关系信息时才输出空数组。",
   "证据契约：每条记忆、事实、关系三元组、理解、纠正、人物指代、跟进事件和附加画像操作都必须包含 evidenceQuote，逐字引用支持这条认识的完整用户原句（保留否定、条件和时间；不是助手发言、不是当前画像、不是你改写的句子）。没有证据就不输出。",
   "保留适用范围：有条件的偏好必须在 scope 写明条件并在 note/line 保留条件；禁止把一次请求上升为长期偏好，禁止从行为推断健康、收入、人格等敏感标签。",
   "  // 生命周期铁律：现状会变，旧的当前状态不能靠惯性保留。用户说「不健身了/停了/戒了/不去了/不学了/不练了/不吃了/换掉了/不喜欢了/不再…了」等停止或改变信号时，必须 DELETE/UPDATE 对应旧条目（如旧「爱好：健身」→ DELETE 或 UPDATE 为新状态），并在对应 facts/corrections 反映新值；对于健身/运动/学习/打卡等活跃习惯，只有用户明确表示当前仍在坚持时才写 ADD/UPDATE（刷新确认时间），不要从过去记录推断现在还在做",
+  // 2026-12-31 派生字段禁存：年龄可由生日派生，单独存储会随时间腐烂（实测库内「生日：6月18」与「年龄：20岁」并存）。
+  "  // 派生字段禁存：年龄不单独作为 facts/画像条目（可由生日派生）。用户报年龄时能推知出生年月则写 生日：，推不出则并入备注（带时间锚）；获得生日后对旧 年龄： 条目输出 DELETE。",
   "facts.changeKind：用户说过去记录本来就错了=correction；情况后来发生变化=update。temporal 无法确定时不要输出事实。",
 ].join("\n");
 
@@ -538,6 +565,9 @@ export function normalize(raw: RawUnified): UnifiedExtraction | null {
           const field = typeof f.field === "string" ? f.field.trim() : "";
           const value = typeof f.value === "string" ? f.value.trim() : "";
           if (!field || !value) return null;
+          // 记忆板块写入准入（2026-12-31）：facts 只收画像板块规范字段（槽位/白名单），
+          // 模型自造的整句谓词不进长期事实。
+          if (!isProfileBoardField(field)) return null;
           // 落库守卫（2026-10-20）：与 prompt「value 必须语义改写成无主语短值」的
           // 约定一致，但从"靠模型自觉"落成确定性兜底——第一人称主语（会让 prompt
           // 分不清「我」指谁）、含问号、超 20 字的都不是确定的档案字段值。
@@ -945,6 +975,12 @@ export async function extractUnified(
      */
     profileContext?: { currentProfile: string };
     /**
+     * 对话上下文（2026-12-31 根源修复）：真实对话那一刻的语境——本轮助手的回应（以及可得的
+     * 相邻轮）。只用于判断语气、意图与指代（是自述还是请求/玩笑/扮演），**不是证据来源**：
+     * grounding 仍只认 `text`（本轮用户发言），助手的话永远不会写成用户事实。
+     */
+    dialogueContext?: string;
+    /**
      * 原始模型输出回调（评估录制用，2026-12-19）：`eval-memory-write --live --record`
      * 需要把真实输出写回夹具；只用于离线评估，生产不传。
      */
@@ -985,9 +1021,13 @@ export async function extractUnified(
       ...(importantDateTask ? [importantDateTask] : []),
       ...(pendingPlanTask ? [pendingPlanTask] : []),
     ].join("");
+    const dialogueCtx = (opts?.dialogueContext ?? "").replace(/\r\n/g, "\n").trim();
+    const targetBlock = dialogueCtx
+      ? `【对话上下文（只用于判断语气、意图与指代；不能作为事实证据，助手的话不是用户事实）】\n${dialogueCtx.slice(0, 2400)}\n\n【本轮用户发言（抽取对象；证据只能逐字取自这里）】\n${body.slice(0, UNIFIED_EXTRACTION_BODY_LIMIT)}`
+      : `对话文本：\n${body.slice(0, UNIFIED_EXTRACTION_BODY_LIMIT)}`;
     const userContent = profileCtx
-      ? `当前时间：${nowIso}\n\n【当前用户画像】\n${profileCtx.currentProfile.trim() || "（空）"}\n\n对话文本：\n${body.slice(0, UNIFIED_EXTRACTION_BODY_LIMIT)}`
-      : `当前时间：${nowIso}\n\n对话文本：\n${body.slice(0, UNIFIED_EXTRACTION_BODY_LIMIT)}`;
+      ? `当前时间：${nowIso}\n\n【当前用户画像】\n${profileCtx.currentProfile.trim() || "（空）"}\n\n${targetBlock}`
+      : `当前时间：${nowIso}\n\n${targetBlock}`;
     // json_object 约束（2026-10-22）：主路径 OpenAI 兼容端普遍支持；个别 provider
     // 不支持时按 400 降级重试一次（只丢格式约束，不丢抽取任务）。
     let response: {

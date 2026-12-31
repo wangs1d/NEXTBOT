@@ -110,7 +110,7 @@ async function runArm(
     resolvePersonaMood({ tier: 2, isTaskPlane: false }),
   );
   // before 臂带工具说明（生产 tools:true 路径）；after 臂纯闲聊零工具（tools:false，
-  // 与生产 chatLanePureChat 轮 provider 侧 finalizeOptions.tools=false 同源）。
+  // 与生产纯闲聊轮 provider 侧 finalizeOptions.tools=false 同源）。
   const baseSystem = finalizeChatSystemPrompt(identity, { tools: arm !== "after" });
   const parts = [baseSystem];
   // 唯一人格出口：after 臂注入 buildPersonaPrompt()，before 臂整块缺席
@@ -144,7 +144,7 @@ async function runArm(
       let reply = "";
       try {
         // after 臂模拟 agent-core 纯闲聊轮硬隔离（2026-10-06 生产置位同源）：
-      // 零工具（toolExposureProfile "none"）+ chatLanePureChat（裁展示协议）。
+      // 零工具（toolExposureProfile "none"）。
       // before 臂保持工具+协议全量，对比"推销助手腔"的消失。
       const pureChat = arm === "after";
       reply = await provider.streamCompletion(
@@ -159,7 +159,6 @@ async function runArm(
           ...(pureChat
             ? {
                 toolExposureProfile: "none",
-                chatLanePureChat: true,
                 chatLaneSampling: true,
               }
             : {

@@ -78,7 +78,7 @@ export class QrAssistService {
       const png = await captureQrFocused(page);
       if (!png) return null;
       const imageUrl = await this.deps.imageStore.savePng(
-        ctx.userId ?? ctx.sessionId,
+        ctx.actorId?.trim() || ctx.userId?.trim() || ctx.sessionId,
         png,
         ctx.sessionId,
         { libraryHidden: true },
@@ -134,7 +134,7 @@ export class QrAssistService {
   ): Promise<Array<{ platform: string; label: string; imageUrl: string; width?: number; height?: number; qrLink?: string; qrLinkFallback?: string; issuedAt: number }>> {
     const saved: Array<{ platform: string; label: string; imageUrl: string; width?: number; height?: number; qrLink?: string; qrLinkFallback?: string; issuedAt: number }> = [];
     if (!this.deps.imageStore) return saved;
-    const actorId = ctx.userId ?? ctx.sessionId;
+    const actorId = ctx.actorId?.trim() || ctx.userId?.trim() || ctx.sessionId;
     for (const item of items) {
       if (!item.png) continue;
       try {
@@ -183,7 +183,7 @@ export class QrAssistService {
   ): Promise<Map<string, { imageUrl: string; qrLink?: string; qrLinkFallback?: string; issuedAt: number }>> {
     const pushed = new Map<string, { imageUrl: string; qrLink?: string; qrLinkFallback?: string; issuedAt: number }>();
     if (!ctx.pushMediaCards || !this.deps.imageStore) return pushed;
-    const actorId = ctx.userId ?? ctx.sessionId;
+    const actorId = ctx.actorId?.trim() || ctx.userId?.trim() || ctx.sessionId;
     // 逐张落盘（每家一张独立 PNG），收集 URL
     const saved: Array<{ platform: string; label: string; imageUrl: string; issuedAt: number; dims?: { width: number; height: number }; qrLink?: string; qrLinkFallback?: string }> = [];
     for (const item of items) {
@@ -288,7 +288,7 @@ export class QrAssistService {
       console.log("[qr] 推卡不可用：缺少聊天通道或图片服务");
       return null;
     }
-    const actorId = ctx.userId ?? ctx.sessionId;
+    const actorId = ctx.actorId?.trim() || ctx.userId?.trim() || ctx.sessionId;
     // 扫码/登录/支付截图属于工具性图片，只服务当前对话，不进资料库。
     const imageUrl = await this.deps.imageStore.savePng(actorId, png, ctx.sessionId, {
       libraryHidden: true,

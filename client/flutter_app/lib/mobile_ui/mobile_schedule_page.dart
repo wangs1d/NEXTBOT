@@ -550,6 +550,9 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
     final String slotKind = order.isEmpty ? "next7" : order[idx];
     final String slotKey = "slot_$slotKind";
 
+    final int total = order.length;
+    // 多张卡时在卡片底部内侧预留圆点导航的落位高度。
+    _cardBottomInset = total > 1 ? _kDotsInset : 0;
     return ListView(
       controller: _pageScrollCtrl,
       // 默认起点在悬浮顶栏（头像 + 名字胶囊）下方一点；向上滚动时内容穿过
@@ -609,36 +612,47 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
               duration: const Duration(milliseconds: 280),
               curve: Curves.easeOutCubic,
               alignment: Alignment.topCenter,
-              child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 260),
-                reverseDuration: const Duration(milliseconds: 180),
-                switchInCurve: Curves.easeOutCubic,
-                switchOutCurve: Curves.easeInCubic,
-                transitionBuilder: (Widget child, Animation<double> anim) {
-                  final bool incoming = child.key == ValueKey<String>(slotKey);
-                  final double dx =
-                      incoming ? 0.06 * _slotDir : -0.035 * _slotDir;
-                  return FadeTransition(
-                    opacity: anim,
-                    child: SlideTransition(
-                      position: Tween<Offset>(
-                        begin: Offset(dx, 0),
-                        end: Offset.zero,
-                      ).animate(anim),
-                      child: child,
+              child: Stack(
+                children: <Widget>[
+                  AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 260),
+                    reverseDuration: const Duration(milliseconds: 180),
+                    switchInCurve: Curves.easeOutCubic,
+                    switchOutCurve: Curves.easeInCubic,
+                    transitionBuilder: (Widget child, Animation<double> anim) {
+                      final bool incoming =
+                          child.key == ValueKey<String>(slotKey);
+                      final double dx =
+                          incoming ? 0.06 * _slotDir : -0.035 * _slotDir;
+                      return FadeTransition(
+                        opacity: anim,
+                        child: SlideTransition(
+                          position: Tween<Offset>(
+                            begin: Offset(dx, 0),
+                            end: Offset.zero,
+                          ).animate(anim),
+                          child: child,
+                        ),
+                      );
+                    },
+                    child: KeyedSubtree(
+                      key: ValueKey<String>(slotKey),
+                      child: _buildSlotCard(c, now, d, slotKind),
                     ),
-                  );
-                },
-                child: KeyedSubtree(
-                  key: ValueKey<String>(slotKey),
-                  child: _buildSlotCard(c, now, d, slotKind),
-                ),
+                  ),
+                  // 圆点锚点叠在卡片内侧底部（随卡片一起出现，不单独占页面底部）。
+                  if (total > 1)
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      child: _buildDots(c, idx, total),
+                    ),
+                ],
               ),
             ),
           ),
         ),
-        const SizedBox(height: 10),
-        _buildDots(c, idx, order.length),
       ],
     );
   }
@@ -1439,10 +1453,17 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
 
   // ═══════════ ② 下方轮播卡位（动态文案） ═══════════
 
+  /// 圆点导航条在卡片底部内侧占用的高度（含点击热区）。
+  static const double _kDotsInset = 24;
+
+  /// 卡片底部内侧为圆点预留的额外内边距（多卡时由 _buildBody 设置）。
+  double _cardBottomInset = 0;
+
+  /// 下方轮播卡片的底部锚点：卡片内侧底部一排小圆点，当前卡高亮，点圆点直接切卡。
   Widget _buildDots(_C c, int active, int total) {
-    if (total <= 1) return const SizedBox(height: 6);
+    if (total <= 1) return const SizedBox.shrink();
     return SizedBox(
-      height: 6,
+      height: _kDotsInset,
       child: Row(
         mainAxisAlignment: MainAxisAlignment.center,
         children: List<Widget>.generate(total, (int i) {
@@ -1454,20 +1475,23 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
               HapticFeedback.selectionClick();
               _selectSlot(i, total);
             },
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 8),
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 220),
-                curve: Curves.easeOutCubic,
-                width: on ? 18 : 6,
-                height: 6,
-                decoration: BoxDecoration(
-                  color: on
-                      ? c.text
-                      : (c.dark
-                          ? c.dot.withValues(alpha: 0.6)
-                          : const Color(0xFFC9C9D0)),
-                  borderRadius: BorderRadius.circular(999),
+            child: SizedBox(
+              width: 28,
+              height: _kDotsInset,
+              child: Center(
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 220),
+                  curve: Curves.easeOutCubic,
+                  width: on ? 7 : 6,
+                  height: on ? 7 : 6,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: on
+                        ? c.text
+                        : (c.dark
+                            ? c.dot.withValues(alpha: 0.55)
+                            : const Color(0xFFC9C9D0)),
+                  ),
                 ),
               ),
             ),
@@ -1480,7 +1504,7 @@ class MobileSchedulePageState extends State<MobileSchedulePage> {
   Widget _cardShell(_C c, {required Widget child}) {
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.fromLTRB(18, 12, 18, 10),
+      padding: EdgeInsets.fromLTRB(18, 12, 18, 10 + _cardBottomInset),
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(24),
         gradient: c.dark

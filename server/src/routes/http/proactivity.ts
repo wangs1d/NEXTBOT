@@ -831,6 +831,18 @@ export function registerProactivityPipelineRoutes(
     // actorId 可能为空，同样要留痕）
     if (!body.token?.trim()) {
       const errText = String(body.err ?? "token missing").slice(0, 300);
+      const deviceId = String(body.deviceId ?? "").trim();
+      // 统一 token 生命周期（2026-12-31）：设备明确上报「取不到可用 token」时，
+      // 连同 deviceId 一起清理该设备名下的旧 token——否则服务端还会继续往一个
+      // 客户端已无法刷新的死 token 推，回执反复判死、客户端又命中旧缓存重报。
+      let prunedDevice = 0;
+      if (deviceId && actorId && provider && ALLOWED_PUSH_PROVIDERS.has(provider)) {
+        try {
+          prunedDevice = pushService.pruneDevice(actorId, provider, deviceId);
+        } catch {
+          /* 清理失败不影响诊断落盘与响应 */
+        }
+      }
       const errKey = `${actorId || "(empty)"}|${provider || "?"}|${errText.slice(0, 120)}`;
       const lastSeen = pushErrLogSeen.get(errKey) ?? 0;
       const now = Date.now();
@@ -842,7 +854,9 @@ export function registerProactivityPipelineRoutes(
             if (now - t >= PUSH_ERR_DEDUP_MS) pushErrLogSeen.delete(k);
           }
         }
-        const errLine = `${new Date().toISOString()} actor=${actorId || "(empty)"} provider=${provider || "?"} err=${errText}\n`;
+        const errLine =
+          `${new Date().toISOString()} actor=${actorId || "(empty)"} provider=${provider || "?"} ` +
+          `deviceId=${deviceId || "-"} pruned=${prunedDevice} err=${errText}\n`;
         try {
           const diagDir = join(getDataDir(), "debug");
           mkdirSync(diagDir, { recursive: true });
@@ -851,7 +865,7 @@ export function registerProactivityPipelineRoutes(
           /* 落盘失败不影响响应 */
         }
       }
-      return { ok: false, logged: now - lastSeen >= PUSH_ERR_DEDUP_MS, error: "token missing (diag logged)" };
+      return { ok: false, logged: now - lastSeen >= PUSH_ERR_DEDUP_MS, pruned: prunedDevice, error: "token missing (diag logged)" };
     }
     if (!resolved.ok) {
       return reply.code(resolved.status).send({ ok: false, code: resolved.code, error: "身份不足：注册推送 token 需要有效身份" });

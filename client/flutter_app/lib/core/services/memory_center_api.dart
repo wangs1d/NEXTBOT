@@ -296,7 +296,7 @@ class MemoryCenterData {
           .map((MapEntry<String, List<String>> e) =>
               MemoryCenterCoreSection(section: e.key, lines: e.value))
           .toList(),
-      settings: settingsFrom(persona["preferences"] ?? persona["disposition"]),
+      settings: const <MapEntry<String, String>>[],
       confirmed: ((profile["confirmed"] as List<dynamic>?) ?? <dynamic>[])
           .whereType<Map<String, dynamic>>()
           .map(MemoryCenterItem.fromJson)

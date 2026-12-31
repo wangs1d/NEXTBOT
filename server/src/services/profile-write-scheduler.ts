@@ -34,7 +34,7 @@ import { walActorDirOf } from "./turn-wal-service.js";
 import { isProfileExtractionDone } from "../agentic-memory/profile-extraction-status.js";
 import { writeJsonAtomic } from "../storage/atomic-json.js";
 import type { UnifiedExtraction, UnifiedProfileOp } from "../agentic-memory/unified-extractor.js";
-import { UNIFIED_EXTRACTION_BODY_LIMIT } from "../agentic-memory/unified-extractor.js";
+import { UNIFIED_EXTRACTION_BODY_LIMIT, isRoleplayRequest } from "../agentic-memory/unified-extractor.js";
 
 /* ───────────────────────── checkpoint ───────────────────────── */
 
@@ -178,6 +178,9 @@ export async function readWalTurns(
     // T1 实时路径已完成画像抽取（且覆盖的就是这段全文）→ 夜间批跳过，只消费未处理/失败 backlog
     if (isProfileExtractionDone(actorId, acc.eventId, acc.userText)) continue;
     const { firstTs: _firstTs, ...turn } = acc;
+    // 角色扮演/身份请求（2026-12-31 根源修复）：旧 WAL 行可能已被 hint 标成画像候选
+    // （「扮演我的老婆」命中「我的老婆」），读时按同一判据纠正，不把扮演请求当画像优先项。
+    if (turn.candidate && isRoleplayRequest(turn.userText)) turn.candidate = false;
     out.push(turn);
   }
   out.sort((a, b) => a.ts.localeCompare(b.ts));
@@ -301,6 +304,13 @@ export function listWalActorIdsSync(opts?: {
 // Must not exceed extractUnified's 8000-character body cap.
 const TRANSCRIPT_BUDGET_CHARS = UNIFIED_EXTRACTION_BODY_LIMIT;
 const PER_TURN_CAP_CHARS = 800;
+/**
+ * 每轮助手回应的渲染上限（2026-12-31 根源修复）：
+ * 画像抽取必须在「真实对话」上判断——只喂用户单句时，模型分不清「用老婆的语气跟我说话」
+ * 是请求/扮演还是用户真的这么说，也看不到助手的回应语境，于是把玩笑/请求写成长期理解。
+ * 助手行只作语境（extractUnified 的 sources 仍只收用户文本，证据不会取自助手）。
+ */
+const PER_TURN_ASSISTANT_CAP_CHARS = 260;
 
 /**
  * 单次夜间批最多跑几段（每段 ≤ 8000 字符）。
@@ -434,8 +444,13 @@ export async function consolidateProfileFromWal(
     backlogDays: 0,
   };
 
-  const renderTurn = (t: WalProfileCandidate): string =>
-    `[${t.ts.slice(5, 16).replace("T", " ")}] 用户: ${t.userText.slice(0, PER_TURN_CAP_CHARS)}`;
+  const renderTurn = (t: WalProfileCandidate): string => {
+    const stamp = t.ts.slice(5, 16).replace("T", " ");
+    const userLine = `[${stamp}] 用户: ${t.userText.slice(0, PER_TURN_CAP_CHARS)}`;
+    const assistant = (t.assistantText ?? "").replace(/\s+/g, " ").trim();
+    if (assistant.length < 2) return userLine;
+    return `${userLine}\n  [${stamp}] 助手: ${assistant.slice(0, PER_TURN_ASSISTANT_CAP_CHARS)}`;
+  };
 
   if (turns.length === 0) return stats;
 

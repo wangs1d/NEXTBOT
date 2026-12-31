@@ -5,7 +5,7 @@
 ## 动作（entry.slot = `shopping`）
 - 比价与选购：`prices`（多平台比价）、`research`（找货/评测/选购建议，慢动作走异步）
 - 降价监控：`watch_add` / `watch_remove` / `watch_list`
-- 订单：`order_search`（搜单）、`order_place`（两阶段下单）、`order_track`（物流/进度）、`order_cancel`、`order_list`
+- 订单：`order_search`（搜单）、`order_place`（两阶段下单）、`order_track`（平台订单物流/进度）、`parcel_track`（纯快递单号查询轨迹并接入后台持续追踪，状态变化主动提醒）、`order_cancel`、`order_list`
 - 支付：`pay_submit`（发起支付）、`pay_check`（查支付状态）
 
 ## 边界

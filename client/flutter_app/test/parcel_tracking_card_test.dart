@@ -5,16 +5,16 @@ import "package:nextbot/core/utils/agent_result_parser.dart";
 import "package:nextbot/features/chat/agent_result_card.dart";
 import "package:nextbot/features/chat/parcel_tracking_card.dart";
 import "package:nextbot/mobile_ui/mobile_logistics_data.dart";
+import "package:nextbot/mobile_ui/parcel_detail_page.dart";
 
-/// 快递追踪卡（2026-12-13，设计稿图 1）行为测试。
+/// 快递追踪卡 + 快递详情页（2026-12-13 建，2026-12-31 精简版）行为测试。
 ///
-/// 覆盖卡片的约束，而不是像素截图：
-///   1. 待取件：大号取件码 + 「复制取件码」「导航去取件」，柜机与时间行都在；
-///   2. 派送中：按钮换成「联系快递员」「查看物流」，不显示取件码；
-///   3. 卡内动作是 `local.*`（不产生消息），点击后交回宿主；
-///   4. fixture 数据在卡上标「演示数据」，不冒充真实物流；
-///   5. 经 AgentResultCard 分发时不会被降级成按钮列表（cardOwnsChrome）；
-///   6. 动态页 `/api/dynamics` 的 parcels 块解析：tracked 与取件通知不重复显示。
+/// 覆盖约束而不是像素截图：
+///   1. 待取件卡：只有大号取件码 + 取件点 + 提示，按钮只有「复制取件码」（已无「导航去取件」）；
+///   2. 派送中卡：最新动态 + 「联系快递员」「查看物流」，不显示取件码；
+///   3. 卡内动作是 `local.*`（不产生消息）：整卡点击 / 「查看物流」→ local.viewParcel；
+///   4. 详情页：完整时间轴 + 运单号 + 快递员卡；「联系快递员」全页只有一个按钮；
+///   5. 动态页 `/api/dynamics` 的 parcels 块解析：tracked 与取件通知不重复显示。
 
 Widget _host(Widget child) {
   return MaterialApp(
@@ -33,7 +33,6 @@ AgentResultData _card({
   String? pickupCode = "8-2-3010",
   String? provider = "fixture",
   String? courierPhone = "13800006688",
-  bool timeline = true,
 }) {
   final Map<String, dynamic> payload = parcelCardPayloadFor(
     trackingNo: "SF1234567890",
@@ -48,7 +47,6 @@ AgentResultData _card({
   } else {
     extra["provider"] = provider;
   }
-  extra["timeline"] = timeline;
   final List<dynamic> parcels = extra["parcels"] as List<dynamic>;
   final Map<String, dynamic> first = Map<String, dynamic>.from(parcels.first as Map);
   if (courierPhone == null) {
@@ -64,7 +62,7 @@ AgentResultData _card({
 }
 
 void main() {
-  testWidgets("待取件：大号取件码 + 复制/导航两个按钮，柜机与时间行都在", (WidgetTester tester) async {
+  testWidgets("待取件卡：大号取件码 + 取件点 + 复制取件码，无导航、无时间轴", (WidgetTester tester) async {
     final List<AgentResultAction> tapped = <AgentResultAction>[];
     final AgentResultData data = _card(status: "awaiting_pickup");
     await tester.pumpWidget(_host(ParcelTrackingCard(
@@ -75,26 +73,30 @@ void main() {
 
     expect(find.text("8-2-3010"), findsOneWidget);
     expect(find.text("待取件"), findsOneWidget);
-    expect(find.text("丰巢快递柜（西溪谷店）"), findsOneWidget);
-    expect(find.text("SF1234567890"), findsOneWidget);
-    // 时间轴首个节点
-    expect(find.text("快件已投递至丰巢快递柜"), findsOneWidget);
-    // 演示数据标记
+    expect(find.textContaining("丰巢快递柜（西溪谷店）"), findsOneWidget);
     expect(find.text("演示数据"), findsOneWidget);
+    // 精简后卡面不再放运单号、时间轴；也不再有「导航去取件」
+    expect(find.text("SF1234567890"), findsNothing);
+    expect(find.text("快件已投递至丰巢快递柜"), findsNothing);
+    expect(find.text("导航去取件"), findsNothing);
+    // 手动「已取件」按钮已去掉：取件状态由数据源自动更新
+    expect(find.text("已取件"), findsNothing);
 
     await tester.tap(find.text("复制取件码"));
-    await tester.tap(find.text("导航去取件"));
     await tester.pumpAndSettle();
-    expect(tapped.length, 2);
-    // 卡内动作必须是 local.*（不产生消息、不依赖服务端）
+    expect(tapped.length, 1);
     expect(tapped[0].payload["cardAction"], "local.copy");
     expect(tapped[0].payload["value"], "8-2-3010");
-    expect(tapped[1].payload["cardAction"], "local.navigate");
-    expect(tapped[1].payload["lat"], isNotNull);
-    expect(tapped[1].payload["lng"], isNotNull);
+
+    // 整卡点击 = 查看物流（本地动作，不产生消息）
+    await tester.tap(find.text("顺丰速运"));
+    await tester.pumpAndSettle();
+    expect(tapped.length, 2);
+    expect(tapped[1].payload["cardAction"], "local.viewParcel");
+    expect(tapped[1].payload["trackingNo"], "SF1234567890");
   });
 
-  testWidgets("派送中：按钮换成联系快递员 / 查看物流，不显示取件码", (WidgetTester tester) async {
+  testWidgets("派送中卡：最新动态 + 联系快递员 / 查看物流，不显示取件码", (WidgetTester tester) async {
     final List<AgentResultAction> tapped = <AgentResultAction>[];
     final AgentResultData data = _card(status: "out_for_delivery", pickupCode: null);
     await tester.pumpWidget(_host(ParcelTrackingCard(
@@ -105,12 +107,15 @@ void main() {
 
     expect(find.text("派送中"), findsOneWidget);
     expect(find.text("8-2-3010"), findsNothing);
+    expect(find.text("快件已投递至丰巢快递柜"), findsOneWidget);
+
     await tester.tap(find.text("联系快递员"));
     await tester.tap(find.text("查看物流"));
     await tester.pumpAndSettle();
     expect(tapped.map((AgentResultAction a) => a.payload["cardAction"]).toList(),
-        <String>["local.call", "local.navigate"]);
+        <String>["local.call", "local.viewParcel"]);
     expect(tapped[0].payload["phone"], "13800006688");
+    expect(tapped[1].payload["trackingNo"], "SF1234567890");
   });
 
   testWidgets("AgentResultCard 分发：快递卡自带版式，不会被降级成按钮列表", (WidgetTester tester) async {
@@ -122,24 +127,39 @@ void main() {
     expect(find.text("顺丰"), findsOneWidget);
   });
 
-  testWidgets("无坐标时「导航去取件」不带 lat/lng（按柜机名搜索）", (WidgetTester tester) async {
-    final List<AgentResultAction> tapped = <AgentResultAction>[];
-    final Map<String, dynamic> payload = parcelCardPayloadFor(trackingNo: "YT123456789", status: "awaiting_pickup");
-    final Map<String, dynamic> extra = payload["extra"] as Map<String, dynamic>;
-    final List<dynamic> parcels = extra["parcels"] as List<dynamic>;
-    final Map<String, dynamic> first = Map<String, dynamic>.from(parcels.first as Map);
-    first["latestLat"] = null;
-    first["latestLng"] = null;
-    extra["parcels"] = <Map<String, dynamic>>[first];
-    await tester.pumpWidget(_host(ParcelTrackingCard(
-      data: AgentResultData.fromJson(payload),
-      onUserAction: (AgentResultAction a, {required AgentResultData cardData}) => tapped.add(a),
-    )));
+  testWidgets("详情页（待取件）：完整时间轴 + 运单号 + 只有一个联系快递员按钮，无导航", (WidgetTester tester) async {
+    final AgentResultData data = _card(status: "awaiting_pickup");
+    final ParcelCardView view = ParcelTrackingCard.viewsOf(data).single;
+    await tester.pumpWidget(MaterialApp(
+      home: ParcelDetailPage(parcel: view),
+    ));
     await tester.pumpAndSettle();
-    await tester.tap(find.text("导航去取件"));
+
+    expect(find.text("快递详情"), findsOneWidget);
+    expect(find.text("8-2-3010"), findsOneWidget);
+    expect(find.text("SF1234567890"), findsOneWidget);
+    expect(find.text("8-2-3010"), findsOneWidget);
+    // 完整时间轴：两个节点都在（卡面只放取件码，详情页才画轨迹）
+    expect(find.text("快件已投递至丰巢快递柜"), findsOneWidget);
+    expect(find.text("快件正在派送中"), findsOneWidget);
+    expect(find.text("运送动态"), findsOneWidget);
+    // 快递员卡 + 底部操作条只留一个「联系快递员」
+    expect(find.text("李师傅"), findsOneWidget);
+    expect(find.text("联系快递员"), findsOneWidget);
+    expect(find.text("导航去取件"), findsNothing);
+  });
+
+  testWidgets("详情页（派送中）：联系快递员只有底部一个按钮，不显示取件码块", (WidgetTester tester) async {
+    final AgentResultData data = _card(status: "out_for_delivery", pickupCode: null);
+    final ParcelCardView view = ParcelTrackingCard.viewsOf(data).single;
+    await tester.pumpWidget(MaterialApp(
+      home: ParcelDetailPage(parcel: view),
+    ));
     await tester.pumpAndSettle();
-    expect(tapped.single.payload.containsKey("lat"), isFalse);
-    expect(tapped.single.payload["label"], contains("丰巢"));
+
+    expect(find.text("联系快递员"), findsOneWidget);
+    expect(find.text("复制取件码"), findsNothing);
+    expect(find.text("快件已投递至丰巢快递柜"), findsOneWidget);
   });
 
   test("动态页 parcels 块：tracked 与取件通知互不重复，排序字段可解析", () {
@@ -182,5 +202,70 @@ void main() {
     expect(data.notices.length, 1);
     expect(data.notices.single.pickupCode, "5-2-1101");
     expect(data.awaitingPickup?.trackingNo, "SF1234567890");
+  });
+
+  testWidgets("运输中卡：显示「当前在 XX」，承运商统一用自绘字标（不加载外部 logo 图片）", (WidgetTester tester) async {
+    final Map<String, dynamic> payload = parcelCardPayloadFor(
+      trackingNo: "JDVD11464010330",
+      status: "in_transit",
+      carrierName: "京东物流",
+      pickupCode: null,
+    );
+    final Map<String, dynamic> extra = Map<String, dynamic>.from(payload["extra"] as Map<String, dynamic>);
+    extra["provider"] = null;
+    final Map<String, dynamic> first = Map<String, dynamic>.from((extra["parcels"] as List).first as Map);
+    first["carrierLogo"] = "https://example.com/should-not-be-rendered.png";
+    first["currentCity"] = "黔西南州";
+    extra["parcels"] = <Map<String, dynamic>>[first];
+    final AgentResultData data = AgentResultData.fromJson(<String, dynamic>{...payload, "extra": extra});
+    await tester.pumpWidget(_host(ParcelTrackingCard(data: data)));
+    await tester.pumpAndSettle();
+
+    expect(find.text("当前在 黔西南州"), findsOneWidget);
+    expect(find.text("运输中"), findsOneWidget);
+    // 不再加载 carrierLogo 远程图片：始终是品牌色块 + 简写字标「顺丰」
+    expect(find.text("顺丰"), findsOneWidget);
+    expect(find.byType(Image), findsNothing);
+  });
+
+  testWidgets("运输中卡：没有 currentCity 时不显示「当前在」", (WidgetTester tester) async {
+    final AgentResultData data = _card(status: "in_transit", pickupCode: null);
+    await tester.pumpWidget(_host(ParcelTrackingCard(data: data)));
+    await tester.pumpAndSettle();
+    expect(find.textContaining("当前在"), findsNothing);
+  });
+
+  testWidgets("详情页：时间轴节点带中文状态（已揽件/派送中），头部显示当前城市", (WidgetTester tester) async {
+    final Map<String, dynamic> payload = parcelCardPayloadFor(
+      trackingNo: "JDVD11464010330",
+      status: "out_for_delivery",
+      carrierName: "京东物流",
+      pickupCode: null,
+    );
+    final Map<String, dynamic> extra = Map<String, dynamic>.from(payload["extra"] as Map<String, dynamic>);
+    final Map<String, dynamic> first = Map<String, dynamic>.from((extra["parcels"] as List).first as Map);
+    first["currentCity"] = "黔西南州";
+    first["timeline"] = <Map<String, dynamic>>[
+      <String, dynamic>{
+        "at": DateTime.now().toIso8601String(),
+        "text": "快件正在派送中",
+        "statusText": "派送中",
+      },
+      <String, dynamic>{
+        "at": DateTime.now().subtract(const Duration(hours: 3)).toIso8601String(),
+        "text": "快件已到达网点",
+        "statusText": "运输中",
+      },
+    ];
+    extra["parcels"] = <Map<String, dynamic>>[first];
+    final AgentResultData data = AgentResultData.fromJson(<String, dynamic>{...payload, "extra": extra});
+    final ParcelCardView view = ParcelTrackingCard.viewsOf(data).single;
+    await tester.pumpWidget(MaterialApp(home: ParcelDetailPage(parcel: view)));
+    await tester.pumpAndSettle();
+
+    expect(find.text("当前在 黔西南州"), findsOneWidget);
+    expect(find.text("派送中"), findsNWidgets(2)); // 状态角标 + 首节点标签
+    expect(find.text("运输中"), findsOneWidget);
+    expect(find.text("快件已到达网点"), findsOneWidget);
   });
 }

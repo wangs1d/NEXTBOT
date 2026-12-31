@@ -35,7 +35,6 @@ const {
 } = await import("../src/services/onboarding-state.js");
 const { OnboardingIntroService } = await import("../src/services/onboarding-intro-service.js");
 const { registerMemoryComponents } = await import("../src/agentic-memory/index.js");
-const { readDispositionEntries } = await import("../src/agent/soul-store.js");
 
 test("intro: 单条合并开场白，首句不带名字，空行后列出三问与同字号收尾语", () => {
   const text = buildIntroText();
@@ -225,9 +224,9 @@ test("flow: 单条开场白下发，不发取名卡；注册称呼不再写入�
 
   await d.service.onUserText("u1", "希望你温柔幽默一点");
   assert.deepEqual(
-    readDispositionEntries("u1").find((e) => e.key === "性格"),
-    { key: "性格", value: "温柔幽默一点" },
-    "性格写进账号自己的人设演化层",
+    d.facts[d.facts.length - 1],
+    { field: "沟通偏好", value: "性格偏好：温柔幽默一点" },
+    "性格偏好写进用户画像沟通偏好",
   );
   assert.equal(readOnboardingStage(d.memorySync as never, "u1"), "done");
   assert.equal(d.service.hintForTurn("u1"), undefined);
@@ -245,12 +244,10 @@ test("flow: 三问同句回答，名字/称呼/性格都落库并完成引导", 
   assert.equal(d.pushes.length, 1, "单条开场白");
   await d.service.onUserText("u2", "叫你小来包吧，叫我阿哲就行，希望你温柔幽默一点");
   assert.deepEqual(d.renames, ["小来包"], "抽到 agent 名");
-  assert.deepEqual(d.facts, [{ field: "称呼", value: "阿哲" }], "同句里的「叫我X」也落库");
-  assert.deepEqual(
-    readDispositionEntries("u2").find((e) => e.key === "性格"),
-    { key: "性格", value: "温柔幽默一点" },
-    "同句里的性格也进人设",
-  );
+  assert.deepEqual(d.facts, [
+    { field: "称呼", value: "阿哲" },
+    { field: "沟通偏好", value: "性格偏好：温柔幽默一点" },
+  ], "同句里的「叫我X」和性格偏好都落库");
   assert.equal(readOnboardingStage(d.memorySync as never, "u2"), "done");
 
   const d2: FakeDeps = makeDeps();
@@ -258,7 +255,7 @@ test("flow: 三问同句回答，名字/称呼/性格都落库并完成引导", 
   await d2.service.onUserText("u2b", "先不用了，就这样吧");
   assert.deepEqual(d2.renames, [], "拒绝起名不改名");
   assert.equal(readOnboardingStage(d2.memorySync as never, "u2b"), "done", "整句婉拒后不再追问");
-  assert.deepEqual(readDispositionEntries("u2b").find((e) => e.key === "性格"), undefined, "跳过错乱不瞎写");
+  assert.deepEqual(d2.facts, [], "跳过错乱不瞎写");
 });
 
 test("flow: 分点编号答复一次答完三问", async () => {
@@ -266,11 +263,10 @@ test("flow: 分点编号答复一次答完三问", async () => {
   await d.service.maybeStart("u2n", "mobile");
   await d.service.onUserText("u2n", "1. 小来包\n2. 阿哲\n3. 温柔一点");
   assert.deepEqual(d.renames, ["小来包"]);
-  assert.deepEqual(d.facts, [{ field: "称呼", value: "阿哲" }]);
-  assert.deepEqual(
-    readDispositionEntries("u2n").find((e) => e.key === "性格"),
-    { key: "性格", value: "温柔一点" },
-  );
+  assert.deepEqual(d.facts, [
+    { field: "称呼", value: "阿哲" },
+    { field: "沟通偏好", value: "性格偏好：温柔一点" },
+  ]);
   assert.equal(readOnboardingStage(d.memorySync as never, "u2n"), "done");
 });
 
@@ -293,13 +289,10 @@ test("flow: 等取名阶段「叫我X」只补称呼事实，不推进阶段不�
 
   await d.service.onUserText("u2c", "你可以更温和一点");
   // 「更温和」不命中现有性格词表 → 保持未答，不瞎写
-  assert.equal(readDispositionEntries("u2c").find((e) => e.key === "性格"), undefined);
+  assert.equal(d.facts.length, 1);
 
   await d.service.onUserText("u2c", "温柔一点");
-  assert.deepEqual(
-    readDispositionEntries("u2c").find((e) => e.key === "性格"),
-    { key: "性格", value: "温柔一点" },
-  );
+  assert.deepEqual(d.facts[d.facts.length - 1], { field: "沟通偏好", value: "性格偏好：温柔一点" });
   assert.equal(readOnboardingStage(d.memorySync as never, "u2c"), "done");
 });
 
@@ -487,19 +480,18 @@ test("e2e: 真实 KV+账号+prefs+事实库下，新用户手机端首连触发�
   );
   assert.equal(readOnboardingStage(memorySync as never, actor), "awaiting_agent_name", "还差称呼与性格");
 
-  // 4) 答称呼 → 结构化事实库「称呼」；答性格 → 人设演化层「性格」条目
+  // 4) 答称呼 → 结构化事实库「称呼」；答性格 → 用户画像「沟通偏好」（性格偏好归画像不归人设）
   await service.onUserText(actor, "叫我阿哲就行");
   assert.equal(factStore.getFact(actor, "称呼")?.value, "阿哲", "称呼已进用户事实库");
   assert.equal(readOnboardingStage(memorySync as never, actor), "awaiting_agent_name", "还差性格");
   await service.onUserText(actor, "希望你温柔幽默一点");
-  assert.deepEqual(
-    readDispositionEntries(actor).find((e) => e.key === "性格"),
-    { key: "性格", value: "温柔幽默一点" },
-    "性格已进该账号自己的人设演化层",
-  );
+  const commPrefs = (factStore.getActiveFacts(actor) ?? [])
+    .filter((f) => f.field === "沟通偏好")
+    .map((f) => f.value);
+  assert.ok(commPrefs.includes("性格偏好：温柔幽默一点"), "性格偏好已进用户画像沟通偏好");
   assert.equal(readOnboardingStage(memorySync as never, actor), "done", "三问答完收尾");
 
-  // 人设出口唯一：buildPersonaPrompt 能读到称呼、性格与用户给的名字
+  // 人设出口唯一：buildPersonaPrompt 只含 SOUL 正文 + 名字 + 称呼，不含任何处事/记忆设定
   const { buildPersonaPrompt } = await import("../src/agent/soul-store.js");
   const persona = buildPersonaPrompt({
     actorId: actor,
@@ -508,7 +500,7 @@ test("e2e: 真实 KV+账号+prefs+事实库下，新用户手机端首连触发�
     selfName: "小来包",
   });
   assert.ok(persona.includes("称呼「阿哲」"), "称呼进入人格 prompt");
-  assert.ok(persona.includes("性格: 温柔幽默一点"), "性格进入人格 prompt");
+  assert.equal(persona.includes("性格偏好"), false, "性格偏好属于画像，不进人格 prompt");
   assert.ok(persona.includes("你叫小来包。"), "名字进入人格 prompt");
 
   // 5) 重启级持久化：用同一 KV 文件新开实例（生产启动由 bootstrap 显式 load）

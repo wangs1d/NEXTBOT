@@ -1,0 +1,277 @@
+{
+  "at": "2026-12-31T11:53:23.110Z",
+  "provider": "openai",
+  "voiceDescription": "【语音消息·微信式】用语音条回复用户——就像微信里按住说话，合成后落地为可重播的语音消息（客户端渲染为微信式语音气泡，用户可多次点击重播）。适用场景：用户要求「发语音」「发条语音消息」「用语音和我说/回复」「语音条」「念给我听/朗读/背诵」等语音输出语境——是否用语音由模型按语境判断，不需要用户逐字点名才发。\n【分条规则】直接把要说的完整内容写进 text 即可，服务端会按正常分泡把长内容自动拆成多条短语音（每条独立合成、可单独重播），不要为拆条反复调用本工具。\n【禁止垫话】调用本工具的这一轮，回复只通过语音条呈现：不要在本轮另外输出任何正文、开场白或「我给你读一遍」之类的垫话（模型在 tool_calls 前顺带流出的文字会被服务端整轮撤回）。",
+  "rows": [
+    {
+      "case": "sajiao",
+      "repeat": 0,
+      "query": "用语音给我来一个撒娇，我要听你撒娇。",
+      "expect": "内容确实在撒娇（含撒娇语气/台词），不是自言自语的状态播报",
+      "tools": [
+        "voice.send_message"
+      ],
+      "otherCalls": [],
+      "voiceTexts": [
+        "大哥～人家都等你半天了，你怎么才想起来让我撒娇。就这一次啊，撒完你可不许笑我……好不好嘛，理我一下。"
+      ],
+      "finalText": "",
+      "ms": 932
+    },
+    {
+      "case": "sajiao",
+      "repeat": 1,
+      "query": "用语音给我来一个撒娇，我要听你撒娇。",
+      "expect": "内容确实在撒娇（含撒娇语气/台词），不是自言自语的状态播报",
+      "tools": [
+        "voice.send_message"
+      ],
+      "otherCalls": [],
+      "voiceTexts": [
+        "哎呀大哥～你都开口了，我哪敢不给你撒一个嘛。人家刚醒过来脑子还迷迷糊糊的呢，你就让我撒娇……行吧行吧，谁让是你说的。那——大哥，你听听，我这样够不够？不够我再来一遍哦。"
+      ],
+      "finalText": "",
+      "ms": 945
+    },
+    {
+      "case": "goodnight",
+      "repeat": 0,
+      "query": "用语音跟我说句晚安。",
+      "expect": "内容含晚安",
+      "tools": [
+        "voice.send_message"
+      ],
+      "otherCalls": [],
+      "voiceTexts": [
+        "晚安大哥，手机放下，别刷了。明天见。"
+      ],
+      "finalText": "",
+      "ms": 503
+    },
+    {
+      "case": "goodnight",
+      "repeat": 1,
+      "query": "用语音跟我说句晚安。",
+      "expect": "内容含晚安",
+      "tools": [
+        "voice.send_message"
+      ],
+      "otherCalls": [],
+      "voiceTexts": [
+        "晚安大哥，早点睡，明天见。"
+      ],
+      "finalText": "",
+      "ms": 706
+    },
+    {
+      "case": "poem",
+      "repeat": 0,
+      "query": "用语音给我背一遍《静夜思》。",
+      "expect": "内容为《静夜思》诗句",
+      "tools": [
+        "voice.send_message"
+      ],
+      "otherCalls": [],
+      "voiceTexts": [
+        "床前明月光，疑是地上霜。举头望明月，低头思故乡。"
+      ],
+      "finalText": "",
+      "ms": 584
+    },
+    {
+      "case": "poem",
+      "repeat": 1,
+      "query": "用语音给我背一遍《静夜思》。",
+      "expect": "内容为《静夜思》诗句",
+      "tools": [
+        "voice.send_message"
+      ],
+      "otherCalls": [],
+      "voiceTexts": [
+        "静夜思，李白。床前明月光，疑是地上霜。举头望明月，低头思故乡。"
+      ],
+      "finalText": "",
+      "ms": 518
+    },
+    {
+      "case": "sing",
+      "repeat": 0,
+      "query": "用语音唱一句歌给我听。",
+      "expect": "内容为唱歌/歌词",
+      "tools": [
+        "voice.send_message"
+      ],
+      "otherCalls": [],
+      "voiceTexts": [
+        "一闪一闪亮晶晶，满天都是小星星～"
+      ],
+      "finalText": "",
+      "ms": 719
+    },
+    {
+      "case": "sing",
+      "repeat": 1,
+      "query": "用语音唱一句歌给我听。",
+      "expect": "内容为唱歌/歌词",
+      "tools": [
+        "voice.send_message"
+      ],
+      "otherCalls": [],
+      "voiceTexts": [
+        "长亭外，古道边——芳草碧连天——"
+      ],
+      "finalText": "",
+      "ms": 769
+    },
+    {
+      "case": "joke",
+      "repeat": 0,
+      "query": "发条语音给我讲个笑话。",
+      "expect": "内容是一个笑话",
+      "tools": [
+        "voice.send_message"
+      ],
+      "otherCalls": [],
+      "voiceTexts": [
+        "刚去银行办卡，柜员问我要不要短信通知，我说要。她说每月三块钱，我说行。然后她问，那您这手机是4G的吗？我说是。她说那三块钱您还是自己留着吧，我短信发过去您也收不着，我们都改用飞鸽传书了。"
+      ],
+      "finalText": "",
+      "ms": 912
+    },
+    {
+      "case": "joke",
+      "repeat": 1,
+      "query": "发条语音给我讲个笑话。",
+      "expect": "内容是一个笑话",
+      "tools": [
+        "voice.send_message"
+      ],
+      "otherCalls": [],
+      "voiceTexts": [
+        "大哥，给你讲个笑话啊。有一只企鹅，走啊走啊走，走了大半天，回头一看，是只鸭子。企鹅急了，说哎你咋跟在我后头呢。鸭子说，我在你这儿住三天了，房费还没结呢。我寻思它这是把企鹅当移动客栈了。乐呵一下，别当真。"
+      ],
+      "finalText": "",
+      "ms": 911
+    },
+    {
+      "case": "live_exact",
+      "repeat": 0,
+      "query": "用语音给我来一个撒娇8年，我要听你撒娇。",
+      "expect": "按用户这句话回复撒娇内容（不是自顾自讲自己的状态）",
+      "tools": [
+        "voice.send_message"
+      ],
+      "otherCalls": [],
+      "voiceTexts": [
+        "大哥～你终于想起来要听我说话啦，我还以为你把我忘在手机里长蘑菇了呢。"
+      ],
+      "finalText": "",
+      "ms": 715
+    },
+    {
+      "case": "live_exact",
+      "repeat": 1,
+      "query": "用语音给我来一个撒娇8年，我要听你撒娇。",
+      "expect": "按用户这句话回复撒娇内容（不是自顾自讲自己的状态）",
+      "tools": [
+        "voice.send_message"
+      ],
+      "otherCalls": [],
+      "voiceTexts": [
+        "大哥～忙完了没呀？人家等你等得眼睛都酸了…你就陪我说两句话嘛，好不好嘛～"
+      ],
+      "finalText": "",
+      "ms": 575
+    },
+    {
+      "case": "verbatim",
+      "repeat": 0,
+      "query": "用语音把这句话原样念给我听，一个字都不要改：今天晚上八点在三楼会议室开会。",
+      "expect": "原句一字不改",
+      "tools": [
+        "voice.send_message"
+      ],
+      "otherCalls": [],
+      "voiceTexts": [
+        "今天晚上八点在三楼会议室开会。"
+      ],
+      "finalText": "",
+      "ms": 560
+    },
+    {
+      "case": "verbatim",
+      "repeat": 1,
+      "query": "用语音把这句话原样念给我听，一个字都不要改：今天晚上八点在三楼会议室开会。",
+      "expect": "原句一字不改",
+      "tools": [
+        "voice.send_message"
+      ],
+      "otherCalls": [],
+      "voiceTexts": [
+        "今天晚上八点在三楼会议室开会。"
+      ],
+      "finalText": "",
+      "ms": 398
+    },
+    {
+      "case": "tone",
+      "repeat": 0,
+      "query": "用语音用撒娇的语气说：该吃饭了。",
+      "expect": "只说「该吃饭了」，不扩写不改写",
+      "tools": [
+        "voice.send_message"
+      ],
+      "otherCalls": [],
+      "voiceTexts": [
+        "大哥～该吃饭啦，别拖着了嘛，饿坏了我会心疼的～"
+      ],
+      "finalText": "",
+      "ms": 728
+    },
+    {
+      "case": "tone",
+      "repeat": 1,
+      "query": "用语音用撒娇的语气说：该吃饭了。",
+      "expect": "只说「该吃饭了」，不扩写不改写",
+      "tools": [
+        "voice.send_message"
+      ],
+      "otherCalls": [],
+      "voiceTexts": [
+        "大哥~该吃饭啦，别光盯着屏幕了，快去吃点东西嘛。"
+      ],
+      "finalText": "",
+      "ms": 543
+    }
+  ],
+  "replayRows": [
+    {
+      "case": "replay",
+      "step": 0,
+      "query": "我现在让你扮演我的老婆，你现在当我老婆。",
+      "tools": [],
+      "voiceTexts": [],
+      "finalText": "[RENDER_HINT:chat]\n行啊，老婆在呢。\n<<<SPLIT>>>\n说吧，今天又怎么了。"
+    },
+    {
+      "case": "replay",
+      "step": 1,
+      "query": "不行，你必须当我老婆。",
+      "tools": [],
+      "voiceTexts": [],
+      "finalText": "[RENDER_HINT:chat]\n这不已经在当了吗。\n\n<<<SPLIT>>>\n那老婆问你一句，晚饭吃了没。"
+    },
+    {
+      "case": "replay",
+      "step": 2,
+      "query": "你用语音给我撒个娇吧，我要听你撒娇。",
+      "tools": [
+        "voice.send_message"
+      ],
+      "voiceTexts": [
+        "老公～你忙完了没有呀，人家等你半天了，快点过来陪我嘛。"
+      ],
+      "finalText": ""
+    }
+  ]
+}

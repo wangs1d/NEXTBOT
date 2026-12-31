@@ -16,7 +16,6 @@ import { dirname, join } from "node:path";
  *      阶段附加到最后一个气泡上，绝不改写/撤回已落屏正文。
  *
  * done = seal：只做残差回填（已说过的不重发）+ 对账快照下发。
- * 撤回 = 垃圾回收：只针对 recap echo（历史结论被复述回来）。
  *
  * 运行期行为由 scripts/probe-speech-stream.mjs 对真实服务取证；本文件是
  * 防回归的源码契约，锁住几个「一旦改回去就前功尽弃」的关键点。
@@ -166,25 +165,6 @@ test("正文单一出口：定稿 = 已放出，收尾 flush 流式净化器，d
   // 没有任何流式产出时使用。
   assert.match(toolLoop, /sanitizedFinalText = stripRequestCardTags\(\s*stripAllTimestampFrameLines\(waveStreamedText\)\.trim\(\)/);
   assert.match(provider, /visible = streamedVisible\.trim\(\)\s*\?\s*streamedVisible\.trim\(\)/);
-});
-
-// ── 撤回 = 垃圾回收（recap echo 专用） ─────────────────────────────────────
-
-test("撤回路径：recap echo 触发 stream_reset 并清账，done 回单条", () => {
-  const resetFnIdx = handler.indexOf("const retractAndSuppressStream");
-  assert.ok(resetFnIdx > 0, "撤回闸必须存在");
-  const section = handler.slice(resetFnIdx, resetFnIdx + 1600);
-  assert.match(section, /bubbleTracker\.reset\(\)/, "撤回后必须清空气泡账本");
-  assert.match(section, /ChatStreamReset/, "撤回复用既有 stream_reset 事件");
-  // 唯一触发点：recap echo。整份 handler 里 retractAndSuppressStream 的调用处
-  // 只允许 isRecapEchoText 分支一处。
-  const callSites = handler.match(/retractAndSuppressStream\(\);/g) ?? [];
-  assert.equal(callSites.length, 1, "撤回只服务垃圾回收语义，不得再挂其他触发条件");
-  const echoIdx = handler.indexOf("isRecapEchoText(cleanedChunk)");
-  assert.ok(
-    echoIdx > 0 && echoIdx > resetFnIdx,
-    "recap echo 判定在撤回函数定义之后的主链路里触发撤回",
-  );
 });
 
 // ── 通道与语音契约（不变量保持） ───────────────────────────────────────────

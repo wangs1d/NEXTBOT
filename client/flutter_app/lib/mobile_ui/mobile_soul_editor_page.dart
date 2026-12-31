@@ -9,9 +9,8 @@ import "mobile_theme.dart";
 
 /// Muse SOUL 式人设编辑：整份文档一起改 → 确认改动（diff）→ 保存。
 ///
-/// 与后端两份真实文件一一对应：
-/// - 冻结层 SOUL.md 的句子 → `POST /api/agent-archive/soul-doc`（按段/行改字，不增删）
-/// - 演化层 disposition.md 的 `处事` 条目 → `POST /api/agent-archive/soul` / `soul/delete`
+/// 只编辑冻结层 SOUL.md 的句子 → `POST /api/agent-archive/soul-doc`（按段/行改字，不增删）。
+/// 2026-12-31：处事层（disposition）已整体删除，人设不再承载任何记忆/相处设定。
 
 enum SoulOpKind { coreLine, upsertEntry, deleteEntry }
 
@@ -107,12 +106,7 @@ String buildSoulDocText(
 ) {
   final bool hasCore =
       core.any((MemoryCenterCoreSection s) => s.lines.isNotEmpty);
-  if (!hasCore) {
-    // 普通用户只编辑自己的处事条目：直接是一行行 `- 名字：内容`。
-    return settings
-        .map((MapEntry<String, String> e) => "- ${e.key}：${e.value}")
-        .join("\n");
-  }
+  if (!hasCore) return "";
   final StringBuffer b = StringBuffer("# SOUL\n\n");
   for (final MemoryCenterCoreSection sec in core) {
     if (sec.lines.isEmpty) continue;
@@ -130,10 +124,6 @@ String buildSoulDocText(
       }
       b.writeln();
     }
-  }
-  b.writeln("## 处事");
-  for (final MapEntry<String, String> e in settings) {
-    b.writeln("- ${e.key}：${e.value}");
   }
   return b.toString().trimRight();
 }
@@ -177,21 +167,7 @@ SoulEditPlan planSoulEdit(
   List<MemoryCenterCoreSection> core,
   List<MapEntry<String, String>> settings,
 ) {
-  _ParsedDoc parsed = _parseDoc(edited);
-  final bool hasCore =
-      core.any((MemoryCenterCoreSection s) => s.lines.isNotEmpty);
-  if (!hasCore) {
-    // 普通用户：整份就是 `- 名字：内容` 行，不要 `# SOUL` / `##` 标题。
-    final List<String> plain = <String>[];
-    for (final String rawLine in edited.split("\n")) {
-      final String t = rawLine.trim();
-      if (t.isEmpty || t.startsWith("#")) continue;
-      plain.add(t);
-    }
-    parsed = _ParsedDoc(const <String>[], <String, List<String>>{
-      "处事": plain,
-    });
-  }
+  final _ParsedDoc parsed = _parseDoc(edited);
   final List<SoulOp> ops = <SoulOp>[];
   final List<String> lead = <String>[];
   final List<MemoryCenterCoreSection> headings = <MemoryCenterCoreSection>[];
@@ -206,11 +182,10 @@ SoulEditPlan planSoulEdit(
   }
   final Set<String> known = <String>{
     for (final MemoryCenterCoreSection s in headings) s.section,
-    "处事",
   };
   for (final String h in parsed.sections.keys) {
     if (!known.contains(h)) {
-      return SoulEditPlan(error: "不认识「$h」这一段；要加一条就写在「处事」下面，格式是 \"- 名字：内容\"");
+      return SoulEditPlan(error: "不认识「$h」这一段；人设只能改原文里的句子，不能增删段落");
     }
   }
 
@@ -234,7 +209,7 @@ SoulEditPlan planSoulEdit(
       }
     }
   } else if (parsed.preamble.isNotEmpty && headings.isNotEmpty) {
-    return const SoulEditPlan(error: "开头不要加句子；要加一条就写在「处事」下面");
+    return const SoulEditPlan(error: "开头不要加句子；人设只能改原文里的句子");
   }
 
   // 冻结层各段：按原段/原行逐句改字，不能增删。
@@ -253,41 +228,6 @@ SoulEditPlan planSoulEdit(
           after: lines[li],
         ));
       }
-    }
-  }
-
-  // 处事层：`- 键：值`（普通用户没有冻结层时，正文行直接就是处事条目）
-  final Map<String, String> next = <String, String>{};
-  final List<String> rawEntries = parsed.sections["处事"] ??
-      (headings.isEmpty ? parsed.preamble : const <String>[]);
-  for (final String line in rawEntries) {
-    final String body = line.startsWith("- ") ? line.substring(2).trim() : line;
-    final int split =
-        body.contains("：") ? body.indexOf("：") : body.indexOf(":");
-    final String key = split > 0 ? body.substring(0, split).trim() : "";
-    final String value = split > 0 ? body.substring(split + 1).trim() : "";
-    if (key.isEmpty || value.isEmpty || key.length > 12) {
-      return const SoulEditPlan(error: "「处事」里每条都要写成 \"- 名字：内容\"，名字不超过 12 个字");
-    }
-    if (next.containsKey(key)) {
-      return SoulEditPlan(error: "「$key」写了两次，留一条就行");
-    }
-    next[key] = value;
-  }
-
-  final Map<String, String> old = <String, String>{
-    for (final MapEntry<String, String> e in settings) e.key: e.value,
-  };
-  for (final MapEntry<String, String> e in settings) {
-    if (!next.containsKey(e.key)) {
-      ops.add(SoulOp.deleteEntry(key: e.key, oldValue: e.value));
-    }
-  }
-  for (final MapEntry<String, String> e in next.entries) {
-    final String? oldValue = old[e.key];
-    if (oldValue == null || oldValue != e.value) {
-      ops.add(SoulOp.upsertEntry(
-          key: e.key, value: e.value, oldValue: oldValue ?? ""));
     }
   }
   return SoulEditPlan(ops: ops);
@@ -355,14 +295,9 @@ class _SoulDocEditorPageState extends State<SoulDocEditorPage> {
     setState(() => _saving = true);
     bool ok = true;
     for (final SoulOp op in plan.ops) {
-      switch (op.kind) {
-        case SoulOpKind.coreLine:
-          ok = await widget.api.saveSoulDocLine(
-              section: op.section, line: op.line, text: op.after);
-        case SoulOpKind.upsertEntry:
-          ok = await widget.api.saveSoul(key: op.key, value: op.value);
-        case SoulOpKind.deleteEntry:
-          ok = await widget.api.deleteSoul(key: op.key);
+      if (op.kind == SoulOpKind.coreLine) {
+        ok = await widget.api.saveSoulDocLine(
+            section: op.section, line: op.line, text: op.after);
       }
       if (!ok) break;
     }

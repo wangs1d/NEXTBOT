@@ -182,7 +182,7 @@ export interface ApplyFactInput {
 
 export type ApplyFactOutcome =
   | { ok: true; fact: MemoryFact; created: boolean; updated: boolean; superseded: MemoryFact[]; evidence: FactEvidence[] }
-  | { ok: false; reason: "empty" | "forgotten" | "pinned" | "evidence_not_user" | "evidence_not_grounded" | "invalid" | "field_value_mismatch" };
+  | { ok: false; reason: "empty" | "forgotten" | "pinned" | "evidence_not_user" | "evidence_not_grounded" | "invalid" | "field_value_mismatch" | "non_profile_board_field" };
 
 export interface GraphPath {
   nodes: string[];

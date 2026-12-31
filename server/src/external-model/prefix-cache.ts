@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 
+import { shortTermConfig } from "../agent/short-term-config.js";
 import type {
   ChatCompletionMessageParam,
   ChatCompletionTool,
@@ -310,7 +311,7 @@ const SESSION_STABLE_SNAPSHOT = new Map<string, SessionStableSnapshot>();
 const SESSION_STABLE_SNAPSHOT_MAX = 256;
 
 function stableFreezeEnabled(): boolean {
-  return envEnabled("STABLE_PROMPT_SESSION_FREEZE", true);
+  return shortTermConfig().stableFreezeEnabled;
 }
 
 /** 稳定层慢变版本号：目前只有常驻核心画像带版本（其余稳定层记忆维持会话冻结语义）。 */
@@ -385,8 +386,7 @@ function standaloneTailDynamicContext(tail: string): string {
  * 每轮重新生成只影响它自己（本来也没被缓存过）。
  */
 function tailContextMode(): "append" | "inline" {
-  const raw = (process.env.AGENT_TAIL_CONTEXT_MODE ?? "append").trim().toLowerCase();
-  return raw === "inline" ? "inline" : "append";
+  return shortTermConfig().tailContextMode;
 }
 
 /** 找到最新一条 user 消息（从尾部向前扫）；无 user 消息返回 null。 */
@@ -454,18 +454,39 @@ export function applyTailDynamicContext(
   ) as ChatCompletionMessageParam[];
 }
 
+/**
+ * 显式断点模式（MiniMax/Anthropic 兼容）的第二断点：给历史区最后一条可缓存消息
+ * （最新 user）打 cache_control。system 断点只覆盖 tools+system；消息历史段此前
+ * 无断点覆盖，每轮全价重算。断点逐轮前移（上轮断点消息仍是本轮逐字节历史前缀），
+ * 与 Anthropic 多轮 breakpoint 语义一致；尾块 system 不标记（本来每轮变化）。
+ */
+function markLastHistoryBreakpoint(
+  messages: ChatCompletionMessageParam[],
+): ChatCompletionMessageParam[] {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!m || m.role !== "user") continue;
+    if (typeof m.content !== "string" || !m.content) return messages;
+    const next = [...messages];
+    next[i] = markCacheBreakpoint(m);
+    return next;
+  }
+  return messages;
+}
+
 export function applyPromptCacheMessages(
   messages: ChatCompletionMessageParam[],
   requestSystemMessages: ChatCompletionMessageParam[],
   tailDynamicContext?: string,
+  opts?: { cacheBreakpointOnHistory?: boolean },
 ): ChatCompletionMessageParam[] {
   if (messages.length === 0) return [...requestSystemMessages];
-  if (messages[0]?.role !== "system") {
-    const base = [...requestSystemMessages, ...messages];
-    return tailDynamicContext ? applyTailDynamicContext(base, tailDynamicContext) : base;
-  }
-  const base = [...requestSystemMessages, ...messages.slice(1)];
-  return tailDynamicContext ? applyTailDynamicContext(base, tailDynamicContext) : base;
+  const base =
+    messages[0]?.role !== "system"
+      ? [...requestSystemMessages, ...messages]
+      : [...requestSystemMessages, ...messages.slice(1)];
+  const withTail = tailDynamicContext ? applyTailDynamicContext(base, tailDynamicContext) : base;
+  return opts?.cacheBreakpointOnHistory ? markLastHistoryBreakpoint(withTail) : withTail;
 }
 
 /**
@@ -486,6 +507,7 @@ export function applyToolWaveCacheMessages(
   requestSystemMessages: ChatCompletionMessageParam[],
   tailDynamicContext?: string,
   progressLine?: string,
+  opts?: { cacheBreakpointOnHistory?: boolean },
 ): ChatCompletionMessageParam[] {
   if (messages.length === 0) {
     const base = [...requestSystemMessages];
@@ -521,7 +543,8 @@ export function applyToolWaveCacheMessages(
     withContext = base;
   }
 
-  return progressLine
+  const withProgress: ChatCompletionMessageParam[] = progressLine
     ? [...withContext, { role: "system", content: progressLine }]
     : withContext;
+  return opts?.cacheBreakpointOnHistory ? markLastHistoryBreakpoint(withProgress) : withProgress;
 }

@@ -43,7 +43,8 @@ import {
   type FreshnessDomain,
   type FreshnessTier,
 } from "../../agentic-memory/time-anchor.js";
-import { isSoulDocOwner, readDispositionEntries, readSoulDocForUi } from "../../agent/soul-store.js";
+import { isSoulDocOwner, readSoulDocForUi } from "../../agent/soul-store.js";
+import { isUnderstandingFact, isProfileBoardField } from "../../memory-primary/memory-boards.js";
 import { getUserPreferences } from "./user-preferences.js";
 import { ActorContextService, locationDisplayName } from "../../services/actor-context-service.js";
 import { GeofenceService } from "../../services/geofence-service.js";
@@ -273,12 +274,6 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
       });
     });
   }
-  const disposition = readDispositionEntries(actorId).map((entry) => ({
-    key: entry.key,
-    value: entry.value,
-    editable: true,
-  }));
-
   // ── 已确认：以 memory-primary 为唯一权威源；旧结构化事实/画像行只作无主库时的只读兼容投影 ──
   const nowIso = new Date().toISOString();
   const confirmed: MemoryCenterItem[] = [];
@@ -294,10 +289,12 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
   }
   for (const fact of primaryFacts) {
     if (fact.temporal !== "current") continue;
-    const factMeta = (fact.metadata ?? {}) as Record<string, unknown>;
     // 理解档案在主库里是 category=understanding 的 L1 事实，单独在 understandingNotes 展示，
     // 不再重复出现在「已确认事实」列表中。
-    if (fact.category === "understanding" || factMeta.kind === "understanding") continue;
+    if (isUnderstandingFact(fact)) continue;
+    // 画像页准入（2026-12-31）：与写侧共用 memory-boards 的画像板块判据——
+    // 只收规范槽位/白名单字段；整句自由谓词（「雪景特别漂亮位于大山里」等）不上画像页。
+    if (!isProfileBoardField(fact.predicate)) continue;
     const field = fact.predicate;
     const text = `${field}：${fact.value}`;
     const key = normText(text);
@@ -398,6 +395,7 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
     // 基本信息里的档案字段已由事实层投影，不重复出两条
     if (field && factFields.has(field)) continue;
     if (/^（.*）$/.test(line.trim())) continue; // 占位行
+    if (/^关于「.*」的理解/.test(line.trim())) continue; // 夜间推测的理解档案不进画像页
     // 跨层去重：事实层已有同一内容（忽略字段前缀/空白差异）不再重复出第二条
     if (seenTexts.has(normText(line))) continue;
     seenTexts.add(normText(line));
@@ -598,7 +596,7 @@ export async function buildMemoryCenter(actorId: string): Promise<Record<string,
   const data: Record<string, any> = {
     actorId,
     generatedAt: nowIso,
-    persona: { core, preferences: disposition, disposition, soulDoc: soulOwner },
+    persona: { core, soulDoc: soulOwner },
     profile: {
       confirmed, recent, pending, history, observations,
       freshness: freshnessCounts,
@@ -1327,8 +1325,6 @@ export function renderMemoryCenterMarkdown(snapshot: Record<string, any>, export
   const persona = snapshot.persona ?? {};
   lines.push("## 人设", "", "### 核心人格（只读）");
   lines.push(...markdownList(persona.core ?? [], (item) => `【${item.section ?? "本我"}】${item.text ?? ""}`, "暂无核心人格"));
-  lines.push("", "### 相处设置");
-  lines.push(...markdownList(persona.preferences ?? persona.disposition ?? [], (item) => `${item.key ?? ""}：${item.value ?? ""}`, "暂无相处设置"));
 
   const profile = snapshot.profile ?? {};
   const renderProfileItem = (item: Record<string, any>) => {

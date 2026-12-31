@@ -1,0 +1,185 @@
+{
+  "before": {
+    "label": "before（24 条消息切片 + 无自动召回 + 300 字自由文本工作记忆）",
+    "window": {
+      "turns": 60,
+      "avgWindowTokens": 1654,
+      "avgWindowMessages": 21.9,
+      "windowsStartingMidTurn": 21,
+      "windowsStartingMidTurnPct": 35,
+      "avgConstraintAvailabilityPct": 16.4,
+      "prefixChurnTurns": 31,
+      "prefixChurnPct": 52.5,
+      "avgPrefixReusePct": 21.1,
+      "avgWorkingMemoryTokens": 117,
+      "avgTotalPerTurnTokens": 1771
+    },
+    "recall": {
+      "autoRecall": false,
+      "cueTotal": 4,
+      "cueCorrect": 0,
+      "cueRecallPct": 0,
+      "nonCueTurns": 56,
+      "nonCueFalseInject": 0,
+      "avgRecallTokensPerTurn": 0
+    },
+    "workingMemory": {
+      "freeTextInjectedPerTurn": true,
+      "tokensPerTurn": 117
+    },
+    "scenario": {
+      "turns": 60,
+      "constraints": [
+        "花生过敏",
+        "周六T3集合",
+        "会议七点半",
+        "和平饭店"
+      ]
+    }
+  },
+  "after": {
+    "label": "after（turn 组 + 6000 token 主预算 + 24 硬顶 + 召回控制器 + 自由文本关停）",
+    "window": {
+      "turns": 60,
+      "avgWindowTokens": 1307,
+      "avgWindowMessages": 17,
+      "windowsStartingMidTurn": 0,
+      "windowsStartingMidTurnPct": 0,
+      "avgConstraintAvailabilityPct": 13.8,
+      "prefixChurnTurns": 11,
+      "prefixChurnPct": 18.6,
+      "avgPrefixReusePct": 75.9,
+      "avgWorkingMemoryTokens": 0,
+      "avgRecallTokensPerTurn": 14.2,
+      "avgTotalPerTurnTokens": 1321.2
+    },
+    "recall": {
+      "autoRecall": true,
+      "cueTotal": 4,
+      "cueCorrect": 4,
+      "cueRecallPct": 100,
+      "nonCueTurns": 56,
+      "nonCueFalseInject": 3,
+      "nonCueFalseInjectPct": 5.4,
+      "totalInjected": 19,
+      "avgRecallTokensPerTurn": 14.2,
+      "avgRecallTokensWhenInjected": 44.7,
+      "windowCoveredSkips": 0,
+      "belowThresholdSkips": 0,
+      "cueDetails": [
+        {
+          "turn": 32,
+          "cue": "还记得我对什么过敏吗？",
+          "expect": "花生",
+          "inWindow": false,
+          "injected": 3,
+          "tokens": 129,
+          "blockHasExpected": true,
+          "cueKind": "explicit_recall",
+          "droppedReason": null
+        },
+        {
+          "turn": 42,
+          "cue": "上次说的周六几点在哪里集合来着？",
+          "expect": "T3",
+          "inWindow": false,
+          "injected": 3,
+          "tokens": 121,
+          "blockHasExpected": true,
+          "cueKind": "explicit_recall",
+          "droppedReason": null
+        },
+        {
+          "turn": 50,
+          "cue": "之前那家上海酒店叫什么名字？",
+          "expect": "和平饭店",
+          "inWindow": false,
+          "injected": 3,
+          "tokens": 147,
+          "blockHasExpected": true,
+          "cueKind": "explicit_recall",
+          "droppedReason": null
+        },
+        {
+          "turn": 56,
+          "cue": "七点那个会改到几点了我忘了",
+          "expect": "七点半",
+          "inWindow": false,
+          "injected": 3,
+          "tokens": 136,
+          "blockHasExpected": true,
+          "cueKind": "explicit_recall",
+          "droppedReason": null
+        }
+      ],
+      "cueMissed": [],
+      "nonCueInjected": [
+        {
+          "turn": 10,
+          "user": "帮我总结一下刚才那段话的要点",
+          "cueKind": "anaphora",
+          "hits": [
+            {
+              "idx": 29,
+              "user": "帮我把这段话翻译成英文"
+            },
+            {
+              "idx": 54,
+              "user": "帮我把这段话翻译成英文"
+            },
+            {
+              "idx": 47,
+              "user": "帮我算一下这个月的开销"
+            }
+          ]
+        },
+        {
+          "turn": 33,
+          "user": "帮我总结一下刚才那段话的要点",
+          "cueKind": "anaphora",
+          "hits": [
+            {
+              "idx": 47,
+              "user": "帮我算一下这个月的开销"
+            },
+            {
+              "idx": 42,
+              "user": "帮我整理一下这份会议纪要"
+            }
+          ]
+        },
+        {
+          "turn": 58,
+          "user": "帮我总结一下刚才那段话的要点",
+          "cueKind": "anaphora",
+          "hits": [
+            {
+              "idx": 47,
+              "user": "帮我算一下这个月的开销"
+            },
+            {
+              "idx": 42,
+              "user": "帮我整理一下这份会议纪要"
+            }
+          ]
+        }
+      ]
+    },
+    "workingMemory": {
+      "freeTextInjectedPerTurn": false,
+      "tokensPerTurn": 0
+    },
+    "scenario": {
+      "turns": 60,
+      "constraints": [
+        "花生过敏",
+        "周六T3集合",
+        "会议七点半",
+        "和平饭店"
+      ],
+      "episodicEpisodes": 2,
+      "episodicFacts": 32,
+      "transientLeaked": []
+    }
+  }
+}

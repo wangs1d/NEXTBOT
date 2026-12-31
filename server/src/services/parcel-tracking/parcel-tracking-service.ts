@@ -149,7 +149,7 @@ export class ParcelTrackingService {
    */
   async track(
     actorId: string,
-    input: { trackingNo: string; com?: string | null; phoneTail?: string | null; source?: ParcelTrackingRecord["source"] },
+    input: { trackingNo: string; com?: string | null; phoneTail?: string | null; source?: ParcelTrackingRecord["source"]; itemLabel?: string | null },
   ): Promise<ParcelUpdateOutcome> {
     const key = normalizeTrackingNo(input.trackingNo);
     if (!looksLikeTrackingNo(key)) {
@@ -194,7 +194,11 @@ export class ParcelTrackingService {
     if (phoneTail) record.phoneTail = phoneTail;
 
     const outcome = await this.refresh(actorId, record, { force: true, fromTrack: created });
-    const saved = this.upsert(actorId, outcome.record ?? record);
+    const savedRaw = outcome.record ?? record;
+    // 商品/备注名：给了才写（空值不覆盖既有备注）；登记失败留记录时也带上，补查不再丢
+    const label = (input.itemLabel ?? "").trim().slice(0, 30);
+    if (label) savedRaw.itemLabel = label;
+    const saved = this.upsert(actorId, savedRaw);
     return { ...outcome, record: saved, created };
   }
 
@@ -309,7 +313,7 @@ export class ParcelTrackingService {
       return { ok: false, record, statusChanged: false, error: "disabled", message: "快递追踪已关闭" };
     }
     if (!this.provider.isConfigured()) {
-      return { ok: false, record, statusChanged: false, error: "not_configured", message: "快递查询未配置（缺快递100 的 customer / key）" };
+      return { ok: false, record, statusChanged: false, error: "not_configured", message: "快递查询未配置（没有可用的数据源）" };
     }
     const now = this.nowFn();
     const wasDone = this.isDone(record);
@@ -389,6 +393,13 @@ export class ParcelTrackingService {
       lastQuery: { at: new Date(now).toISOString(), result: "ok" },
     };
     if (result.courier) next = { ...next, courier: { ...next.courier, ...result.courier } };
+    // 品牌 logo / 当前城市：通道给了就更新，没给保留上一次的值（快递100 通道没有这两个字段）
+    if (result.carrierLogo && result.carrierLogo !== next.carrierLogo) {
+      next = { ...next, carrierLogo: result.carrierLogo };
+    }
+    if (result.currentCity && result.currentCity !== next.currentCity) {
+      next = { ...next, currentCity: result.currentCity };
+    }
     next = this.mergeNodes(next, result.nodes);
     // 轨迹原文里的取件码/柜机：查询结果比短信更新，覆盖旧的空值
     const combined = result.nodes.slice(0, 3).map((n) => n.text).join("\n");
@@ -552,6 +563,8 @@ export class ParcelTrackingService {
       displayNo: record.displayNo || record.trackingNo,
       carrierCode: record.carrierCode,
       carrierName: record.carrierName ?? (record.carrierCode ? style.name : null),
+      carrierLogo: record.carrierLogo ?? null,
+      currentCity: record.currentCity ?? null,
       status: record.status,
       statusLabel: PARCEL_STATUS_LABEL[record.status],
       statusChangedAt: new Date(record.statusChangedAt).toISOString(),
@@ -567,9 +580,11 @@ export class ParcelTrackingService {
         at: n.at,
         text: n.text,
         ...(n.area ? { area: n.area } : {}),
+        ...(n.statusText ? { statusText: n.statusText } : {}),
       })),
       freeUntil: record.locker?.freeUntil ?? null,
       updatedAt: new Date(record.updatedAt).toISOString(),
+      itemLabel: record.itemLabel ?? null,
     };
   }
 
@@ -635,14 +650,22 @@ export class ParcelTrackingService {
 
   /** 合并节点（同 at+text 视为同一条；新节点插到最前，最多 40 条），更新最新坐标 */
   private mergeNodes(record: ParcelTrackingRecord, incoming: ParcelNode[]): ParcelTrackingRecord {
-    const seen = new Set(record.nodes.map((n) => `${n.at}|${n.text}`));
+    const keyOf = (n: ParcelNode) => `${n.at}|${n.text}`;
+    const seen = new Set(record.nodes.map(keyOf));
+    const incomingByKey = new Map(incoming.map((n) => [keyOf(n), n]));
     const fresh = incoming.filter((n) => {
-      const key = `${n.at}|${n.text}`;
+      const key = keyOf(n);
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
     });
-    const nodes = [...fresh, ...record.nodes]
+    // 已存的老节点没有 statusText（2026-12-31 新接入）：同一节点这次带回中文状态就补上
+    const existing = record.nodes.map((n) => {
+      if (n.statusText) return n;
+      const statusText = incomingByKey.get(keyOf(n))?.statusText;
+      return statusText ? { ...n, statusText } : n;
+    });
+    const nodes = [...fresh, ...existing]
       .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
       .slice(0, 40);
     const withCoord = nodes.find((n) => typeof n.lat === "number" && typeof n.lng === "number");

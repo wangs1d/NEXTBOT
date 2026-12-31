@@ -152,6 +152,7 @@ export class TurnLifecycle {
         record,
         createdAt,
         topicHint: inferMemoryTopic(userText),
+        dialogueContext: assistantDialogueContext(assistantText),
         ...(provenance ?? {}),
       });
       return;
@@ -182,6 +183,7 @@ export class TurnLifecycle {
     context: "main" | "notes" = "main",
     topicHint?: string,
     provenance?: TurnEventProvenance,
+    assistantText = "",
   ): void {
     const userLines = selectHotPathMemoryLines(lines);
     if (userLines.length === 0) return;
@@ -211,6 +213,7 @@ export class TurnLifecycle {
           record,
           createdAt: now,
           topicHint,
+          dialogueContext: assistantDialogueContext(assistantText),
           ...(provenance ?? {}),
         });
       }
@@ -366,6 +369,7 @@ export class TurnLifecycle {
         memContext,
         inferMemoryTopic(input.userText),
         provenance,
+        full,
       );
     }
 
@@ -427,6 +431,16 @@ export class TurnLifecycle {
  * 输出灌进长期记忆图（噪声/串台源）。低价值闲聊大概率不会被 decideMemoryWrite
  * 判为 remember，从而不落长期图谱。
  */
+/**
+ * 助手回应 → 抽取语境（2026-12-31 根源修复）：真实对话那一刻的回应帮助抽取器判断
+ * 用户的话是自述、请求、玩笑还是角色扮演；只是语境，不能当用户事实证据。
+ */
+function assistantDialogueContext(assistantText: string): string {
+  const t = stripDisplayProtocol(assistantText ?? "").replace(/\s+/g, " ").trim();
+  if (t.length < 2) return "";
+  return `助手回应：${t.slice(0, 500)}`;
+}
+
 function buildTurnArchiveSnapshot(
   userText: string,
   assistantText: string,

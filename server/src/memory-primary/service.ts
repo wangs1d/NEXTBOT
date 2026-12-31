@@ -888,6 +888,11 @@ export class MemoryPrimaryService {
     return facts.map((f) => ({ ...f, evidence: this.store.listEvidence(actor, f.id) }));
   }
 
+  /** 词元 → 出现文档数（IDF 加权覆盖率用；FTS 写入时缓存自动失效）。 */
+  tokenDocumentFrequency(actorId: string): Map<string, number> {
+    return this.store.tokenDocumentFrequency(normalizeActorId(actorId));
+  }
+
   getEvidence(actorId: string, factId: string): FactEvidence[] {
     return this.store.listEvidence(normalizeActorId(actorId), factId);
   }

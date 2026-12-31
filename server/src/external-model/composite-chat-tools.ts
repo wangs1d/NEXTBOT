@@ -26,6 +26,7 @@
 import type { ChatCompletionTool } from "openai/resources/chat/completions";
 
 import { BILL_PARCEL_CHAT_TOOLS } from "../tools/bill-parcel-tools.js";
+import { PARCEL_TRACK_CHAT_TOOL } from "../tools/parcel-tracking-tools.js";
 import { ALARM_TOOL_PROPERTIES } from "../tools/alarm-tools.js";
 import { FINANCE_DEEP_CHAT_TOOLS } from "../tools/capability-modules/finance-deep/chat-tools.js";
 import { TRAVEL_ACTION_SKILLS, TRAVEL_CHAT_TOOLS, TRAVEL_TOOL_NAME } from "../tools/capability-modules/travel/chat-tools.js";
@@ -958,12 +959,13 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
     // 卡片/审计/幂等闸/敏感动作分级不受影响。
     name: "shopping",
     description:
-      "🛒 购物统一入口：比价找货、降价监控、搜商品、真实下单（两阶段确认）、查订单物流、取消订单、支付状态。\n" +
+      "🛒 购物统一入口：比价找货、降价监控、搜商品、真实下单（两阶段确认）、查订单物流、快递单号查询追踪、取消订单、支付状态。\n" +
       "价格只认工具回执里真实抓取的结果（带平台/链接/抓取时刻），没取到就如实说没取到，绝不能编价。\n" +
       "默认 action=prices 只读比价：用户说「比价/哪个平台便宜/帮我看看多少钱」直接走它，不要先去 web_search 凑价格；" +
       "免登录平台与已登录平台自动组池，未登录也能先出真实候选价，需要登录的平台在回执 missingPlatforms 里如实标注。\n" +
       "order_place / order_cancel 是两阶段确认：先 confirm=false 拿摘要+token 复述给用户，用户明确同意后再 confirm=true+token；" +
-      "pay_submit 代付前必须先复述订单摘要并得到用户明确同意。",
+      "pay_submit 代付前必须先复述订单摘要并得到用户明确同意。\n" +
+      "查快递分两种：平台订单号（带 platform）走 order_track；纯快递单号/运单号（如 SF1234567890、没有平台）走 parcel_track（查轨迹并接入后台持续追踪，状态变化主动提醒）。",
     defaultAction: "prices",
     actions: {
       prices: {
@@ -1032,6 +1034,26 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
         desc: "查订单状态与物流进度",
         keywords: ["物流", "快递到哪了", "订单状态", "查订单", "发货了吗", "到哪了"],
         params: ["platform", "orderId"],
+      },
+      parcel_track: {
+        risk: "write",
+        required: ["trackingNo"],
+        tool: "parcel.track",
+        desc: "查快递单号并开始后台追踪（状态变化主动提醒）",
+        keywords: [
+          "查快递",
+          "查一下快递",
+          "查快递单号",
+          "查单号",
+          "帮我查快递",
+          "快递单号",
+          "运单号",
+          "运单",
+          "帮我盯着这个快递",
+          "盯着快递",
+          "包裹到哪了",
+        ],
+        params: ["trackingNo", "com", "phoneTail"],
       },
       order_cancel: {
         risk: "write",
@@ -1135,6 +1157,7 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
           "order_track：订单号（可选，不传返回最近订单）；order_cancel：要取消的订单号（必填）；pay_submit / pay_check：本地单号 so_*（pay_check 也支持平台单号）。",
       },
       includeFinished: { type: "boolean", description: "order_list：是否包含已完成/已取消/已失败终态订单，默认 true。" },
+      ...collectToolProperties([PARCEL_TRACK_CHAT_TOOL]),
     },
   },
 ];

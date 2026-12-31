@@ -1,5 +1,6 @@
 import { contentRevision, makeEvidence, type ClaimMetadata, type EvidenceSource } from "./claim-metadata.js";
 import { matchProfileQuestionFields, profileFieldWritePattern } from "./profile-field-registry.js";
+import { isProfileBoardField } from "../memory-primary/memory-boards.js";
 import type { UnifiedExtraction, UnifiedFact, UnifiedProfileOp } from "./unified-extractor.js";
 
 export interface GroundableClaim {
@@ -286,6 +287,9 @@ export function groundUnifiedExtraction(
       ? { field: (op.line || "").split(/[：:]/)[0]?.trim() ?? "", line: op.line }
       : normalizeProfileLine(op.line, op.section);
     const effectiveOp = resolved.line === op.line ? op : { ...op, line: resolved.line };
+    // 记忆板块写入准入（2026-12-31）：自动抽取的画像操作只收规范槽位/白名单字段；
+    // DELETE 不受限（要允许删除旧自由谓词）。
+    if (op.op !== "DELETE" && resolved.field && !isProfileBoardField(resolved.field)) return [];
     const rawValue = (effectiveOp.line || effectiveOp.match || "").replace(/^[^：:]+[：:]/, "");
     // 模型常给值补括号注释（「年龄：30岁（2026年）」）：字面比对前剥掉括号内容，
     // 否则「今年30岁」这种原话永远匹配不上，op 会被静默丢弃（2026-12-19 实测）。

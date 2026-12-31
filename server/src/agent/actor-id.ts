@@ -1,6 +1,15 @@
 /**
  * 稳定用户标识：取**服务端已裁决**的上下文身份（WebSocket 连接上的
- * `boundActorId` / 工具执行的 `ToolContext`），`userId` 优先，否则 `sessionId`。
+ * `boundActorId` / 工具执行的 `ToolContext`）。
+ *
+ * 优先级：`actorId`（连接权威身份）> `userId` > `sessionId`（最后兜底）。
+ *
+ * ⚠️ 不能跳过 `actorId` 直接取 `userId`/`sessionId`（2026-12-31 旁聊事故）：
+ * 旁聊线程（`side:<账号>:<id>`）、笔记（`notes:<账号>`）等结构化线程里
+ * `sessionId` 是**线程键不是身份**；子 Agent 委派（`ToolExecutionBase` 只有
+ * actorId + sessionId、没有 userId）的年代里，跳过 actorId 会让账号级数据
+ * （快递追踪、账单、支付…）被写进 `side:` 桶——聊天里正常，账号级页面读不到。
+ * 旁聊与主会话是**同一个账号**，只是窗口更干净，身份必须一致。
  *
  * ⚠️ 这不是、也不能成为「从请求参数解析身份」的工具（2026-12-12 清理）：
  * HTTP 路由一律用 `http/request-actor.ts` 的 `requireActor` / `actorOf`；
@@ -21,15 +30,17 @@ export const ANONYMOUS_ACTOR_ID = "anonymous";
 export type ToolActorCtx = {
   /** 服务端裁决后的主体（WS 连接身份 / 工具上下文 userId）。 */
   readonly userId?: string | undefined;
-  /** 会话键：仅在 userId 缺失时作为退化主体。 */
+  /** 会话键（主会话=actorId；旁聊=`side:<actor>:<id>` 是线程键不是身份），仅最后兜底。 */
   readonly sessionId?: string | undefined;
-  /** 工具上下文常带显式 actorId（优先级高于 userId，见调用方）。 */
+  /** 工具执行的连接权威身份（ToolContext.actorId）；有值时永远优先。 */
   readonly actorId?: string | undefined;
   /** 供调用方透传额外字段（如 clientLocation），本函数不读取。 */
   readonly [extra: string]: unknown;
 };
 
 export function resolveActorId(ctx: ToolActorCtx): string {
+  const a = ctx.actorId?.trim();
+  if (a) return a;
   const u = ctx.userId?.trim();
   if (u) return u;
   const s = ctx.sessionId?.trim();

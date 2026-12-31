@@ -1,6 +1,3 @@
-/** `memory_summary` 行内话题标签：`[topic:wallet]` */
-export const MEMORY_TOPIC_TAG_RE = /\[topic:([a-z][a-z0-9_-]{0,31})\]/i;
-
 const TOPIC_RULES: ReadonlyArray<{ topic: string; patterns: RegExp[] }> = [
   { topic: "wallet", patterns: [/转账|汇款|钱包|余额|充值|支付|消费|红包|账单/i] },
   { topic: "calendar", patterns: [/日程|提醒|闹钟|安排|待办|会议|预约/i] },
@@ -23,31 +20,4 @@ export function inferMemoryTopic(text: string): string {
     if (patterns.some((p) => p.test(t))) return topic;
   }
   return "general";
-}
-
-/** 格式化为写入 `memory_summary` 的行首标签。 */
-export function formatMemoryTopicTag(topic: string): string {
-  const normalized = topic.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "") || "general";
-  return `[topic:${normalized}]`;
-}
-
-/** 从履历行解析话题；无标签视为 `general`（全局可见）。 */
-export function extractMemoryTopicFromLine(line: string): string {
-  const m = line.match(MEMORY_TOPIC_TAG_RE);
-  return m?.[1]?.toLowerCase() ?? "general";
-}
-
-/**
- * 话题与当前 query 的对齐加分（供 relevance 排序）。
- * - 同话题：强加分
- * - 行无标签 / general：弱加分（全局事实）
- * - 明确跨话题：减分
- */
-export function topicRelevanceBoost(lineTopic: string, queryTopic: string): number {
-  if (queryTopic === "general") {
-    return lineTopic === "general" ? 0.15 : 0;
-  }
-  if (lineTopic === "general") return 0.2;
-  if (lineTopic === queryTopic) return 0.45;
-  return -0.35;
 }

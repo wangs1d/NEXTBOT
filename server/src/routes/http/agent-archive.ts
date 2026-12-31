@@ -1,28 +1,19 @@
-// HTTP 路由：Agent 专属页的「人设」档案。
+// HTTP 路由：Agent 专属页的「人设」档案（只读人格文档 SOUL.md）。
 //
-//   GET  /api/agent-archive/soul
-//        → { doc: SOUL.md 的分层结构, entries: 演化层键值 }
-//   POST /api/agent-archive/soul        {key,value}           改一条处事层默契
-//   POST /api/agent-archive/soul/delete {key}                 删一条处事层默契
-//   POST /api/agent-archive/soul-doc    {section,line,text}   改冻结层某一句
+//   GET  /api/agent-archive/soul      → { doc: SOUL.md 的分层结构 }
+//   POST /api/agent-archive/soul-doc  {section,line,text} 改冻结层某一句
 //
 // 边界：
-//   - 冻结层 agent/SOUL.md 与演化层 disposition.md 是**两份真实文件**，这里
-//     不加第三个人格源，人格出口仍唯一（buildPersonaPrompt）；
+//   - 人格只有一份冻结文档 agent/SOUL.md，这里不加第二个人格源，人格出口仍唯一
+//     （buildPersonaPrompt）；
 //   - 冻结层只按「句」改写，标题结构不让动（改坏了整份人格就散了）；
-//   - 冻结层与演化层都按账号隔离（2026-12-13）：profile/soul/actors/<actor>/
-//     {SOUL,disposition}.md，读写一律用请求者自己的 actorId。此前两份都是
-//     部署级单文件，A 账号的称呼习惯/人格改写会进 B 账号的 prompt。
+//   - 按账号隔离：profile/soul/actors/<actor>/SOUL.md，读写一律用请求者自己的 actorId。
+//   - 2026-12-31：处事层（disposition.md）及其读写接口（/soul、/soul/delete）整体删除，
+//     记忆/画像不得再改写人设。
 import type { FastifyInstance } from "fastify";
 
 import { requireActor } from "../../http/request-actor.js";
-import {
-  readDispositionEntries,
-  readSoulDocForUi,
-  removeDispositionEntry,
-  updateSoulDocLine,
-  upsertDispositionEntry,
-} from "../../agent/soul-store.js";
+import { readSoulDocForUi, updateSoulDocLine } from "../../agent/soul-store.js";
 
 export function registerAgentArchiveRoutes(app: FastifyInstance): void {
   app.get("/api/agent-archive/soul", async (request, reply) => {
@@ -31,38 +22,7 @@ export function registerAgentArchiveRoutes(app: FastifyInstance): void {
     return {
       ok: true,
       doc: readSoulDocForUi(actorId),
-      entries: readDispositionEntries(actorId),
     };
-  });
-
-  app.post("/api/agent-archive/soul", async (request, reply) => {
-    const actorId = requireActor(request, reply, { mode: "device" });
-    if (!actorId) return;
-    const body = (request.body ?? {}) as { key?: string; value?: string };
-    const key = String(body.key ?? "").trim();
-    const value = String(body.value ?? "");
-    if (!key) return reply.code(400).send({ ok: false, error: "key required" });
-    const entries = upsertDispositionEntry(key, value, actorId);
-    if (!entries) {
-      return reply.code(400).send({
-        ok: false,
-        error: "键 1-12 字、值 1-60 字；条目上限 12 条",
-      });
-    }
-    return { ok: true, entries };
-  });
-
-  app.post("/api/agent-archive/soul/delete", async (request, reply) => {
-    const actorId = requireActor(request, reply, { mode: "device" });
-    if (!actorId) return;
-    const body = (request.body ?? {}) as { key?: unknown };
-    const key = String(body.key ?? "").trim();
-    if (!key) return reply.code(400).send({ ok: false, error: "key required" });
-    const entries = removeDispositionEntry(key, actorId);
-    if (!entries) {
-      return reply.code(400).send({ ok: false, error: "key required" });
-    }
-    return { ok: true, entries };
   });
 
   app.post("/api/agent-archive/soul-doc", async (request, reply) => {

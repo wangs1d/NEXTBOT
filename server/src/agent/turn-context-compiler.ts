@@ -5,7 +5,7 @@ import { semanticFingerprint } from "../services/memory-record-utils.js";
 /**
  * 本轮对话覆盖账本。
  *
- * 原始线程（含窗口外 rolling recap）是近期对话的唯一 Prompt 权威；其他记忆源
+ * 原始线程（含旧版落盘的 rolling recap 行）是近期对话的唯一 Prompt 权威；其他记忆源
  * 只能补充它尚未覆盖的内容。指纹只做同源副本去重，不承担语义相关性判断。
  */
 export type ConversationCoverage = {
@@ -15,7 +15,6 @@ export type ConversationCoverage = {
 };
 
 export type TurnShortTermContext = {
-  workingMemorySummary?: string;
   sessionTaskContext?: string;
   trace: {
     coveredLinesDropped: number;
@@ -66,7 +65,7 @@ function messageTurnIds(message: ChatCompletionMessageParam): string[] {
     .map((value) => value.trim());
 }
 
-/** 从同一份线程快照建立覆盖账本；recap 与近期原文都登记，但不会被再次发送。 */
+/** 从同一份线程快照建立覆盖账本；旧版落盘的 recap 行兼容识别但不计入注入。 */
 export function buildConversationCoverage(
   messages: ChatCompletionMessageParam[],
 ): ConversationCoverage {
@@ -104,14 +103,13 @@ function substantive(line: string): boolean {
 export function filterConversationCoveredLines(
   text: string | undefined,
   coverage: ConversationCoverage,
-  additionalFingerprints?: ReadonlySet<string>,
 ): { text?: string; dropped: number } {
   if (!text?.trim()) return { dropped: 0 };
   const kept: string[] = [];
   let dropped = 0;
   for (const line of text.split(/\r?\n/)) {
     const fingerprint = conversationFingerprint(line);
-    if (fingerprint && (coverage.fingerprints.has(fingerprint) || additionalFingerprints?.has(fingerprint))) {
+    if (fingerprint && coverage.fingerprints.has(fingerprint)) {
       dropped += 1;
       continue;
     }
@@ -127,31 +125,20 @@ export function filterConversationCoveredLines(
 /**
  * 短期上下文唯一编译入口。
  *
- * 接口刻意不接收 daily digest、recentConversationHistory 或 episodic transcript：
- * 这些 transcript 副本没有第二种 Prompt 表示。工作记忆与会话任务态可以保留，
- * 但必须先经过线程覆盖去重，再进入最终 Prompt。
+ * 接口刻意不接收 daily digest、recentConversationHistory、episodic transcript 或
+ * 每轮自由文本工作记忆：这些副本没有第二种 Prompt 表示（近期回顾只由线程原话窗口
+ * + 召回控制器证据承担）。会话任务态（guide ping / 话题信号）可以保留，但必须先经过
+ * 线程覆盖去重，再进入最终 Prompt。
  */
 export function compileTurnShortTermContext(input: {
   coverage: ConversationCoverage;
-  workingMemorySummary?: string;
   sessionTaskContext?: string;
 }): TurnShortTermContext {
-  const working = filterConversationCoveredLines(input.workingMemorySummary, input.coverage);
-  const workingFingerprints = new Set<string>();
-  for (const line of working.text?.split(/\r?\n/) ?? []) {
-    const fingerprint = conversationFingerprint(line);
-    if (fingerprint) workingFingerprints.add(fingerprint);
-  }
-  const session = filterConversationCoveredLines(
-    input.sessionTaskContext,
-    input.coverage,
-    workingFingerprints,
-  );
+  const session = filterConversationCoveredLines(input.sessionTaskContext, input.coverage);
   return {
-    ...(working.text ? { workingMemorySummary: working.text } : {}),
     ...(session.text ? { sessionTaskContext: session.text } : {}),
     trace: {
-      coveredLinesDropped: working.dropped + session.dropped,
+      coveredLinesDropped: session.dropped,
       crossSourceLinesDropped: session.dropped,
       coveredTurnIds: [...input.coverage.turnIds],
     },

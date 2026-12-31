@@ -6,8 +6,8 @@ import { inferFreshnessDomain, recordTimeAnchorLabel, staleRecordHint } from "..
 /** The compiler consumes data, not reparsed prose. IDs/evidence survive until final rendering. */
 export interface MemoryContextCandidate {
   id: string;
-  source: "fact" | "understanding" | "profile" | "relationship" | "pending" | "recall";
-  section: "state" | "pending" | "recall";
+  source: "fact" | "understanding" | "profile" | "relationship" | "recall";
+  section: "state" | "recall";
   text: string;
   field?: string;
   conflictKey?: string;

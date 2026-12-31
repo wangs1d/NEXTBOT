@@ -1,0 +1,114 @@
+{
+  "version": 1,
+  "description": "中文脱敏 golden 召回评测集（2026-12-31 夜构建）：人工构造的 36 条真实口语场景（已脱敏，不含真实用户数据），覆盖显式回忆（同会话窗口外/跨会话）、回指、实体弱线索、隐式语义自动召回与 10 条噪声负例。用于每次改动跑答案命中率、误注入率、召回 token。说明：本集是人工标注的近似真实场景，不是生产流量回放；生产真实流量指标见 GET /api/admin/context-trace 与 llm-token-audit。",
+  "world": {
+    "currentSessionId": "golden-cur",
+    "windowTailTurns": 6,
+    "turns": [
+      { "user": "我下周末打算去苏州徒步，顺便去平江路逛逛，我平时放松喜欢出去走走", "assistant": "苏州不错，徒步记得穿舒服的鞋，平江路晚上更热闹。" },
+      { "user": "下周同学聚会安排在周五晚上，地点还没定", "assistant": "好的，周五晚上的同学聚会，地点定了我帮你记着。" },
+      { "user": "我之前说过对花生过敏，点餐的时候记得避开", "assistant": "记住了，你对花生过敏，点餐会避开花生。" },
+      { "user": "帮我把下周去杭州出差的行程整理一下，周三早上的高铁，住西湖边", "assistant": "已整理：下周三早上高铁去杭州出差，住西湖边。" },
+      { "user": "我最近在学吉他，每天练半小时", "assistant": "学吉他挺好的，每天半小时坚持下来进步会很快。" },
+      { "user": "上次说的那个装修方案，我倾向选北欧风，预算八万", "assistant": "好的，装修方案选北欧风，预算八万。" },
+      { "user": "我家猫叫团子，是只三花", "assistant": "团子这个名字很可爱，三花猫很亲人。" },
+      { "user": "我更习惯用语音回复，打字太慢", "assistant": "好的，以后尽量用语音回复你。" },
+      { "user": "我每天早上七点半起床，先喝一杯温水", "assistant": "七点半起床先喝温水，这个习惯很好。" },
+      { "user": "我喜欢喝美式不加糖，别给我点拿铁", "assistant": "记住了，你喝美式不加糖。" },
+      { "user": "最近在追《三体》电视剧，拍得还不错", "assistant": "《三体》电视剧节奏挺紧凑的。" },
+      { "user": "周末我常去菜市场买菜，便宜又新鲜", "assistant": "菜市场的菜确实新鲜。" },
+      { "user": "我的手机套餐月底到期，到时候提醒我看看新套餐", "assistant": "好的，月底提醒你看手机套餐。" },
+      { "user": "下个月想换个机械键盘，打字手感会好点", "assistant": "机械键盘可以试试青轴或茶轴。" },
+      { "user": "我弟弟在南京读大学，明年毕业", "assistant": "你弟弟在南京读大学，明年就毕业了。" },
+      { "user": "公司楼下新开了家咖啡店，人挺多的", "assistant": "新开的咖啡店可以找机会去试试。" }
+    ],
+    "historyThreads": [
+      {
+        "sessionId": "old-hotel",
+        "updatedAt": 1797722400000,
+        "messages": [
+          { "role": "user", "content": "[ts:2026-12-20T10:00:00+08:00]\n帮我订上海外滩的和平饭店，周六入住两晚" },
+          { "role": "assistant", "content": "[ts:2026-12-20T10:00:05+08:00]\n好的，已订上海外滩的和平饭店，周六入住两晚。" }
+        ]
+      },
+      {
+        "sessionId": "old-job",
+        "updatedAt": 1794708000000,
+        "messages": [
+          { "role": "user", "content": "[ts:2026-11-15T10:00:00+08:00]\n我下个月要去成都入职新的岗位，公司在天府三街" },
+          { "role": "assistant", "content": "[ts:2026-11-15T10:00:05+08:00]\n好的，恭喜入职成都天府三街的新公司。" }
+        ]
+      },
+      {
+        "sessionId": "old-car",
+        "updatedAt": 1790954400000,
+        "messages": [
+          { "role": "user", "content": "[ts:2026-10-02T10:00:00+08:00]\n我打算把车换成新能源，看中了比亚迪海豹" },
+          { "role": "assistant", "content": "[ts:2026-10-02T10:00:05+08:00]\n比亚迪海豹是新能源车型，续航表现不错。" }
+        ]
+      },
+      {
+        "sessionId": "old-gift",
+        "updatedAt": 1789005600000,
+        "messages": [
+          { "role": "user", "content": "[ts:2026-09-10T10:00:00+08:00]\n我老婆生日是11月3号，记得提醒我准备礼物" },
+          { "role": "assistant", "content": "[ts:2026-09-10T10:00:05+08:00]\n好的，你老婆生日是11月3号，到时候提醒你准备礼物。" }
+        ]
+      },
+      {
+        "sessionId": "old-sport",
+        "updatedAt": 1786989600000,
+        "messages": [
+          { "role": "user", "content": "[ts:2026-08-18T10:00:00+08:00]\n以后周末提醒我去游泳，我办的年卡快过期了" },
+          { "role": "assistant", "content": "[ts:2026-08-18T10:00:05+08:00]\n好的，周末提醒你去游泳，年卡快过期了记得续。" }
+        ]
+      },
+      {
+        "sessionId": "old-family",
+        "updatedAt": 1783173600000,
+        "messages": [
+          { "role": "user", "content": "[ts:2026-07-05T10:00:00+08:00]\n我妈最近腰不好，周末我一般回老家看她" },
+          { "role": "assistant", "content": "[ts:2026-07-05T10:00:05+08:00]\n好的，周末回老家看望你妈。" }
+        ]
+      }
+    ]
+  },
+  "cases": [
+    { "id": "e1", "category": "explicit_session", "scene": "prompt", "query": "还记得我说过对什么过敏吗", "expectCue": "explicit_recall", "mustHit": ["花生"] },
+    { "id": "e2", "category": "explicit_session", "scene": "prompt", "query": "之前说过那个装修方案预算多少来着", "expectCue": "explicit_recall", "mustHit": ["八万", "北欧风"] },
+    { "id": "e3", "category": "explicit_session", "scene": "prompt", "query": "还记得我每天几点起床吗", "expectCue": "explicit_recall", "mustHit": ["七点半", "起床"] },
+    { "id": "e4", "category": "explicit_session", "scene": "prompt", "query": "我之前说过我习惯怎么回复你吗", "expectCue": "explicit_recall", "mustHit": ["语音"] },
+    { "id": "e5", "category": "explicit_session", "scene": "prompt", "query": "我上次说的去杭州出差的行程是周几", "expectCue": "explicit_recall", "mustHit": ["周三", "杭州"] },
+    { "id": "x1", "category": "explicit_cross", "scene": "prompt", "query": "还记得上次那家酒店叫什么吗", "expectCue": "explicit_recall", "mustHit": ["和平饭店"] },
+    { "id": "x2", "category": "explicit_cross", "scene": "prompt", "query": "之前说的我入职的新公司在哪来着", "expectCue": "explicit_recall", "mustHit": ["成都", "天府三街"] },
+    { "id": "x3", "category": "explicit_cross", "scene": "prompt", "query": "我上次说想换什么车来着", "expectCue": "explicit_recall", "mustHit": ["比亚迪", "海豹", "新能源"] },
+    { "id": "x4", "category": "explicit_cross", "scene": "prompt", "query": "之前说过我老婆生日是哪天吗", "expectCue": "explicit_recall", "mustHit": ["11月3号", "11月3日", "生日"] },
+    { "id": "x5", "category": "explicit_cross", "scene": "prompt", "query": "还记得我办的年卡是做什么的吗", "expectCue": "explicit_recall", "mustHit": ["游泳"] },
+    { "id": "x6", "category": "explicit_cross", "scene": "prompt", "query": "还记得我周末一般回老家看谁吗", "expectCue": "explicit_recall", "mustHit": ["老家", "我妈"] },
+    { "id": "a1", "category": "anaphora", "scene": "prompt", "query": "刚才那个方案再确认一下", "expectCue": "anaphora", "mustHit": ["北欧风", "八万"] },
+    { "id": "a2", "category": "anaphora", "scene": "prompt", "query": "前面说的那个行程再发我一下", "expectCue": "anaphora", "mustHit": ["杭州", "周三"] },
+    { "id": "a3", "category": "anaphora", "scene": "prompt", "query": "刚才说的那个聚会安排在哪天", "expectCue": "anaphora", "mustHit": ["周五", "同学聚会"] },
+    { "id": "a4", "category": "anaphora", "scene": "prompt", "query": "刚才说的那只猫叫什么", "expectCue": "anaphora", "mustHit": ["团子"] },
+    { "id": "a5", "category": "anaphora", "scene": "prompt", "query": "刚才说的那个乐器我每天练多久", "expectCue": "anaphora", "mustHit": ["吉他", "半小时"] },
+    { "id": "n1", "category": "entity", "scene": "prompt", "query": "我最近在学什么乐器", "expectCue": "entity", "mustHit": ["吉他"] },
+    { "id": "n2", "category": "entity", "scene": "prompt", "query": "我家猫叫什么名字", "expectCue": "entity", "mustHit": ["团子"] },
+    { "id": "n3", "category": "entity", "scene": "prompt", "query": "我周三在哪里出差", "expectCue": "entity", "mustHit": ["杭州", "西湖"] },
+    { "id": "n4", "category": "entity", "scene": "prompt", "query": "我平时喜欢什么运动？", "expectCue": "entity", "mustHit": ["徒步", "苏州"] },
+    { "id": "i1", "category": "implicit", "scene": "prompt", "query": "这周末想放松一下，有什么建议", "expectCue": "implicit", "mustHit": ["苏州", "徒步"] },
+    { "id": "i2", "category": "implicit", "scene": "prompt", "query": "我想出去走走", "expectCue": "implicit", "mustHit": ["苏州", "徒步"] },
+    { "id": "i3", "category": "implicit", "scene": "prompt", "query": "周末去哪儿玩比较好", "expectCue": "implicit", "mustHit": ["苏州"] },
+    { "id": "i4", "category": "implicit", "scene": "prompt", "query": "最近有点累，想散散心", "expectCue": "implicit", "mustHit": ["苏州", "徒步"] },
+    { "id": "i5", "category": "implicit", "scene": "prompt", "query": "我想培养个兴趣爱好", "expectCue": "implicit", "mustHit": ["吉他"] },
+    { "id": "i6", "category": "implicit", "scene": "prompt", "query": "想去旅游放松一下", "expectCue": "implicit", "mustHit": ["苏州", "杭州", "行程"] },
+    { "id": "z1", "category": "noise", "scene": "prompt", "query": "今天天气真好", "expectCue": null, "mustHit": [], "expectNoHit": true },
+    { "id": "z2", "category": "noise", "scene": "prompt", "query": "推荐点好吃的", "expectCue": null, "mustHit": [], "expectNoHit": true },
+    { "id": "z3", "category": "noise", "scene": "prompt", "query": "帮我看看这个 bug 怎么修", "expectCue": null, "mustHit": [], "expectNoHit": true },
+    { "id": "z4", "category": "noise", "scene": "prompt", "query": "下周五我要开会", "expectCue": null, "mustHit": [], "expectNoHit": true },
+    { "id": "z5", "category": "noise", "scene": "prompt", "query": "你帮我写个周报吧", "expectCue": null, "mustHit": [], "expectNoHit": true },
+    { "id": "z6", "category": "noise", "scene": "prompt", "query": "我想买一台新手机", "expectCue": null, "mustHit": [], "expectNoHit": true },
+    { "id": "z7", "category": "noise", "scene": "prompt", "query": "你好", "expectCue": null, "mustHit": [], "expectNoHit": true },
+    { "id": "z8", "category": "noise", "scene": "prompt", "query": "谢谢", "expectCue": null, "mustHit": [], "expectNoHit": true },
+    { "id": "z9", "category": "noise", "scene": "prompt", "query": "讲个笑话", "expectCue": null, "mustHit": [], "expectNoHit": true },
+    { "id": "z10", "category": "noise", "scene": "prompt", "query": "帮我翻译一段英文", "expectCue": null, "mustHit": [], "expectNoHit": true }
+  ]
+}

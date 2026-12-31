@@ -17,6 +17,7 @@ import { createHash } from "node:crypto";
 import type { MemoryFact, MemoryPrimaryService } from "./index.js";
 import { getMemoryWriteGateway } from "./write-gateway.js";
 import { canonicalSlotForPredicate } from "./profile-slots.js";
+import { admitUnderstandingWrite } from "./memory-boards.js";
 import { taxonomyTagFor } from "../agentic-memory/field-taxonomy.js";
 import {
   canonicalFactField,
@@ -561,6 +562,14 @@ export class PrimaryUnderstandingFacade {
     const topic = String(input.topic ?? "").trim();
     const note = String(input.note ?? "").trim();
     if (!topic || !note) return null;
+    // 理解板块写入准入（2026-12-31）：自动通道只收高置信、可长期复用的
+    // literal/preference/correction；玩笑/粉丝/比喻/临时情绪不落理解档案。
+    const admission = admitUnderstandingWrite({
+      kind: input.kind,
+      confidence: typeof input.confidence === "number" ? input.confidence : null,
+      sourceRef: input.sourceRef ?? null,
+    });
+    if (!admission.admit) return null;
     const quote = quoteOf(input.metadata);
     const existing = this.facts(input.actorId).filter((f) => understandingToNote(f).topic === topic);
     const same = existing.find((f) => f.value.trim() === note);

@@ -22,6 +22,8 @@ void main() {
       File("lib/mobile_ui/mobile_chat_page.dart").readAsStringSync();
   final String voice =
       File("lib/mobile_ui/mobile_voice_input.dart").readAsStringSync();
+  final String suppressor =
+      File("lib/mobile_ui/voice_noise_suppressor.dart").readAsStringSync();
   final String manifest =
       File("android/app/src/main/AndroidManifest.xml").readAsStringSync();
 
@@ -140,10 +142,15 @@ void main() {
     // 分段伪流式：VAD 切句 + 每段整段识别 + 文本只追加不改写
     expect(voice.contains("kTailSilenceMs = 600"), isTrue,
         reason: "说过话后连续静音满阈值即提前定稿，不把收尾全堆到松手那一刻");
-    expect(voice.contains("kVoiceRms = 0.010"), isTrue,
-        reason: "VAD 语音门限 speech-rms 0.010");
-    expect(voice.contains("kSilenceRms = 0.003"), isTrue,
-        reason: "VAD 静音门限 low-energy-rms 0.003，滞回防底噪切碎句");
+    expect(voice.contains("kVoiceRms = VoiceFrontEndConfig.voiceRms"), isTrue,
+        reason: "VAD 语音门限只引用统一配置，不再写第二份字面量");
+    expect(suppressor.contains("voiceRms = 0.010"), isTrue,
+        reason: "VAD 语音门限 speech-rms 0.010（唯一来源在 VoiceFrontEndConfig）");
+    expect(voice.contains("kSilenceRms = VoiceFrontEndConfig.silenceRms"),
+        isTrue,
+        reason: "VAD 静音门限只引用统一配置，不再写第二份字面量");
+    expect(suppressor.contains("silenceRms = 0.003"), isTrue,
+        reason: "VAD 静音门限 low-energy-rms 0.003（唯一来源在 VoiceFrontEndConfig）");
     expect(voice.contains("bool updateVad("), isTrue,
         reason: "逐片算 RMS 推进 VAD 状态，判定在识别 isolate 内完成");
     expect(voice.contains("void settleSegmentNow()"), isTrue,
@@ -185,13 +192,40 @@ void main() {
         reason: "送 SenseVoice 前做 AGC 放大用户小声、峰值限幅");
     expect(voice.contains("hasSpeechActivity("), isTrue,
         reason: "识别前用降噪后音频做活动时长门禁，纯噪声段不进生成式模型");
-    expect(voice.contains("AdaptiveNoiseFloor"), isTrue,
+    expect(suppressor.contains("AdaptiveNoiseFloor"), isTrue,
         reason: "VAD 门限按原始/降噪两路底噪自适应抬高，安静环境回退原阈值");
-    expect(voice.contains("rawFloor.voiceThreshold"), isTrue,
+    expect(suppressor.contains("rawFloor.voiceThreshold"), isTrue,
         reason: "嘈杂环境底噪高于固定门限时仍能正确判段");
     expect(voice.contains("denoiseBroken"), isTrue,
         reason: "GTCRN 缺失/异常时降级纯 Dart 谱减，不能阻塞语音输入");
     expect(voice.contains("dspSuppressor"), isTrue,
         reason: "纯 Dart 谱减兜底常驻");
+    // 统一：阈值/参数只在 VoiceFrontEndConfig 定义一份，监测链路只在
+    // VoiceActivityMonitor 组装一份；调用方只调 monitor.process。
+    expect(suppressor.contains("class VoiceFrontEndConfig"), isTrue,
+        reason: "语音前端参数唯一真源");
+    expect(suppressor.contains("class VoiceActivityMonitor"), isTrue,
+        reason: "降噪后底噪 + 流式 AGC + VAD 判定统一收在一个监测器");
+    expect(voice.contains("VoiceActivityMonitor"), isTrue,
+        reason: "识别 isolate 必须复用统一监测器，不得自己拼门限");
+    expect(voice.contains("monitor.process(raw: out, clean: clean)"), isTrue,
+        reason: "一片样本只调一次 monitor.process 拿 VAD/电平结果");
+    expect(suppressor.contains("StreamingVoiceAgc"), isTrue,
+        reason: "降噪后、VAD/电平前的流式监听 AGC（只抬小声不抬底噪）");
+    expect(
+        suppressor.contains("agc.process(clean, noiseFloorRms: cleanFloor.floorRms)"),
+        isTrue,
+        reason: "流式 AGC 接在降噪之后，噪声天花板吃降噪路底噪");
+    expect(suppressor.contains("softVoiceRms = 0.0045"), isTrue,
+        reason: "安静房间软语音相对门限，补绝对门限 0.010 漏掉的小声");
+    expect(suppressor.contains("agc.speechConfirmed"), isTrue,
+        reason: "软语音分支须等 AGC 连续确认真语音，VAD 不对小声音过敏");
+    // 调用方不得再散落门限/放大参数的字面量（统一从配置取）。
+    expect(voice.contains("0.010"), isFalse,
+        reason: "mobile_voice_input 不得再写语音门限字面量");
+    expect(voice.contains("0.0045"), isFalse,
+        reason: "mobile_voice_input 不得再写软语音门限字面量");
+    expect(voice.contains("streamAgc.process"), isFalse,
+        reason: "流式 AGC 由统一监测器驱动，调用方不再直接调");
   });
 }

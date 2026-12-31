@@ -134,6 +134,9 @@ test("GoalRunner: 计划完成（advance → finished）→ 产完成汇报提�
     goalPlanner: {
       listPlans: () => [{ goalId: "g1", actorId: "user-a", kind: "plan", title: "学英语", status: "watching", createdAt: NOW, type: "custom" }],
       advance: () => ({ ok: true, action: "finished", summary: "「学英语」计划完成：3 步办成" }),
+      // 2026-12-12 人工改动避让闸需要；桩无人工改动（0 = 不避让）
+      lastUserEditAt: () => 0,
+      stepsOf: () => [],
     } as never,
     listActors: () => ["user-a"],
     emitProposal: (p) => proposals.push(p),

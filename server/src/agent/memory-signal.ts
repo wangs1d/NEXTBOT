@@ -12,26 +12,10 @@
  * 确定发生过的文本，不存在「猜意图猜错带偏整轮」的失败模式。
  */
 
-import { isFollowUpExtractHint, isProfileExtractHint } from "../agentic-memory/unified-extractor.js";
+import { isFollowUpExtractHint, isProfileExtractHint, isRoleplayRequest } from "../agentic-memory/unified-extractor.js";
 
 export const MEMORY_EXPLICIT_RE =
   /记住|记得|别忘了|帮我记着|记一下|不要忘记|偏好|喜欢|讨厌|不喜欢|禁忌|生日|纪念日|important|remember|prefer/i;
-
-/**
- * 关键钉确定性触发（recap [关键钉] 区的零 LLM 兜底来源）：用户明确的「要求记住」指令。
- * 刻意比 MEMORY_EXPLICIT_RE 窄——不含回忆性的「记得」（"我记得上周说过"不是钉），
- * 也不含偏好词（"喜欢"由 LLM 关键钉挑选负责），只保留用户主动要求"别忘"的高精度指令。
- */
-export const KEY_PIN_INSTRUCTION_RE =
-  /记住|帮我记着|帮我记住|记一下|别忘了|不要忘记|请记住/i;
-
-/**
- * 跨会话回忆线索：命中说明用户想衔接「更早会话/窗口外」的内容。
- * 消费方：chat-thread-store（压缩保护）等事后文本扫描场景。
- * 每轮语义门控已改由 RouteDecision.understanding.recallIntent 承担，不再用词表。
- */
-export const MEMORY_RECALL_HINT_RE =
-  /上次|上回|之前|先前|早些时候|说过|谈过|提过|earlier|before|last time|you said/i;
 
 export const AGENT_COMMITMENT_RE =
   /我会|我将|已为你|已经帮你|已设置|已创建|已添加|已安排|已提醒|已经记|已记下|已记录|记上了|记下来|记好啦|帮你记住|帮你查|结论是|建议是|remember to|i will|i've set/i;
@@ -89,6 +73,7 @@ export function detectMemorySignals(
   // 永远写不进去，而助手已经向用户承诺"记上了"。
   // 复用 turn-wal 候选的同一份 hint 正则（isProfileExtractHint），保证
   // 「标成画像候选」与「真的进了抽取」是同一口径，不再依赖 L1 单点分类。
+  const roleplayRequest = isRoleplayRequest(user);
   const selfStatement = isProfileExtractHint(user);
   // 未来个人事件（§3.5 跟进的抽取入口）：与画像兜底同一套口径。抽取器只在原文命中
   // FOLLOW_UP_EXTRACT_HINT_RE 时才捎带 followUps 任务，而「我明天下午面试」这类句子
@@ -96,10 +81,10 @@ export function detectMemorySignals(
   // 批次一旦判 reject，followUps 整批作废，跟进就永远出不来。这里只保证「这句话一定
   // 进抽取」，要不要落库仍由 unified-extractor 的置信度与 FollowUpService 的锚点闸判。
   const futureEvent = isFollowUpExtractHint(user);
-  if (personalFact || selfStatement) {
+  if ((personalFact || selfStatement) && !roleplayRequest) {
     reasons.push("personal_fact");
     extractLines.push(`[用户事实] ${firstSentence(user, 200)}`);
-  } else if (futureEvent) {
+  } else if (futureEvent && !roleplayRequest) {
     // 同一个前缀：复用 memory-line-hygiene 认得的标记，不新增下游特例
     extractLines.push(`[用户事实] ${firstSentence(user, 200)}`);
   }

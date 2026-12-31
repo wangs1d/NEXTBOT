@@ -2,6 +2,7 @@ package com.example.private_ai_app
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import io.flutter.embedding.engine.plugins.FlutterPlugin
@@ -119,6 +120,31 @@ class PhoneBridgePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 if (r.ok) result.success(mapOf("ok" to true, "calls" to jsonToList(r.items), "hasMore" to r.hasMore, "nextCursor" to r.nextCursor))
                 else result.success(mapOf("ok" to false, "error" to r.error))
             }
+            "probeDataAccess" -> {
+                // 真实可读性探测：权限 granted 不代表真能读到（鸿蒙容器假授权）。
+                // 一次返回两路，供能力页在授权后立刻核对数据是否读得到。
+                val sms = PhoneDataReader.probeSms(context)
+                val call = PhoneDataReader.probeCallLog(context)
+                result.success(
+                    mapOf(
+                        "ok" to true,
+                        "sms" to mapOf(
+                            "granted" to sms.granted,
+                            "queryOk" to sms.queryOk,
+                            "rowCount" to sms.rowCount,
+                            "reason" to sms.reason,
+                            "containerSuspected" to sms.containerSuspected,
+                        ),
+                        "callLog" to mapOf(
+                            "granted" to call.granted,
+                            "queryOk" to call.queryOk,
+                            "rowCount" to call.rowCount,
+                            "reason" to call.reason,
+                            "containerSuspected" to call.containerSuspected,
+                        ),
+                    ),
+                )
+            }
             "battery" -> {
                 val info = PhoneDataReader.battery(context)
                 if (info != null) {
@@ -163,13 +189,27 @@ class PhoneBridgePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     // ─── dial：确认后拨出 ───
 
     private fun handleDial(call: MethodCall, result: MethodChannel.Result) {
-        if (pendingDialResult != null) {
-            result.success(mapOf("ok" to false, "error" to "dial_in_progress"))
-            return
-        }
         val number = call.argument<String>("number")?.trim() ?: ""
         if (number.isEmpty()) {
             result.success(mapOf("ok" to false, "error" to "empty_number"))
+            return
+        }
+        // dialpad 模式（2026-12-31）：卡片/详情页的「联系快递员」只把号码放进系统拨号盘
+        // （ACTION_DIAL 预填，用户自己点拨打），不弹确认窗、不直接呼出。
+        if ((call.argument<String>("mode") ?: "direct") == "dialpad") {
+            try {
+                val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$number")).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(dialIntent)
+                result.success(mapOf("ok" to true, "state" to "dialer_opened"))
+            } catch (e: Exception) {
+                result.success(mapOf("ok" to false, "error" to "no_dialer"))
+            }
+            return
+        }
+        if (pendingDialResult != null) {
+            result.success(mapOf("ok" to false, "error" to "dial_in_progress"))
             return
         }
         val timeoutSec = (call.argument<Int>("confirmTimeoutSec") ?: 20).coerceIn(5, 25)

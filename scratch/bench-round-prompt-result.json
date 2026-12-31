@@ -1,0 +1,148 @@
+{
+  "generatedAt": "2026-12-31T12:00:01.536Z",
+  "residentProfile": {
+    "maxChars": {
+      "legacy": 1200,
+      "slim": 700
+    },
+    "perSlot": {
+      "basic": {
+        "slim": 1,
+        "legacy": 1
+      },
+      "comm": {
+        "slim": 4,
+        "legacy": 6
+      },
+      "relations": {
+        "slim": 1,
+        "legacy": 2
+      },
+      "hobbies": {
+        "slim": 4,
+        "legacy": 8
+      },
+      "life": {
+        "slim": 2,
+        "legacy": 3
+      },
+      "notes": {
+        "slim": 3,
+        "legacy": 8
+      }
+    },
+    "legacy": {
+      "chars": 504,
+      "estTokens": 424,
+      "lines": 7,
+      "factsIncluded": 41,
+      "revision": "cb9980f8189b"
+    },
+    "slim": {
+      "chars": 369,
+      "estTokens": 311,
+      "lines": 7,
+      "factsIncluded": 24,
+      "revision": "1b8b37481c64"
+    }
+  },
+  "dynamicOrder": {
+    "old": {
+      "inversions": 72,
+      "inversionsPct": 31.2,
+      "spearman": 0.323,
+      "firstBlock": "memoryCurrentState",
+      "lastBlock": "replyStyleGuide",
+      "positionOfCurrentTime": 18,
+      "positionOfMemoryRecall": 2,
+      "positionOfPersonaMood": 3,
+      "avgRankStableBand": 9.7,
+      "avgRankVolatileBand": 15.1
+    },
+    "new": {
+      "inversions": 0,
+      "inversionsPct": 0,
+      "spearman": 0.995,
+      "firstBlock": "memoryCurrentState",
+      "lastBlock": "memoryRecall",
+      "positionOfCurrentTime": 21,
+      "positionOfMemoryRecall": 22,
+      "positionOfPersonaMood": 3,
+      "avgRankStableBand": 4,
+      "avgRankVolatileBand": 18
+    },
+    "newOrderHeaders": [
+      "当前状态",
+      "运行环境：Android 手机",
+      "人格情绪",
+      "本轮说话适配",
+      "任务步骤",
+      "行程状态",
+      "当下情绪",
+      "意图理解",
+      "[Turn Task Context]",
+      "本轮寻址",
+      "时间定位",
+      "前置检索证据",
+      "强制技能",
+      "当下状态",
+      "用户位置",
+      "（可顺嘴提一句：上次说的咖啡店离你公司很近）",
+      "（可顺带了解用户常用的输入设备）",
+      "（上一轮被打断：正在说键盘轴体）",
+      "可用界面：聊天、卡片",
+      "对话时间轴",
+      "当前时间",
+      "回忆证据"
+    ],
+    "oldOrder": [
+      "memoryCurrentState",
+      "memoryRecall",
+      "personaMood",
+      "emotionState",
+      "semanticIntent",
+      "forcedSkillDirective",
+      "turnAddressing",
+      "temporalAddressing",
+      "taskPlan",
+      "travelState",
+      "webEvidence",
+      "taskBlock",
+      "currentUserState",
+      "userLocation",
+      "turnAside",
+      "onboardingHint",
+      "interruptedContext",
+      "currentTime",
+      "deviceEnvironment",
+      "clientSurfaces",
+      "conversationTimeline",
+      "replyStyleGuide"
+    ],
+    "newOrder": [
+      "memoryCurrentState",
+      "deviceEnvironment",
+      "personaMood",
+      "replyStyleGuide",
+      "taskPlan",
+      "travelState",
+      "emotionState",
+      "semanticIntent",
+      "taskBlock",
+      "turnAddressing",
+      "temporalAddressing",
+      "webEvidence",
+      "forcedSkillDirective",
+      "currentUserState",
+      "userLocation",
+      "turnAside",
+      "onboardingHint",
+      "interruptedContext",
+      "clientSurfaces",
+      "conversationTimeline",
+      "currentTime",
+      "memoryRecall"
+    ],
+    "sameTokens": true
+  }
+}

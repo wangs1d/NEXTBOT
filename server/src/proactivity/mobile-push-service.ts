@@ -622,6 +622,19 @@ export class MobilePushService {
     const deviceId = entry.deviceId?.trim();
     if (deviceId) {
       list = list.filter((e) => !(e.provider === entry.provider && e.deviceId === deviceId));
+      // 同设备跨账号回收（2026-12-31）：换号且 token 已轮换时，仅按 token 值匹配
+      // 删不掉旧账号名下的旧条目——按 (provider, deviceId) 一并清掉，同一台设备
+      // 只保留最近一次注册的 token，旧账号不再占着死 token。
+      for (const [otherActor, otherList] of [...this.tokens]) {
+        if (otherActor === actorId) continue;
+        const next = otherList.filter(
+          (e) => !(e.provider === entry.provider && e.deviceId === deviceId),
+        );
+        if (next.length === otherList.length) continue;
+        if (next.length === 0) this.tokens.delete(otherActor);
+        else this.tokens.set(otherActor, next);
+        this.dirty = true;
+      }
     }
     // 同 token 去重：无论 deviceId 是否一致，同一个 token 不允许占两个坑
     list = list.filter((e) => !(e.provider === entry.provider && e.token === entry.token));
@@ -665,6 +678,26 @@ export class MobilePushService {
       this.dirty = true;
       this.flush();
     }
+    return removed;
+  }
+
+  /**
+   * 按设备清理该账号名下的 token（2026-12-31 统一 token 生命周期）。
+   *
+   * 客户端上报「本设备取不到可用 token」（无缓存 / HMS 不可用 / 缓存失效）时带
+   * deviceId 调用：服务端必须把该设备的旧 token 清掉，否则会继续往一个客户端
+   * 已经无法刷新的死 token 上推送（回执 result=1/2/5 反复判死，客户端又命中
+   * 旧缓存重报，形成死循环）。
+   */
+  pruneDevice(actorId: string, provider: string, deviceId: string): number {
+    const list = this.tokens.get(actorId) ?? [];
+    const next = list.filter((e) => !(e.provider === provider && e.deviceId === deviceId));
+    if (next.length === list.length) return 0;
+    const removed = list.length - next.length;
+    if (next.length === 0) this.tokens.delete(actorId);
+    else this.tokens.set(actorId, next);
+    this.dirty = true;
+    this.flush();
     return removed;
   }
 

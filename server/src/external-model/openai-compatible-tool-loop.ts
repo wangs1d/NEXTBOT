@@ -1720,6 +1720,8 @@ export async function streamCompletionWithTools(
     requestSystemMessages?: ChatCompletionMessageParam[];
     /** volatile 动态上下文（记忆/时间等），沉底注入到最新 user 消息尾部，保护前缀缓存 */
     tailDynamicContext?: string;
+    /** 显式断点模式：给历史区最后一条 user 消息追加 cache_control 断点（覆盖历史段缓存） */
+    cacheBreakpointOnHistory?: boolean;
     /** 输出 token 上限（对应 OpenAI 的 max_tokens）；不传则不限制 */
     maxOutputTokens?: number;
     /**
@@ -2485,6 +2487,7 @@ export async function streamCompletionWithTools(
             options.requestSystemMessages,
             options.tailDynamicContext,
             progressLine,
+            { cacheBreakpointOnHistory: options.cacheBreakpointOnHistory === true },
           )
         : progressLine
           ? [...sanitizedMessages, { role: "system" as const, content: progressLine }]

@@ -1,6 +1,6 @@
 import type { ChatCompletionTool } from "openai/resources/chat/completions";
 import { toolInCapabilityDomains } from "../tools/tool-search/tool-category.js";
-import { isMediaOnlyRequest } from "../agent/realtime-search-query.js";
+import { isMediaOnlyRequest, mediaToolNameForText } from "../agent/realtime-search-query.js";
 import { filterTextSearchTools, filterMediaModalityTools } from "../agent/web-search-consent.js";
 
 import {
@@ -30,26 +30,28 @@ function resolvedToolsCacheKey(userText?: string, streamOpts?: AgentStreamOption
   const mode = parseAgentAccessMode(streamOpts?.agentAccessMode);
   const phoneBridge = streamOpts?.phoneBridgeOnline === true ? "1" : "0";
   const profile = resolveToolExposureProfile(streamOpts);
-  const textKey = contextualTextKey(userText, profile);
+  const mediaKey = mediaIntentKey(userText);
   const rankingKey = [
     (streamOpts?.toolRankingHint?.preferredNamespaces ?? []).join(","),
     (streamOpts?.toolRankingHint?.cautiousNamespaces ?? []).join(","),
   ].join("|");
   const pinnedKey = (streamOpts?.pinnedToolNames ?? []).slice().sort().join(",");
   const capsKey = (streamOpts?.toolCapabilities ?? []).slice().sort().join(",");
-  return `${builtinNames}|${extraNames}|${mode}|${phoneBridge}|${profile}|${textKey}|${rankingKey}|${pinnedKey}|${capsKey}`;
+  return `${builtinNames}|${extraNames}|${mode}|${phoneBridge}|${profile}|${mediaKey}|${rankingKey}|${pinnedKey}|${capsKey}`;
 }
 
-function contextualTextKey(userText: string | undefined, profile: ToolExposureProfile): string {
-  if (profile === "full" || profile === "delegate" || profile === "scoped" || profile === "none") {
-    return "-";
-  }
-  const normalized = (userText ?? "")
-    .toLowerCase()
-    .replace(/[^\u4e00-\u9fa5a-z0-9\s]/gi, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  return normalized.slice(0, 96) || "-";
+/**
+ * 用户文本对工具面唯一的确定性影响：纯媒体轮（照片/视频）会剥离文字检索族并
+ * 收敛到单一模态（见 filterTextSearchTools / filterMediaModalityTools）。
+ *
+ * 2026-12-31 前缀稳定性修复：旧 key 取 userText 前 96 字符——而 contextual/light
+ * 档早已不再按文本筛工具集，逐轮不同的用户原话只会把 32 槽 LRU 缓存打成「每轮
+ * miss、每轮重建」，工具面字节还跟着文本哈希抖动。现在只取媒体意图这一个稳定
+ * 枚举（none / image / video），其余用户文本对工具面零影响、缓存稳定命中。
+ */
+function mediaIntentKey(userText?: string): string {
+  if (!isMediaOnlyRequest(userText ?? "")) return "-";
+  return mediaToolNameForText(userText ?? "") === "search_videos" ? "video" : "image";
 }
 
 function resolveToolExposureProfile(streamOpts?: AgentStreamOptions): ToolExposureProfile {

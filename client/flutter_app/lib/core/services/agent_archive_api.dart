@@ -89,7 +89,7 @@ class AgentArchiveGroup {
 /// Agent 专属页的档案读写（人设 / 记忆 / 画像）。
 ///
 /// 三个来源各自独立，互不兜底：
-/// - 人设：`/api/agent-archive/soul`（返回 SOUL.md 分层结构 + 处事层键值）
+/// - 人设：`/api/agent-archive/soul`（只返回 SOUL.md 分层结构；2026-12-31 起无处事层）
 /// - 记忆：`/api/memory/items`（mem0 条目，可改可删，不支持手写新增）
 /// - 画像：`/api/profile/manage`（它眼里的你，可增改删）
 class AgentArchiveApi {
@@ -107,7 +107,7 @@ class AgentArchiveApi {
 
   // ── 人设 ─────────────────────────────────────────────────────────
 
-  /// 人设的分层：SOUL.md 的每一段一组，演化层（处事）单独一组收尾。
+  /// 人设的分层：SOUL.md 的每一段一组（不再有处事/相处设置组）。
   ///
   /// [agentName] 用来替换 SOUL.md 正文里的 `{{AGENT_NAME}}` 占位符——
   /// 文件里存的是占位符，用户起的名字在展示时才落地。
@@ -151,22 +151,6 @@ class AgentArchiveApi {
         ));
       }
 
-      final List<dynamic> raw =
-          (json["entries"] as List<dynamic>?) ?? <dynamic>[];
-      final List<AgentArchiveEntry> evolved = <AgentArchiveEntry>[];
-      for (final dynamic e in raw.whereType<Map<String, dynamic>>()) {
-        final String key = e["key"]?.toString() ?? "";
-        final String value = e["value"]?.toString() ?? "";
-        if (key.isEmpty || value.isEmpty) continue;
-        evolved.add(AgentArchiveEntry(id: key, label: key, text: value));
-      }
-      if (evolved.isNotEmpty) {
-        groups.add(AgentArchiveGroup(
-          title: "处事",
-          hint: "处出来的默契，周级反思会自己更新，你也可以直接改。",
-          entries: evolved,
-        ));
-      }
       return groups;
     } catch (_) {
       return const <AgentArchiveGroup>[];
@@ -183,24 +167,6 @@ class AgentArchiveApi {
       "section": section,
       "line": line,
       "text": text,
-    });
-  }
-
-  /// 改写/新增一条处事层默契。
-  Future<bool> saveSoul({
-    required String key,
-    required String value,
-  }) async {
-    return _postOk("/api/agent-archive/soul", <String, dynamic>{
-      "key": key,
-      "value": value,
-    });
-  }
-
-  /// 删掉一条处事层默契（人设文档里删掉一行）。
-  Future<bool> deleteSoul({required String key}) async {
-    return _postOk("/api/agent-archive/soul/delete", <String, dynamic>{
-      "key": key,
     });
   }
 

@@ -1447,6 +1447,21 @@ class MobileDynamicsPageState extends State<MobileDynamicsPage> {
           first["statusLabel"].toString(),
         "点开看物流详情",
       ].join(" · ");
+    } else if (tracked.isNotEmpty) {
+      // 聊天里查过、还没进台账的单号（2026-12-31）：终态（已签收/退回）也要在
+      // 大类卡上体现——否则追踪器有数据却显示「暂无快递动态」，看着像没进动态页。
+      final Map<String, dynamic> first = tracked.first;
+      final bool allDelivered =
+          tracked.every((Map<String, dynamic> e) => e["status"] == "delivered");
+      parcelHeadline =
+          allDelivered ? "${tracked.length} 件已签收" : "${tracked.length} 个包裹";
+      parcelSub = <String>[
+        if ((first["carrierName"]?.toString() ?? "").isNotEmpty)
+          first["carrierName"].toString(),
+        if ((first["statusLabel"]?.toString() ?? "").isNotEmpty)
+          first["statusLabel"].toString(),
+        "点开看物流详情",
+      ].join(" · ");
     } else if (recent.isNotEmpty) {
       parcelHeadline = "${recent.length} 条快递动态";
       parcelSub = "点开看物流详情";

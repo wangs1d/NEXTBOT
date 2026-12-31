@@ -45,6 +45,10 @@ export type ParcelQueryResult =
       /** 原始节点（新→旧，已归一字段） */
       nodes: ParcelNode[];
       courier?: ParcelCourier;
+      /** 承运商品牌 logo（只有菜鸟通道会给） */
+      carrierLogo?: string;
+      /** 包裹当前所在城市（只有菜鸟通道会给，城市级） */
+      currentCity?: string;
     }
   | { ok: false; error: "need_phone"; message: string }
   | { ok: false; error: "no_track"; message: string }

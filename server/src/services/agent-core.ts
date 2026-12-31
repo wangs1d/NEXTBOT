@@ -111,7 +111,8 @@ function chatMaxOutputTokens(): number | undefined {
  */
 
 import type { AgentReply } from "../agent/types.js";
-import { PromptContextBuilder } from "../agent/prompt-context-builder.js";
+import { PromptContextBuilder, formatNarrativeRecallPrompt } from "../agent/prompt-context-builder.js";
+import { prefetchUnifiedRecall } from "../agent/unified-recall.js";
 import type { SkillManager } from "../skills/index.js";
 import type { MoodInferenceService } from "./mood-inference-service.js";
 import type { ClientPushPort } from "../ports/client-push-port.js";
@@ -257,6 +258,8 @@ import { ToolContextFactory } from "../agent/execution/tool-context-factory.js";
 import { createDelegationPlane } from "../delegation/bootstrap.js";
 import { deliverDelegationResult } from "../delegation/completion-delivery.js";
 import type { JobRecord } from "../delegation/job-store.js";
+import { getDataDir } from "../config/data-dir.js";
+import { join } from "node:path";
 import { getTurnWalService } from "./turn-wal-service.js";
 import { filterSubagentOwnedTools, isSubagentFaceActive } from "../agents/face.js";
 import { subagentSlotForPrivateTool } from "../agents/registry.js";
@@ -516,6 +519,9 @@ export class AgentCore {
     if (subagentMode !== "off") {
       const plane = createDelegationPlane({
         mode: subagentMode,
+        // 工单与 task-plane 台账同目录落盘（2026-12-31 归并）：终态/等确认状态活过重启，
+        // dedupe 缓存与审批上下文不再随进程蒸发
+        jobStorePath: join(getDataDir(), "task-plane", "delegation-jobs.json"),
         invokeTool: (tool, args, call) =>
           this.toolContextFactory.execute(
             tool,
@@ -942,8 +948,6 @@ export class AgentCore {
     /** cognize 阶段 1 已召回的记忆条目；非空时 standard path 复用，避免重复 MemoryCortex.recall */
     let cognitiveRecallItems: MemoryRecallItem[] | undefined;
     let cognitiveRecallPlan: MemoryRecallPlan | undefined;
-    /** 工作记忆摘要（注入 streamCompletion 的 prompt） */
-    let cognitiveWorkingMemorySummary = "";
     /** cognize 阶段 1 情绪向量（透出给 runStandardLlmPath → promptContext.memory.emotionState） */
     let cognitiveEmotion: import("../brain/types.js").EmotionVector | null = null;
     // 阶段计时（2026-09-28 延迟诊断配套，见下方 routed 分支内赋值与 preMain 汇总日志）
@@ -1055,7 +1059,6 @@ export class AgentCore {
       cognitiveNeedsToolLoop = true; // 强制走 streamCompletion/工具循环
       cognitiveRecallItems = brainCognition?.recallItems;
       cognitiveRecallPlan = brainCognition?.recallPlan;
-      cognitiveWorkingMemorySummary = brainCognition?.workingMemorySummary ?? "";
       cognitiveEmotion = brainCognition?.emotion ?? null;
     } else {
       // === 降级：原切片路径（BRAIN_CENTER_ENABLED=0 时）===
@@ -1199,14 +1202,12 @@ export class AgentCore {
 
     // 近期对话只有原始线程这一份权威来源：recentConversationHistory 通道已随 v3 拆除，
     // 本次把残留的恒 undefined 占位一并删除（BrainCenter 内部仍用它做召回 query 扩展/意识推断）。
-    const [narrativeRecall, workingMemorySummary, userLocation, personalization] =
+    const [narrativeRecall, userLocation, personalization] =
       route.plane === "chat"
       ? await Promise.all([
           // 对话面记忆注入（v3）：主循环恒 undefined；cognize 召回结果经
           // appendLearningDecisionGuidance 走 belief 提示，长期检索走 brain.recall 工具
           Promise.resolve(undefined) as Promise<string | undefined>,
-          // 工作记忆摘要独立透传（不再拼入 narrativeRecall）
-          Promise.resolve(cognitiveWorkingMemorySummary || undefined),
           // 2026-09-05：对话面也注入位置背景（纯缓存/按需 RPC，零 LLM）
           ctxTiming("userLocation", resolveLocationForPrompt()),
           // 2026-09-29 画像接通对话面：chat 面注入文件画像（轻量切片零副作用；
@@ -1220,7 +1221,6 @@ export class AgentCore {
       : await Promise.all([
           // 任务面同 v3 语义：主循环不擅自注入长期记忆
           Promise.resolve(undefined) as Promise<string | undefined>,
-          Promise.resolve(cognitiveWorkingMemorySummary || undefined),
           // 2026-09-05：每轮无条件注入（缓存/按需 RPC，零 LLM；措辞层已禁止反问）
           resolveLocationForPrompt(),
           this.userPersonalizationService?.getPromptSlice(actorId, text) ?? Promise.resolve({}),
@@ -1255,7 +1255,6 @@ export class AgentCore {
       access,
       sessionId,
       shortTermTurn,
-      workingMemorySummary,
     );
 
     try {
@@ -1298,7 +1297,6 @@ if (route.plane === "task") {
             // 避免内层对裸 goal 重新路由（短 goal 可能被改判 chat 面而跳过工具）。
             route,
             narrativeRecall: enrichedNarrativeRecall,
-            workingMemorySummary,
             userLocation,
             personalization,
             shortTermTurn,
@@ -1321,7 +1319,6 @@ if (route.plane === "task") {
         // 执行期间用户可继续发消息（新消息走新 turn，任务不继承外层 signal，不被中断）。
         const complexResult = await this.launchComplexBackgroundTask(actorId, text, opts, {
           narrativeRecall: enrichedNarrativeRecall,
-          workingMemorySummary,
           userLocation,
           personalization,
           orchestrateOpts,
@@ -1345,7 +1342,6 @@ if (route.plane === "task") {
 
       result = await this.runStandardLlmPath(actorId, text, "chat", opts, {
         narrativeRecall: enrichedNarrativeRecall,
-        workingMemorySummary,
         userLocation,
         personalization,
         orchestrateToolCtx: orchestrateOpts,
@@ -1399,7 +1395,6 @@ if (route.plane === "task") {
         try {
           return await this.runStandardLlmPath(actorId, text, "chat", opts, {
             narrativeRecall: enrichedNarrativeRecall,
-            workingMemorySummary,
             userLocation,
             personalization,
             orchestrateToolCtx: orchestrateOpts,
@@ -1782,7 +1777,6 @@ if (route.plane === "task") {
     access: { agentAccessMode: AgentAccessMode; phoneBridgeOnline: boolean },
     sessionId: string,
     shortTermTurn: ShortTermTurnContext,
-    workingMemorySummary: string | undefined,
   ) {
     const onBatchFromCaller = opts?.onToolLoopAfterBatch;
 
@@ -1800,7 +1794,6 @@ if (route.plane === "task") {
       visionFrames: opts?.visionFrames,
       interruptedContext: opts?.interruptedContext,
       narrativeRecall,
-      workingMemorySummary,
       personalization,
       // 恒 undefined（recallGate 管道已于 2026-10-22 拆除）：KV 长期字段注入与否
       // 由 prompt-context-builder 的 longTermEnabled 决定，长期检索统一走 brain.recall。
@@ -1830,7 +1823,6 @@ if (route.plane === "task") {
     opts: HandleUserMessageOptions | undefined,
     ctx: {
       narrativeRecall?: string;
-      workingMemorySummary?: string;
       userLocation?: string;
       orchestrateOpts: ReturnType<AgentCore["buildOrchestrateOpts"]>;
       personalization: PersonalizationPromptSlice;
@@ -1886,7 +1878,6 @@ if (route.plane === "task") {
         try {
           const result = await this.runStandardLlmPath(actorId, text, "task", bgOpts, {
             narrativeRecall: ctx.narrativeRecall,
-            workingMemorySummary: ctx.workingMemorySummary,
             userLocation: ctx.userLocation,
             orchestrateToolCtx: ctx.orchestrateOpts,
             personalization: ctx.personalization ?? {},
@@ -1952,8 +1943,6 @@ if (route.plane === "task") {
     ctx: {
       narrativeRecall?: string;
       recallPlan?: MemoryRecallPlan;
-      /** 当前工作记忆摘要（独立块注入，不再拼入 narrativeRecall） */
-      workingMemorySummary?: string;
       userLocation?: string;
       /** 后台派发路径（dispatchBackgroundTask）可不传：执行层逐项可选化 */
       orchestrateToolCtx?: ReturnType<AgentCore["buildOrchestrateOpts"]>;
@@ -2274,6 +2263,30 @@ if (route.plane === "task") {
       threadMessageCount: ctx.orchestrateToolCtx?.threadMessageCount,
       understanding: routeDecision?.understanding,
     });
+    // 统一召回权威源（2026-12-31）：首字前一次预取——显式线索/回指/实体线索与
+    // 无明显线索的隐式语义自动召回都在 unified-recall 内完成融合/去重/门控；
+    // 900ms 超时保护，超时由 builder 同步降级兜底，绝不阻塞主回复。
+    let unifiedRecallResult: import("../agent/unified-recall.js").UnifiedRecallResult | undefined;
+    if (this.isChatMode(mode) && ctx.sessionId && text) {
+      try {
+        unifiedRecallResult = await prefetchUnifiedRecall(
+          {
+            actorId,
+            sessionId: ctx.sessionId,
+            query: text,
+            scene: "prompt",
+            understanding: routeDecision?.understanding,
+            ...(ctx.narrativeRecall
+              ? { legacyNarrativeBlock: formatNarrativeRecallPrompt(ctx.narrativeRecall) }
+              : {}),
+            deps: { gateway: this.shortTermMemoryGateway ?? null },
+          },
+          { timeoutMs: 900 },
+        );
+      } catch {
+        // 召回失败/超时：builder 同步降级（仍是同一权威模块的本地路径）
+      }
+    }
     const baseStreamOpts = this.isChatMode(mode)
       ? ({
           ...(this.promptContextBuilder.build({
@@ -2283,8 +2296,8 @@ if (route.plane === "task") {
             understanding: routeDecision?.understanding,
             recallPlan,
             threadMessageCount: ctx.orchestrateToolCtx?.threadMessageCount,
+            unifiedRecall: unifiedRecallResult,
             narrativeRecall: ctx.narrativeRecall,
-            workingMemorySummary: ctx.workingMemorySummary,
             interruptedContext: opts?.interruptedContext,
             userLocation: ctx.userLocation,
             deviceClass: opts?.deviceClass,
@@ -2335,8 +2348,8 @@ if (route.plane === "task") {
             understanding: routeDecision?.understanding,
             recallPlan,
             threadMessageCount: ctx.orchestrateToolCtx?.threadMessageCount,
+            unifiedRecall: unifiedRecallResult,
             narrativeRecall: ctx.narrativeRecall,
-            workingMemorySummary: ctx.workingMemorySummary,
             interruptedContext: opts?.interruptedContext,
             userLocation: ctx.userLocation,
             deviceClass: opts?.deviceClass,
@@ -3019,7 +3032,6 @@ if (route.plane === "task") {
        */
       route?: RouteDecision;
       narrativeRecall?: string;
-      workingMemorySummary?: string;
       userLocation?: string;
       personalization?: PersonalizationPromptSlice;
       shortTermTurn?: ShortTermTurnContext;
@@ -3201,7 +3213,6 @@ if (route.plane === "task") {
       // 召回/位置等全部依赖这些 prompt 块；两段执行（首跑 + 升级重跑）共用。
       const carriedTurnCtx = {
         ...(input.narrativeRecall ? { narrativeRecall: input.narrativeRecall } : {}),
-        ...(input.workingMemorySummary ? { workingMemorySummary: input.workingMemorySummary } : {}),
         ...(input.userLocation ? { userLocation: input.userLocation } : {}),
         ...(input.personalization ? { personalization: input.personalization } : {}),
         ...(input.shortTermTurn ? { shortTermTurn: input.shortTermTurn } : {}),

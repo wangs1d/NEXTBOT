@@ -55,7 +55,8 @@ import type {
 import type { SourceStore } from "../../proactivity/source-store.js";
 import type { ParcelTrackingService } from "../../services/parcel-tracking/parcel-tracking-service.js";
 import type { ParcelTrackingRecord } from "../../services/parcel-tracking/parcel-record.js";
-import type { ParcelStatus } from "../../services/parcel-tracking/parcel-status.js";
+import { parcelCarrierStyle, type ParcelStatus } from "../../services/parcel-tracking/parcel-status.js";
+import { extractItemLabelFromSources } from "../../services/parcel-tracking/parcel-item-label.js";
 import type { PriceWatch } from "../../services/shopping-compare-service.js";
 
 /**
@@ -431,13 +432,8 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
         /* 唤醒失败不影响读 */
       }
     }
-    const trackedParcels = trackedRecords
-      .slice()
-      .sort((a, b) => parcelRank(a) - parcelRank(b) || b.statusChangedAt - a.statusChangedAt)
-      .map((r) => ({
-        ...deps.parcelTracking!.toView(r),
-        pickedUpAt: r.pickedUpAt ? new Date(r.pickedUpAt).toISOString() : null,
-      }));
+    // 追踪运单的投影（badge + itemLabel）在下面 sms/shopping 信号取齐后再算——
+    // itemLabel 的自动提取要用这两条流的原文做原料。
 
     // —— 提醒 / 足迹 ——（已删：提醒归日程页，动态页不再承载）
 
@@ -479,6 +475,40 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
       parcelTokens,
       limit,
     );
+
+    // —— 追踪中的运单投影（2026-12-31 补 badge + itemLabel）——
+    // badge：动态页此前没带承运商色块，客户端回落 textPrimary（暗色主题下是白色）
+    // → 白块白字、图标看不见。这里与卡片出口（parcel-card decorate）同一张品牌色表补齐。
+    // itemLabel：优先用户/来源留的备注；没有再从关联文本里保守提取商品字样
+    // （只认《xxx》/「商品：xxx」/「您购买的xxx」这类明确指称，模板话术一律不冒充）。
+    const labelSourceTexts: string[] = [];
+    try {
+      for (const e of ledger?.list({ actorId, limit: 100 }) ?? []) {
+        if (e.trackingNo) labelSourceTexts.push(e.excerpt, e.title);
+      }
+    } catch {
+      /* 台账读失败不影响投影 */
+    }
+    for (const s of [
+      ...(smsSignals as Array<Record<string, unknown>>),
+      ...(shoppingSignals as Array<Record<string, unknown>>),
+    ]) {
+      const payload = (s.payload ?? {}) as Record<string, unknown>;
+      const body = String(payload.text ?? payload.body ?? s.delta ?? "").trim();
+      if (body) labelSourceTexts.push(body);
+    }
+    const trackedParcels = trackedRecords
+      .slice()
+      .sort((a, b) => parcelRank(a) - parcelRank(b) || b.statusChangedAt - a.statusChangedAt)
+      .map((r) => {
+        const style = parcelCarrierStyle(r.carrierCode, r.carrierName);
+        return {
+          ...deps.parcelTracking!.toView(r),
+          badge: { short: style.short, color: style.color },
+          itemLabel: r.itemLabel ?? extractItemLabelFromSources(labelSourceTexts, r.trackingNo),
+          pickedUpAt: r.pickedUpAt ? new Date(r.pickedUpAt).toISOString() : null,
+        };
+      });
 
     // §9 钱的月报：先算出来，下面 bills.recent 与它**同窗**（同一个月、同一口径）。
     // 台账缺失时给 null 而不是零值——客户端据此退回窗口合计口径，不显示一排 0。
@@ -715,6 +745,74 @@ export function registerDynamicsRoutes(app: FastifyInstance, deps: DynamicsRoute
         /* 台账回写失败忽略 */
       }
       return { ok: true, parcel: tracking.toView(record) };
+    },
+  );
+
+  /**
+   * 录入一个快递单号（2026-12-31）：手机端「快递/物流」页的「添加单号」入口。
+   *
+   * 与 Agent 的 `parcel.track` 同一落点：先立刻查一次数据源（`tracking.track`），
+   * 写进 `data/parcel-tracking/<actorId>.json`——动态页/卡片/推送读的是同一份记录；
+   * 再唤醒 `parcel_tracking` 传感器，让后台按状态间隔继续扫描并在变化时主动推送。
+   * 查询结果级别的失败（need_phone / no_track / rate_limited）以 200 + ok:false 返回，
+   * 单号已登记（need_phone 时待补手机号后四位）；只有缺单号/未启用走 4xx/5xx。
+   */
+  app.post<{ Body: Record<string, unknown> }>(
+    "/api/dynamics/parcels/track",
+    async (request, reply) => {
+      const tracking = deps.parcelTracking;
+      if (!tracking) return reply.code(503).send({ ok: false, error: "快递追踪未启用" });
+      const actorId = requireActor(request, reply, { mode: "device" });
+      if (!actorId) return;
+      const b = request.body as Record<string, unknown> | undefined;
+      const trackingNo = String(b?.trackingNo ?? b?.tracking_no ?? b?.num ?? "").trim();
+      if (!trackingNo) {
+        return reply.code(400).send({ ok: false, error: "invalid_tracking_no", message: "请输入快递单号" });
+      }
+      const com =
+        typeof b?.com === "string" && b.com.trim()
+          ? b.com.trim()
+          : typeof b?.carrier === "string" && b.carrier.trim()
+            ? b.carrier.trim()
+            : null;
+      const tailRaw = String(b?.phoneTail ?? b?.phone_tail ?? b?.phone ?? "").trim();
+      const tailDigits = tailRaw.replace(/\D/g, "");
+      const phoneTail = tailDigits ? tailDigits.slice(-4) : null;
+      // 商品/备注名（2026-12-31）：卡片「买的是什么」小组件的数据源
+      const itemLabel = String(b?.itemLabel ?? b?.label ?? "").trim().slice(0, 30) || null;
+
+      const outcome = await tracking.track(actorId, {
+        trackingNo,
+        com,
+        phoneTail,
+        ...(itemLabel ? { itemLabel } : {}),
+        source: "manual",
+      });
+      // 登记后唤醒后台扫描器：把这条运单纳入定时监测（与 Agent parcel.track 同一条链路）
+      if (outcome.record) {
+        try {
+          deps.wakeParcelTracking?.();
+        } catch {
+          /* 唤醒失败不影响本次查询结果 */
+        }
+      }
+      if (!outcome.ok || !outcome.record) {
+        const error = outcome.error ?? "network";
+        const status = error === "invalid_tracking_no" ? 400 : 200;
+        return reply.code(status).send({
+          ok: false,
+          error,
+          message: outcome.message ?? "快递查询失败",
+          ...(error === "need_phone" ? { needsPhoneTail: true } : {}),
+          ...(outcome.record ? { parcel: tracking.toView(outcome.record) } : {}),
+        });
+      }
+      return {
+        ok: true,
+        created: outcome.created === true,
+        provider: tracking.providerName,
+        parcel: tracking.toView(outcome.record),
+      };
     },
   );
 

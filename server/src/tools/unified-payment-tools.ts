@@ -102,7 +102,7 @@ export function registerUnifiedPaymentTools(
   registry.register(
     "payment.pay",
     async (input, context) => {
-      const actorId = resolveActorId({ userId: context.userId, sessionId: context.sessionId });
+      const actorId = resolveActorId(context);
       const channelRaw = str(input.channel) || "auto";
       const channel = channelRaw === "auto" ? "auto" : (channelRaw as PaymentChannelId);
       if (channel !== "auto" && !CHANNELS.includes(channel)) {
@@ -158,7 +158,7 @@ export function registerUnifiedPaymentTools(
   registry.register(
     "payment.pay_confirm",
     async (input, context) => {
-      const actorId = resolveActorId({ userId: context.userId, sessionId: context.sessionId });
+      const actorId = resolveActorId(context);
       const intentId = str(input.intentId);
       const confirmToken = str(input.confirmToken);
       if (!intentId) throw new Error("缺少支付意图 ID（intentId）");
@@ -179,7 +179,7 @@ export function registerUnifiedPaymentTools(
   registry.register(
     "payment.pay_resume",
     async (input, context) => {
-      const actorId = resolveActorId({ userId: context.userId, sessionId: context.sessionId });
+      const actorId = resolveActorId(context);
       const intentId = str(input.intentId);
       if (!intentId) throw new Error("缺少支付意图 ID（intentId）");
       const result = await payment.resumeIntent(intentId, actorId);
@@ -198,7 +198,7 @@ export function registerUnifiedPaymentTools(
   registry.register(
     "payment.pay_status",
     async (input, context) => {
-      const actorId = resolveActorId({ userId: context.userId, sessionId: context.sessionId });
+      const actorId = resolveActorId(context);
       const intentId = str(input.intentId);
       if (!intentId) throw new Error("缺少支付意图 ID（intentId）");
       const sync = input.sync !== false;
@@ -217,7 +217,7 @@ export function registerUnifiedPaymentTools(
   registry.register(
     "payment.refund",
     async (input, context) => {
-      const actorId = resolveActorId({ userId: context.userId, sessionId: context.sessionId });
+      const actorId = resolveActorId(context);
       const intentId = str(input.intentId);
       if (!intentId) throw new Error("缺少支付意图 ID（intentId）");
       const result = await payment.refundIntent({
@@ -249,7 +249,7 @@ export function registerUnifiedPaymentTools(
   registry.register(
     "payment.authorization_status",
     async (_input, context) => {
-      const actorId = resolveActorId({ userId: context.userId, sessionId: context.sessionId });
+      const actorId = resolveActorId(context);
       const channels = payment.listChannels();
       const authorizations = payment.listAuthorizations(actorId);
       const defaults = defaultLimits();
@@ -279,7 +279,7 @@ export function registerUnifiedPaymentTools(
   registry.register(
     "payment.revoke_authorization",
     async (input, context) => {
-      const actorId = resolveActorId({ userId: context.userId, sessionId: context.sessionId });
+      const actorId = resolveActorId(context);
       const id = str(input.authorizationId);
       if (!id) throw new Error("缺少授权 ID（authorizationId）");
       const ok = payment.revokeAuthorization(id, actorId);
@@ -302,7 +302,7 @@ export function registerUnifiedPaymentTools(
   registry.register(
     "payment.receipt",
     async (input, context) => {
-      const actorId = resolveActorId({ userId: context.userId, sessionId: context.sessionId });
+      const actorId = resolveActorId(context);
       const limit = num(input.limit) ?? 20;
       const intents = payment.listIntents(actorId, Math.floor(limit));
       const paid = intents.filter((i) => i.status === "paid" || i.status === "refunded");
@@ -336,7 +336,7 @@ export function registerUnifiedPaymentTools(
   registry.register(
     "payment.authorization_link",
     async (input, context) => {
-      const actorId = resolveActorId({ userId: context.userId, sessionId: context.sessionId });
+      const actorId = resolveActorId(context);
       const channel = (str(input.channel) || "alipay_sandbox") as PaymentChannelId;
       if (!CHANNELS.includes(channel)) throw new Error(`不支持的渠道：${channel}`);
       const url = authorizationPageUrl({

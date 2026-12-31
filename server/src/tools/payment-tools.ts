@@ -16,7 +16,7 @@ export function registerPaymentTools(
   const config = getPaymentConfig();
 
   registry.register("payment.create_order", async (input, context) => {
-    const actorId = resolveActorId({ userId: context.userId, sessionId: context.sessionId });
+    const actorId = resolveActorId(context);
 
     const provider = String(input.provider ?? "").trim().toLowerCase();
     if (!PROVIDERS.includes(provider as typeof PROVIDERS[number])) {
@@ -115,7 +115,7 @@ export function registerPaymentTools(
   });
 
   registry.register("payment.query_order", async (input, context) => {
-    const actorId = resolveActorId({ userId: context.userId, sessionId: context.sessionId });
+    const actorId = resolveActorId(context);
 
     const outTradeNo = String(input.outTradeNo ?? "").trim();
     if (!outTradeNo) {
@@ -149,7 +149,7 @@ export function registerPaymentTools(
   });
 
   registry.register("payment.list_methods", async (_input, context) => {
-    const actorId = resolveActorId({ userId: context.userId, sessionId: context.sessionId });
+    const actorId = resolveActorId(context);
 
     const methods = [
       {

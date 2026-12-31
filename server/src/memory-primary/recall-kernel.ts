@@ -1,7 +1,7 @@
 /**
  * 统一记忆召回内核（MemoryRecallKernel）—— 长期记忆召回的**唯一入口**。
  *
- * 所有需要长期记忆的路径（prompt 预取 prefetchProfileContext、brain.recall 工具、
+ * 所有需要长期记忆的路径（prompt 预取 unifiedRecall、brain.recall 工具、
  * profile.query 画像工具、记忆中心/画像面板、专家工具）都调用这里，scene 只影响
  * 条数预算与严格程度，不改变「查什么、信不信」的规则。
  *
@@ -31,6 +31,18 @@ export interface MemoryRecallRequest {
   limit?: number;
   includeEpisodes?: boolean;
   asOf?: string;
+  /**
+   * 快速路径（2026-12-31 统一召回自动注入用）：跳过 LLM 查询改写与 LLM 精排，
+   * 仅用本地 BM25+向量相似度与绝对阈值门控（毫秒级、零额外 LLM 调用）。
+   */
+  fast?: boolean;
+  /**
+   * 字面谓词/值锚定的判定基准（2026-12-31）：上层概念扩展会把同义词拼进 query
+   * （「我叫什么名字」+「姓名/大名」）。字段级直击（0.78）只能来自**用户原词**
+   * 逐字含谓词——扩展词命中属于低置信同义匹配，由上层统一按 0.56~0.86 评分，
+   * 不在本层享受字段级直击。缺省回落 query（向上兼容）。
+   */
+  anchorQuery?: string;
 }
 
 export interface RecallPlan {
@@ -308,7 +320,7 @@ export class MemoryRecallKernel {
     const secondCos = usable[1]?.signals?.vectorCos ?? 0;
     const lowConfidence = usable.length > 0 && (topCos < 0.72 || (topCos - secondCos < 0.03 && topCos < 0.85));
     // 2026-12-27 按需召回：重链路只留给显式工具/画像查询；prompt 场景不再由主对话每轮预取。
-    if (lowConfidence && Date.now() - t0 < 800) {
+    if (!req.fast && lowConfidence && Date.now() - t0 < 800) {
       try {
         const variants = await rewriteMemoryQuery(query, { actorId, timeoutMs: 1200 });
         if (variants.length > 0) {
@@ -363,7 +375,7 @@ export class MemoryRecallKernel {
       quotes: string[];
       pathQuotes: string[];
     }> = [];
-    try {
+    if (!req.fast) try {
       const paths = this.primary.queryGraph(actorId, query, { maxHops: 4, asOf, limit: 2 });
       for (const p of paths) {
         const first = p.facts[0];
@@ -392,7 +404,7 @@ export class MemoryRecallKernel {
       ...graphEntries.map((g) => g.text),
     ];
     let scored: Array<{ index: number; relevance: number }> | null = null;
-    if (pool.length > 0) {
+    if (pool.length > 0 && !req.fast) {
       scored = await agentRerankCandidates(query, texts, { actorId, timeoutMs: 5000 });
     }
     const relevanceByIdx = new Map<number, number>();
@@ -400,12 +412,23 @@ export class MemoryRecallKernel {
       for (const s of scored) relevanceByIdx.set(s.index, s.relevance);
     } else {
       // 精排不可用兜底：按向量余弦 / BM25 通道排名给绝对相关度；时间点问句候选集已由 asOf 区间约束。
+      // 2026-12-31 补 predicate 锚定：问句逐字含事实字段名（「生日」问「生日：6月18」）→ 字段级直击。
+      // 锚定基准 = anchorQuery（用户原词，见 MemoryRecallRequest 注释）——概念扩展词不参与，
+      // 否则「我叫什么名字」扩展出「称呼」会把称呼事实也锚成 0.78（实测）。
+      // 注意：词面重叠率在这里不可用——概念扩展同义词（居住↔住在）恰好是零词面重叠的真命中，
+      // 噪声压制统一由上层 unified-recall 的 scoreRawHit（有扩展词信息）裁决。
+      const anchorQuery = (req.anchorQuery ?? query).trim();
       if (pool.length > 0 && asOf) relevanceByIdx.set(0, 0.8);
       else {
         for (let i = 0; i < pool.length; i++) {
           const c = pool[i]!;
           const cos = c.signals?.vectorCos ?? 0;
           const bm25Rank = c.signals?.bm25Rank;
+          const predicate = (c.fact?.predicate ?? "").trim();
+          if (predicate && predicate.length <= 6 && anchorQuery.includes(predicate)) {
+            relevanceByIdx.set(i, 0.78);
+            continue;
+          }
           if (cos >= 0.45) relevanceByIdx.set(i, Math.min(0.95, 0.6 + cos * 0.35));
           else if (bm25Rank != null && bm25Rank <= 5) relevanceByIdx.set(i, 0.72);
           else if (cos >= 0.35 && bm25Rank != null) relevanceByIdx.set(i, 0.62);

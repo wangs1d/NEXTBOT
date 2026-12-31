@@ -25,10 +25,11 @@
  */
 import { createHash } from "node:crypto";
 
-import { canonicalSlotForPredicate, isSensitiveSlot } from "../memory-primary/profile-slots.js";
+import { canonicalSlotForPredicate, isSensitiveSlot, profileTagForPredicate } from "../memory-primary/profile-slots.js";
 import type { MemoryPrimaryService } from "../memory-primary/service.js";
 import type { MemoryFact } from "../memory-primary/types.js";
 import { semanticFingerprint } from "../services/memory-record-utils.js";
+import { sensitiveMemoryAllowed } from "./memory-needs.js";
 
 export const RESIDENT_PROFILE_HEADER = "【常驻画像】";
 const RESIDENT_PROFILE_NOTE =
@@ -54,12 +55,20 @@ export const RESIDENT_ON_DEMAND_SLOTS: ReadonlySet<string> = new Set([
   "考驾照",
 ]);
 
-/** 常驻摘要分组（顺序即渲染顺序；组内按槽位/内容排序）。 */
+/**
+ * 常驻摘要分组（顺序即渲染顺序；组内按槽位/内容排序）。
+ * 2026-12-31 夜瘦身：常驻画像只保留「必须每轮知道」的少量身份/偏好，
+ * 详细事实仍完整留在主库，由统一召回（隐式/显式/工具）按需取回。
+ * perSlotSlim 为默认配额，perSlotLegacy 仅在 RESIDENT_PROFILE_SLIM=0 回滚时使用。
+ */
 export type ResidentSummarySection = {
   key: string;
   label: string;
   slots: readonly string[];
+  /** 瘦身默认每槽位上限 */
   perSlot: number;
+  /** 回滚（RESIDENT_PROFILE_SLIM=0）时的旧上限 */
+  perSlotLegacy?: number;
   /** pairs: 「谓词：值」；values: 只列值（同组同谓词，组标题即语义） */
   style: "pairs" | "values";
 };
@@ -73,38 +82,54 @@ export const RESIDENT_SUMMARY_SECTIONS: readonly ResidentSummarySection[] = [
     perSlot: 1,
     style: "pairs",
   },
-  { key: "comm", label: "沟通偏好", slots: ["沟通偏好"], perSlot: 6, style: "values" },
+  { key: "comm", label: "沟通偏好", slots: ["沟通偏好"], perSlot: 4, perSlotLegacy: 6, style: "values" },
   {
     key: "relations",
     label: "关系",
     slots: ["配偶", "子女", "父母", "家人", "哥哥", "姐姐", "弟弟", "妹妹", "宠物"],
-    perSlot: 2,
+    perSlot: 1,
+    perSlotLegacy: 2,
     style: "pairs",
   },
-  { key: "hobbies", label: "爱好", slots: ["爱好", "兴趣"], perSlot: 8, style: "values" },
+  { key: "hobbies", label: "爱好", slots: ["爱好", "兴趣"], perSlot: 4, perSlotLegacy: 8, style: "values" },
   {
     key: "life",
     label: "作息与生活",
     slots: ["作息", "消费", "饮食偏好", "计划"],
-    perSlot: 3,
+    perSlot: 2,
+    perSlotLegacy: 3,
     style: "pairs",
   },
-  { key: "notes", label: "其他备注", slots: ["备注"], perSlot: 8, style: "values" },
+  { key: "notes", label: "其他备注", slots: ["备注"], perSlot: 3, perSlotLegacy: 8, style: "values" },
 ];
 
-/** 兼容旧导出：常驻摘要覆盖的规范化槽位清单（不含称呼与理解）。 */
+/** 兼容旧导出：常驻摘要覆盖的规范化槽位清单（不含称呼与理解；按瘦身默认配额展开）。 */
 export const RESIDENT_CORE_SLOTS: ReadonlyArray<{ slot: string; max: number }> = RESIDENT_SUMMARY_SECTIONS.flatMap(
   (section) => section.slots.map((slot) => ({ slot, max: section.perSlot })),
 );
 export const RESIDENT_UNDERSTANDING_MAX = 3;
 
-/** 摘要正文预算（字符数，默认 1200；只约束正文行，不含头与说明）。 */
-export const RESIDENT_SUMMARY_DEFAULT_MAX_CHARS = 1200;
+/**
+ * 常驻摘要瘦身开关（默认开启；RESIDENT_PROFILE_SLIM=0/off/false 回滚旧配额与旧预算）。
+ * 瘦身：正文预算 1200 → 700 字，沟通偏好/关系/爱好/生活/备注每槽位配额收窄；
+ * 被收窄掉的细节不离库，仍由统一召回按需带回。
+ */
+export function residentProfileSlimEnabled(): boolean {
+  const raw = process.env.RESIDENT_PROFILE_SLIM?.trim().toLowerCase();
+  return !(raw === "0" || raw === "off" || raw === "false");
+}
+
+/** 摘要正文预算（字符数）：瘦身默认 700，回滚 1200；只约束正文行，不含头与说明。 */
+export const RESIDENT_SUMMARY_DEFAULT_MAX_CHARS = 700;
+export const RESIDENT_SUMMARY_LEGACY_MAX_CHARS = 1200;
 export function residentSummaryMaxChars(): number {
+  const fallback = residentProfileSlimEnabled()
+    ? RESIDENT_SUMMARY_DEFAULT_MAX_CHARS
+    : RESIDENT_SUMMARY_LEGACY_MAX_CHARS;
   const raw = process.env.RESIDENT_PROFILE_SUMMARY_MAX_CHARS?.trim();
-  if (!raw) return RESIDENT_SUMMARY_DEFAULT_MAX_CHARS;
+  if (!raw) return fallback;
   const parsed = Number(raw);
-  if (!Number.isFinite(parsed)) return RESIDENT_SUMMARY_DEFAULT_MAX_CHARS;
+  if (!Number.isFinite(parsed)) return fallback;
   return Math.max(120, Math.min(4000, Math.floor(parsed)));
 }
 
@@ -138,6 +163,24 @@ function understandingTopicOf(fact: MemoryFact): string {
     : fact.predicate.replace(/^理解[·:：]?/, "") || "印象";
 }
 
+/**
+ * 可常驻的「了解」（2026-12-31）：理解档案在源头收紧了——只收结合真实对话语境
+ * 判断为长期成立的偏好/风格/更正。这里只把 preference/correction 两类（不带字面复述、
+ * 不与 facts 槽位重复）放进常驻画像的「了解」行，最多 3 条、每条 ≤60 字；
+ * 旧的/低质的 understanding 仍不进常驻图像，只在主库可溯源。
+ */
+function residentUnderstandingLine(fact: MemoryFact): string {
+  const meta = (fact.metadata ?? {}) as Record<string, unknown>;
+  const kind = typeof meta.understandingKind === "string" ? meta.understandingKind : "";
+  if (kind !== "preference" && kind !== "correction") return "";
+  const raw = (fact.value ?? "")
+    .replace(/（原话[:：][\s\S]*?）\s*$/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (raw.length < 4) return "";
+  return raw.length > 60 ? `${raw.slice(0, 60)}…` : raw;
+}
+
 function byContent(a: MemoryFact, b: MemoryFact): number {
   return `${a.predicate}\u0000${a.value}`.localeCompare(`${b.predicate}\u0000${b.value}`);
 }
@@ -146,11 +189,19 @@ function revisionOf(block: string): string {
   return createHash("sha256").update(block).digest("hex").slice(0, 12);
 }
 
-/** 敏感类不进常驻摘要：仍完整保存在主库，用户主动问起时走 brain.recall。 */
+/** 敏感类不进常驻摘要：仍完整保存在主库，用户主动问起时走 brain.recall。
+ *  2026-12-31 对齐 profile-introspection 的双保险：过敏/薪资/配偶等敏感词表字段
+ *  的 tag 可能落在 aversion/preference/relations 而漏过 isSensitiveSlot（不变量测试
+ *  I1 实测「过敏：花生」进块），常驻无查询语境，敏感词表字段一律不给开白。 */
 function isSensitiveFact(fact: MemoryFact, slot: string): boolean {
   if (isSensitiveSlot(slot)) return true;
   const category = String(fact.category ?? "").toLowerCase();
-  return category === "health" || category === "finance";
+  if (category === "health" || category === "finance") return true;
+  return !sensitiveMemoryAllowed(
+    profileTagForPredicate(fact.predicate),
+    `${fact.predicate} ${fact.value}`,
+    "",
+  );
 }
 
 function isEligibleResidentFact(fact: MemoryFact, suppressed: ReadonlySet<string>): boolean {
@@ -180,10 +231,13 @@ export function buildResidentCoreProfile(
   const maxChars = Math.max(120, opts.maxChars ?? residentSummaryMaxChars());
 
   const bySlot = new Map<string, MemoryFact[]>();
-  const understandings: MemoryFact[] = [];
+  const understandingPool: Array<{ fact: MemoryFact; text: string }> = [];
   for (const fact of eligible) {
+    // 2026-12-31：理解档案只在源头收「长期偏好/风格/更正」，其中 dirty 的旧推测不进常驻画像；
+    // 干净的 preference/correction 收进「了解」行（最多 3 条），其余只留在主库可溯源。
     if (isResidentUnderstandingFact(fact)) {
-      understandings.push(fact);
+      const line = residentUnderstandingLine(fact);
+      if (line) understandingPool.push({ fact, text: line });
       continue;
     }
     const slot = canonicalSlotForPredicate(fact.predicate);
@@ -225,8 +279,9 @@ export function buildResidentCoreProfile(
 
   for (const section of RESIDENT_SUMMARY_SECTIONS) {
     const facts: MemoryFact[] = [];
+    const perSlot = residentProfileSlimEnabled() ? section.perSlot : (section.perSlotLegacy ?? section.perSlot);
     for (const slot of section.slots) {
-      const slotFacts = takeSlot(slot, section.perSlot);
+      const slotFacts = takeSlot(slot, perSlot);
       facts.push(...slotFacts);
     }
     if (facts.length === 0) continue;
@@ -238,6 +293,17 @@ export function buildResidentCoreProfile(
     drafts.push({ text: `- ${section.label}：${parts.join("；")}`, facts });
   }
 
+  // 「了解」行：源头收干净的长期偏好/风格/更正（preference/correction），
+  // 让每轮 prompt 里的「了解」像熟人一样自然，而不是把单句推测堆进来。
+  if (understandingPool.length > 0) {
+    const picked = understandingPool
+      .slice()
+      .sort((a, b) => `${a.text}\u0000${a.fact.id}`.localeCompare(`${b.text}\u0000${b.fact.id}`))
+      .slice(0, RESIDENT_UNDERSTANDING_MAX);
+    for (const item of picked) pickedIds.add(item.fact.id);
+    drafts.push({ text: `- 了解：${picked.map((item) => item.text).join("；")}`, facts: picked.map((item) => item.fact) });
+  }
+
   // 兜底：未列入分组的稳定事实（例如未来新增的抽象谓词）进「其他备注」，不静默丢失；
   // 避免把旧抽取留下的整句自由谓词带进来：只收短谓词（<=8 字）。
   const groupedSlots = new Set<string>(["称呼", ...RESIDENT_SUMMARY_SECTIONS.flatMap((s) => s.slots)]);
@@ -247,30 +313,15 @@ export function buildResidentCoreProfile(
     if (slot.length > 8 || /[，,。.;；!?！？\n\r]/.test(slot)) continue;
     rest.push(...list);
   }
-  const restFacts = take(rest.slice().sort(byContent).slice(0, 6));
+  const restFacts = take(rest.slice().sort(byContent).slice(0, residentProfileSlimEnabled() ? 3 : 6));
   if (restFacts.length > 0) {
     for (const f of restFacts) pickedIds.add(f.id);
     drafts.push({ text: `- 其他备注：${restFacts.map((f) => f.value).join("；")}`, facts: restFacts });
   }
 
-  // 我的理解（少量，按内容排序取前 N，不依赖 updatedAt）
-  const pickedUnderstandings = understandings
-    .slice()
-    .sort((a, b) =>
-      `${understandingTopicOf(a)}\u0000${a.value}`.localeCompare(`${understandingTopicOf(b)}\u0000${b.value}`),
-    )
-    .slice(0, RESIDENT_UNDERSTANDING_MAX);
-  for (const fact of pickedUnderstandings) {
-    pickedIds.add(fact.id);
-    drafts.push({
-      text: `- 关于他的「${understandingTopicOf(fact)}」（我的理解，未必准）：${fact.value}`,
-      facts: [fact],
-    });
-  }
-
   if (drafts.length === 0) return EMPTY_RESIDENT_PROFILE;
 
-  // 预算内稳定截断：按分组优先级（称呼→基本信息→沟通偏好→关系→爱好→生活→备注→理解）保留整行，不切半句。
+  // 预算内稳定截断：按分组优先级（称呼→基本信息→沟通偏好→关系→爱好→生活→备注）保留整行，不切半句。
   const kept: LineDraft[] = [];
   let used = 0;
   for (const draft of drafts) {

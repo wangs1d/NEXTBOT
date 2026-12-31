@@ -404,8 +404,11 @@ export function buildCapabilityModules(deps: CapabilityModuleDeps): CapabilityMo
     // 未装配时 handler 如实返回未装配错误
     buildGoalPlanningModule(deps),
     // 会话级任务计划（2026-10-19）：plan.* 四工具（scope=session/goal 统一入口），
-    // store 走进程级单例；goalPlanner 晚绑定，未装配时 scope=goal 如实报错
-    buildTaskPlanModule({ goalPlanner: deps.goalPlanner ?? null }),
+    // store 走进程级单例；goalPlanner 晚绑定——必须透传 deps 对象引用（handler
+    // 调用时才读 deps.goalPlanner），不能 { goalPlanner: deps.goalPlanner ?? null }
+    // 字段快照：capabilityModuleDeps.goalPlanner 在模块注册之后才赋值（create-app-services），
+    // 快照会把 null 焊死，plan_write 的 goal 分支永远"未装配"（2026-12-31 实测发现的真 bug）。
+    buildTaskPlanModule(deps),
     // 记忆治理（定向遗忘 + 行为审计）：依赖全部可选，handler 逐项降级
     buildMemoryGovernanceModule(deps),
   ];

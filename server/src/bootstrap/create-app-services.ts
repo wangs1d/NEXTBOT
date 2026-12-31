@@ -1,4 +1,5 @@
 import { getDataDir } from "../config/data-dir.js";
+import { admitUnderstandingWrite } from "../memory-primary/memory-boards.js";
 import cors from "@fastify/cors";
 import multipart from "@fastify/multipart";
 import websocket from "@fastify/websocket";
@@ -24,7 +25,6 @@ import {
   type TaskCompletionPushPort,
 } from "../services/task-completion-push.js";
 import { getChatThreadStore } from "../external-model/chat-thread-store.js";
-import { createLlmRollingRecapSummarizer } from "../services/conversation-rolling-summarizer.js";
 import { registerHttpRoutes } from "../routes/http/index.js";
 
 import { AgentAccountService } from "../services/agent-account-service.js";
@@ -516,6 +516,7 @@ import { WorldBoard, bridgeSensorKernelToBoard } from "../proactivity/world-boar
 import { deriveOrderSignal } from "../proactivity/shopping-signal.js";
 import { registerOrderStatusTools } from "../tools/shopping-tools.js";
 import { registerBillParcelTools } from "../tools/bill-parcel-tools.js";
+import { registerParcelTrackingTools } from "../tools/parcel-tracking-tools.js";
 import { TurnAsideQueue } from "../proactivity/turn-aside-queue.js";
 import { formatCurrentStatePrompt } from "../agent/current-state-prompt.js";
 import { resolveAutoMailAccounts } from "../proactivity/auto-mail-account.js";
@@ -738,9 +739,6 @@ export async function createAppServices(
   // 在首次使用其结果之前统一等待，避免各文件 IO 串行累加启动耗时。
   const bootLoads: Promise<unknown>[] = [];
   bootLoads.push(getChatThreadPersistence().load());
-  // 滚动摘要增强器：trim 丢弃历史消息时，LLM 增量生成高质量 recap（模拟人类记忆，保留原意）。
-  // 未配置任何 provider 密钥时返回 null（仅保留已有 recap 行，不影响对话主链路）。
-  getChatThreadStore().setRecapSummarizer(createLlmRollingRecapSummarizer());
   const scheduleTaskService = new ScheduleTaskService();
   // 用户作息偏好（分级提醒的冷启动习惯源）：顶层初始化，与 brain 开关解耦——
   // 设置接口 / 对话自述捕获在任何形态下都可用；habit provider 在 brain 块内装配。
@@ -851,7 +849,7 @@ export async function createAppServices(
     },
   });
   // ─── 快递追踪（2026-12-13）───
-  // 数据源：快递100（有 key）或 fixture（离线演示）；PARCEL_TRACKING_DISABLED=1 整体关闭。
+  // 数据源：快递100 官方 poll（有 key）或网页公开接口（免 key，默认）；fixture 仅显式开启；PARCEL_TRACKING_DISABLED=1 整体关闭。
   // 存储按用户分文件（data/parcel-tracking/<actorId>.json）。
   // 晚绑定 ref 已在文件上方声明：账单/快递汇报器与本服务构造顺序不同，调用时才取。
   const parcelTrackingProvider = resolveParcelTrackingProviderFromEnv();
@@ -2213,6 +2211,15 @@ export async function createAppServices(
     // 矛盾由注入层的理解权威块 + 演变历史消解。
     for (const understanding of event.understandings ?? []) {
       try {
+        // 理解板块写入准入（2026-12-31）：自动通道只落 durable kind 且高置信的理解；
+        // 玩笑/粉丝/比喻/临时情绪不写入理解档案（它们已留在情景/对话引用里）。
+        const undSourceRef = event.record?.sourceRef ?? event.sourceId;
+        const undAdmission = admitUnderstandingWrite({
+          kind: understanding.kind,
+          confidence: typeof understanding.confidence === "number" ? understanding.confidence : null,
+          sourceRef: undSourceRef,
+        });
+        if (!undAdmission.admit) continue;
         const result = userUnderstandingStore?.applyUnderstanding({
           actorId: event.actorId,
           topic: understanding.topic,
@@ -6379,6 +6386,13 @@ export async function createAppServices(
   // bill_parcel.list / bill_parcel.summary：账单与快递汇总查询（2026-11-13）。
   // 查询面是台账（邮件+短信两条链路汇入的识别结果），不现打外部接口。
   registerBillParcelTools(toolRegistry, { ledger: billParcelLedger });
+  // parcel.track：用户给快递单号 → Agent 查一次并登记进 ParcelTrackingService
+  // （与动态页「快递/物流」页、后台传感器同一份存储）；wake 立刻唤醒
+  // parcel_tracking 传感器纳入定时监测（事件驱动扫描 + 状态变化主动推送）。
+  registerParcelTrackingTools(toolRegistry, {
+    tracking: parcelTrackingService,
+    wake: () => sensorKernel.wake("parcel_tracking"),
+  });
   console.log(
     `[Bootstrap] 跨源统一采集库 ${sourceStore.enabled() ? "已启用" : "已关闭（SENSOR_SOURCE_STORE=0）"}；` +
       `外部信源收编 mail=${!sensorFabricDisabled("MAIL")} ics=${!sensorFabricDisabled("ICS")} finance=${!sensorFabricDisabled("FINANCE")} subscription=${!sensorFabricDisabled("SUBSCRIPTION")}`,

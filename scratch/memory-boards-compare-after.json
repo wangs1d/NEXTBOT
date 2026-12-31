@@ -1,0 +1,702 @@
+{
+  "generatedAt": "2026-12-31T11:59:28.203Z",
+  "extractorRevision": "unified-2026-12-20",
+  "db": "E:\\ws-project\\NextBot\\scratch\\prod-db-20261231-after\\memory-primary.db",
+  "boards": {
+    "factsByStatus": {
+      "active": 34,
+      "archived": 64,
+      "forgotten": 1,
+      "superseded": 5
+    },
+    "factsByBoard": {
+      "profile": 51,
+      "legacy-freeform": 45,
+      "insight": 8
+    },
+    "activeFactsByBoard": {
+      "profile": 34
+    },
+    "insightKinds": {
+      "literal": 4,
+      "joke": 3,
+      "other": 1
+    },
+    "episodes": {
+      "total": 46,
+      "active": 46
+    },
+    "relations": 15,
+    "commitments": 1
+  },
+  "legacyFreeform": {
+    "count": 45,
+    "rows": [
+      {
+        "predicate": "用户关注并想比价iPho",
+        "value": "用户关注并想比价 iPhone 18 Pro",
+        "source": "legacy:structured_facts:sft_mwp614xg_2",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户关注GTA6知道其主",
+        "value": "用户关注 GTA6，知道其主机端 11 月 20 日可玩",
+        "source": "legacy:structured_facts:sft_mwp614xv_3",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户关注全球资产下跌与金",
+        "value": "用户关注全球资产下跌与金融危机话题",
+        "source": "legacy:structured_facts:sft_mwp614y7_4",
+        "status": "archived"
+      },
+      {
+        "predicate": "用语音交互",
+        "value": "用户喜欢用语音交互，偏好助手用语音回复",
+        "source": "legacy:structured_facts:sft_mwp614yj_5",
+        "status": "archived"
+      },
+      {
+        "predicate": "让助手用语音条回复和对话",
+        "value": "用户喜欢让助手用语音条回复和对话",
+        "source": "legacy:structured_facts:sft_mwqlgm6c_1",
+        "status": "archived"
+      },
+      {
+        "predicate": "周杰伦的歌曲",
+        "value": "用户喜欢周杰伦的歌曲，尤其是《等你下课》",
+        "source": "legacy:structured_facts:sft_mwqlgm75_2",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户有一个哥哥",
+        "value": "用户有一个哥哥",
+        "source": "legacy:structured_facts:sft_mwqlgm7m_3",
+        "status": "archived"
+      },
+      {
+        "predicate": "玩GTA系列游戏",
+        "value": "用户喜欢玩GTA系列游戏，期待GTA6",
+        "source": "legacy:structured_facts:sft_mwqlgm88_4",
+        "status": "archived"
+      },
+      {
+        "predicate": "助手乱回复答非所问",
+        "value": "用户讨厌助手乱回复、答非所问",
+        "source": "legacy:structured_facts:sft_mwqlgm8o_5",
+        "status": "archived"
+      },
+      {
+        "predicate": "奈斯特这一中文名",
+        "value": "用户喜欢「奈斯特」这一中文名，并偏好带谐音的中文命名方案",
+        "source": "legacy:structured_facts:sft_mws0x1r2_2",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户每天早上11点左右要",
+        "value": "用户每天早上11点左右要去游泳",
+        "source": "legacy:structured_facts:sft_mws0x1ri_3",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户计划下周一出发旅行至",
+        "value": "用户计划下周一出发旅行至周日，预算约1万元，偏好轻松行程",
+        "source": "legacy:structured_facts:sft_mxj6ag5w_1",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户从新沂出发独自一人出",
+        "value": "用户从新沂出发，独自一人出行",
+        "source": "legacy:structured_facts:sft_mxj6ag6u_2",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户有qoder会员首月",
+        "value": "用户有 qoder 会员，首月 9.9 美元",
+        "source": "legacy:structured_facts:sft_mxngm65h_1",
+        "status": "archived"
+      },
+      {
+        "predicate": "让助手用语音回复发语音",
+        "value": "用户喜欢让助手用语音回复、发语音消息来交流",
+        "source": "legacy:structured_facts:sft_mxqbh4bb_1",
+        "status": "archived"
+      },
+      {
+        "predicate": "助手处理其圈选的文字时",
+        "value": "用户偏好助手处理其圈选的文字时，先用一句话说明会把它变成什么（日程/待办/账单/收藏/记住一件事），然后直接执行、不要反问",
+        "source": "legacy:structured_facts:sft_mxqbh4c2_2",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户关注黄仁勋的消息",
+        "value": "用户关注黄仁勋的消息",
+        "source": "legacy:structured_facts:sft_mwp61few_6",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户去过加州海边和拉斯维",
+        "value": "用户去过加州海边和拉斯维加斯酒店",
+        "source": "legacy:structured_facts:sft_mwp61ff1_7",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户常去街心花园",
+        "value": "用户常去街心花园",
+        "source": "legacy:structured_facts:sft_mwp61ff4_8",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户感冒了",
+        "value": "用户感冒了",
+        "source": "legacy:structured_facts:sft_mwp61ff8_9",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户可能在南宁活动提及南",
+        "value": "用户可能在南宁活动（提及南宁站、北海站）",
+        "source": "legacy:structured_facts:sft_mwp61ffa_a",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户考某件事已考了一年多",
+        "value": "用户考某件事已考了一年多",
+        "source": "legacy:structured_facts:sft_mwp61ffe_b",
+        "status": "archived"
+      },
+      {
+        "predicate": "被直接顶撞不喜欢助手过",
+        "value": "用户喜欢被直接顶撞、不喜欢助手过度顺从讨好",
+        "source": "legacy:structured_facts:sft_mwp61ffh_c",
+        "status": "archived"
+      },
+      {
+        "predicate": "助手不撒谎说实话",
+        "value": "用户偏好助手不撒谎、说实话",
+        "source": "legacy:structured_facts:sft_mwp61ffl_d",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户计划去北海旅游三天下",
+        "value": "用户计划去北海旅游三天，下周二返回",
+        "source": "legacy:structured_facts:sft_mwp61ffp_e",
+        "status": "archived"
+      },
+      {
+        "predicate": "比价iPhone18Pr",
+        "value": "[比价] iPhone 18 Pro → 未取得同规格可比最低价",
+        "source": "legacy:structured_facts:sft_mwp61ffs_f",
+        "status": "archived"
+      },
+      {
+        "predicate": "法拉利Roma",
+        "value": "用户喜欢法拉利Roma，觉得它很帅",
+        "source": "legacy:structured_facts:sft_mwp61ffv_g",
+        "status": "archived"
+      },
+      {
+        "predicate": "助手认真不看脸色地给出",
+        "value": "用户偏好助手认真、不看脸色地给出真实评价",
+        "source": "legacy:structured_facts:sft_mwp61fg0_h",
+        "status": "archived"
+      },
+      {
+        "predicate": "被催促",
+        "value": "用户不喜欢被催促，反感啰嗦和敷衍",
+        "source": "legacy:structured_facts:sft_mwp61fg4_i",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户把刘浩存视为老婆偶像",
+        "value": "用户把刘浩存视为「老婆」（偶像/理想型）",
+        "source": "legacy:structured_facts:sft_mwp61fg7_j",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户今天早上游泳后感冒症",
+        "value": "用户今天早上游泳后感冒，症状为头晕、四肢无力，体温正常",
+        "source": "legacy:structured_facts:sft_mwp61fge_k",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户感冒期间暂停游泳打算",
+        "value": "用户感冒期间暂停游泳，打算过几天再去",
+        "source": "legacy:structured_facts:sft_mwp61fgi_l",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户出行有专车接送",
+        "value": "用户出行有专车接送",
+        "source": "legacy:structured_facts:sft_mwp61fgl_m",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户称刘浩存是自己老婆",
+        "value": "用户称刘浩存是自己老婆",
+        "source": "legacy:structured_facts:sft_mwp61fgp_n",
+        "status": "archived"
+      },
+      {
+        "predicate": "卢昱晓的照片",
+        "value": "用户喜欢卢昱晓的照片",
+        "source": "legacy:structured_facts:sft_mwp61fgs_o",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户二十岁",
+        "value": "用户二十岁",
+        "source": "legacy:structured_facts:sft_mwp61fgw_p",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户所在地区为贵州省黔西",
+        "value": "用户所在地区为贵州省黔西南布依族苗族自治州兴义市",
+        "source": "legacy:structured_facts:sft_mwp61fgx_q",
+        "status": "archived"
+      },
+      {
+        "predicate": "鞠婧祎和刘浩存",
+        "value": "用户喜欢鞠婧祎和刘浩存，称刘浩存为「老婆」",
+        "source": "legacy:structured_facts:sft_mwp61fh0_r",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户有游泳的习惯当天早上",
+        "value": "用户有游泳的习惯，当天早上十点去游泳",
+        "source": "legacy:structured_facts:sft_mwp61fh4_s",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户持有A股股票有股票持",
+        "value": "用户持有A股股票，有股票持仓",
+        "source": "legacy:structured_facts:sft_my36gkjm_1",
+        "status": "superseded"
+      },
+      {
+        "predicate": "并希望有一个机器人陪伴",
+        "value": "用户喜欢并希望有一个机器人陪伴，想把助手装进机器人里陪自己",
+        "source": "legacy:structured_facts:sft_my36gkkc_2",
+        "status": "archived"
+      },
+      {
+        "predicate": "嗯的别重复了",
+        "value": "嗯的 别重复了",
+        "source": "nightly-extract",
+        "status": "archived"
+      },
+      {
+        "predicate": "雪景特别漂亮位于大山里",
+        "value": "用户喜欢雪景特别漂亮、位于大山里的雪景目的地，计划冬季去西北这类地方看雪或堆雪",
+        "source": "nightly-extract",
+        "status": "archived"
+      },
+      {
+        "predicate": "用户关注演员李浩存的动态",
+        "value": "用户关注演员「李浩存」的动态，多次询问他的节目和照片",
+        "source": "nightly-extract",
+        "status": "archived"
+      },
+      {
+        "predicate": "让助手扮演老婆的角色",
+        "value": "用户偏好让助手扮演「老婆」的角色",
+        "source": "nightly-extract",
+        "status": "archived"
+      }
+    ]
+  },
+  "autoWriteAdmission": {
+    "total": 84,
+    "admitted": 35,
+    "rejected": 49,
+    "rejectRate": 0.5833,
+    "rejectReasons": {
+      "non_profile_board_field": 45,
+      "non_durable_kind": 4
+    },
+    "rejectedSamples": [
+      {
+        "board": "profile",
+        "predicate": "用户关注并想比价iPho",
+        "value": "用户关注并想比价 iPhone 18 Pro",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp614xg_2"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户关注GTA6知道其主",
+        "value": "用户关注 GTA6，知道其主机端 11 月 20 日可玩",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp614xv_3"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户关注全球资产下跌与金",
+        "value": "用户关注全球资产下跌与金融危机话题",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp614y7_4"
+      },
+      {
+        "board": "profile",
+        "predicate": "用语音交互",
+        "value": "用户喜欢用语音交互，偏好助手用语音回复",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp614yj_5"
+      },
+      {
+        "board": "profile",
+        "predicate": "让助手用语音条回复和对话",
+        "value": "用户喜欢让助手用语音条回复和对话",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwqlgm6c_1"
+      },
+      {
+        "board": "profile",
+        "predicate": "周杰伦的歌曲",
+        "value": "用户喜欢周杰伦的歌曲，尤其是《等你下课》",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwqlgm75_2"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户有一个哥哥",
+        "value": "用户有一个哥哥",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwqlgm7m_3"
+      },
+      {
+        "board": "profile",
+        "predicate": "玩GTA系列游戏",
+        "value": "用户喜欢玩GTA系列游戏，期待GTA6",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwqlgm88_4"
+      },
+      {
+        "board": "profile",
+        "predicate": "助手乱回复答非所问",
+        "value": "用户讨厌助手乱回复、答非所问",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwqlgm8o_5"
+      },
+      {
+        "board": "profile",
+        "predicate": "奈斯特这一中文名",
+        "value": "用户喜欢「奈斯特」这一中文名，并偏好带谐音的中文命名方案",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mws0x1r2_2"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户每天早上11点左右要",
+        "value": "用户每天早上11点左右要去游泳",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mws0x1ri_3"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户计划下周一出发旅行至",
+        "value": "用户计划下周一出发旅行至周日，预算约1万元，偏好轻松行程",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mxj6ag5w_1"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户从新沂出发独自一人出",
+        "value": "用户从新沂出发，独自一人出行",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mxj6ag6u_2"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户有qoder会员首月",
+        "value": "用户有 qoder 会员，首月 9.9 美元",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mxngm65h_1"
+      },
+      {
+        "board": "profile",
+        "predicate": "让助手用语音回复发语音",
+        "value": "用户喜欢让助手用语音回复、发语音消息来交流",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mxqbh4bb_1"
+      },
+      {
+        "board": "profile",
+        "predicate": "助手处理其圈选的文字时",
+        "value": "用户偏好助手处理其圈选的文字时，先用一句话说明会把它变成什么（日程/待办/账单/收藏/记住一件事），然后直接执行、不要反",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mxqbh4c2_2"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户关注黄仁勋的消息",
+        "value": "用户关注黄仁勋的消息",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61few_6"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户去过加州海边和拉斯维",
+        "value": "用户去过加州海边和拉斯维加斯酒店",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61ff1_7"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户常去街心花园",
+        "value": "用户常去街心花园",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61ff4_8"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户感冒了",
+        "value": "用户感冒了",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61ff8_9"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户可能在南宁活动提及南",
+        "value": "用户可能在南宁活动（提及南宁站、北海站）",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61ffa_a"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户考某件事已考了一年多",
+        "value": "用户考某件事已考了一年多",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61ffe_b"
+      },
+      {
+        "board": "profile",
+        "predicate": "被直接顶撞不喜欢助手过",
+        "value": "用户喜欢被直接顶撞、不喜欢助手过度顺从讨好",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61ffh_c"
+      },
+      {
+        "board": "profile",
+        "predicate": "助手不撒谎说实话",
+        "value": "用户偏好助手不撒谎、说实话",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61ffl_d"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户计划去北海旅游三天下",
+        "value": "用户计划去北海旅游三天，下周二返回",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61ffp_e"
+      },
+      {
+        "board": "profile",
+        "predicate": "比价iPhone18Pr",
+        "value": "[比价] iPhone 18 Pro → 未取得同规格可比最低价",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61ffs_f"
+      },
+      {
+        "board": "profile",
+        "predicate": "法拉利Roma",
+        "value": "用户喜欢法拉利Roma，觉得它很帅",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61ffv_g"
+      },
+      {
+        "board": "profile",
+        "predicate": "助手认真不看脸色地给出",
+        "value": "用户偏好助手认真、不看脸色地给出真实评价",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61fg0_h"
+      },
+      {
+        "board": "profile",
+        "predicate": "被催促",
+        "value": "用户不喜欢被催促，反感啰嗦和敷衍",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61fg4_i"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户把刘浩存视为老婆偶像",
+        "value": "用户把刘浩存视为「老婆」（偶像/理想型）",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61fg7_j"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户今天早上游泳后感冒症",
+        "value": "用户今天早上游泳后感冒，症状为头晕、四肢无力，体温正常",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61fge_k"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户感冒期间暂停游泳打算",
+        "value": "用户感冒期间暂停游泳，打算过几天再去",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61fgi_l"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户出行有专车接送",
+        "value": "用户出行有专车接送",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61fgl_m"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户称刘浩存是自己老婆",
+        "value": "用户称刘浩存是自己老婆",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61fgp_n"
+      },
+      {
+        "board": "profile",
+        "predicate": "卢昱晓的照片",
+        "value": "用户喜欢卢昱晓的照片",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61fgs_o"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户二十岁",
+        "value": "用户二十岁",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61fgw_p"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户所在地区为贵州省黔西",
+        "value": "用户所在地区为贵州省黔西南布依族苗族自治州兴义市",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61fgx_q"
+      },
+      {
+        "board": "profile",
+        "predicate": "鞠婧祎和刘浩存",
+        "value": "用户喜欢鞠婧祎和刘浩存，称刘浩存为「老婆」",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61fh0_r"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户有游泳的习惯当天早上",
+        "value": "用户有游泳的习惯，当天早上十点去游泳",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_mwp61fh4_s"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户持有A股股票有股票持",
+        "value": "用户持有A股股票，有股票持仓",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_my36gkjm_1"
+      },
+      {
+        "board": "profile",
+        "predicate": "并希望有一个机器人陪伴",
+        "value": "用户喜欢并希望有一个机器人陪伴，想把助手装进机器人里陪自己",
+        "reason": "non_profile_board_field",
+        "source": "legacy:structured_facts:sft_my36gkkc_2"
+      },
+      {
+        "board": "profile",
+        "predicate": "嗯的别重复了",
+        "value": "嗯的 别重复了",
+        "reason": "non_profile_board_field",
+        "source": "nightly-extract"
+      },
+      {
+        "board": "profile",
+        "predicate": "雪景特别漂亮位于大山里",
+        "value": "用户喜欢雪景特别漂亮、位于大山里的雪景目的地，计划冬季去西北这类地方看雪或堆雪",
+        "reason": "non_profile_board_field",
+        "source": "nightly-extract"
+      },
+      {
+        "board": "profile",
+        "predicate": "用户关注演员李浩存的动态",
+        "value": "用户关注演员「李浩存」的动态，多次询问他的节目和照片",
+        "reason": "non_profile_board_field",
+        "source": "nightly-extract"
+      },
+      {
+        "board": "insight",
+        "predicate": "理解·生日礼物",
+        "value": "用户半开玩笑地提醒助手记得给自己买生日礼物",
+        "reason": "non_durable_kind",
+        "source": "profile:nightly_batch"
+      },
+      {
+        "board": "insight",
+        "predicate": "理解·技术栈",
+        "value": "技术栈：阿里云",
+        "reason": "non_durable_kind",
+        "source": "profile:nightly_batch"
+      },
+      {
+        "board": "profile",
+        "predicate": "让助手扮演老婆的角色",
+        "value": "用户偏好让助手扮演「老婆」的角色",
+        "reason": "non_profile_board_field",
+        "source": "nightly-extract"
+      },
+      {
+        "board": "insight",
+        "predicate": "理解·老婆",
+        "value": "用户以开玩笑/角色扮演的方式要助手「当我的老婆」，并要助手用语音对他撒娇，并非真实婚姻关系，也不代表稳定偏好，属一时调侃",
+        "reason": "non_durable_kind",
+        "source": "profile:nightly_batch"
+      },
+      {
+        "board": "insight",
+        "predicate": "理解·撒娇",
+        "value": "用户反复要求助手用语音对他撒娇（“撒娇8年”疑为语音识别误差），是角色扮演式的一时要求，不宜上升为长期沟通偏好",
+        "reason": "non_durable_kind",
+        "source": "profile:nightly_batch"
+      }
+    ]
+  },
+  "fixtureReplay": {
+    "cases": 26,
+    "groundedFacts": 20,
+    "factsBlockedByBoard": 0,
+    "groundedUnderstandings": 20,
+    "understandingBlockedByDurableKind": 5,
+    "understandingBlockedByConfidence": 0,
+    "blockedSamples": [
+      {
+        "caseId": "relocation-current",
+        "kind": "understanding:other",
+        "topic": "备注",
+        "reason": "non_durable_kind"
+      },
+      {
+        "caseId": "negative-third-party",
+        "kind": "understanding:other",
+        "topic": "备注",
+        "reason": "non_durable_kind"
+      },
+      {
+        "caseId": "negative-joke-fandom",
+        "kind": "understanding:fandom",
+        "topic": "老婆",
+        "reason": "non_durable_kind"
+      },
+      {
+        "caseId": "negative-joke-fandom",
+        "kind": "understanding:other",
+        "topic": "喜好",
+        "reason": "non_durable_kind"
+      },
+      {
+        "caseId": "understanding-joke",
+        "kind": "understanding:joke",
+        "topic": "自嘲",
+        "reason": "non_durable_kind"
+      }
+    ]
+  }
+}

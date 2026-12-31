@@ -65,9 +65,23 @@ export type MemoryCandidate = {
   sourceEventIds?: string[];
   /** 来源事件发生时刻（ISO） */
   eventTime?: string;
+  /**
+   * 本轮真实对话的助手回应（2026-12-31 根源修复）：只作抽取时的语境（判断是自述、请求、
+   * 玩笑还是扮演），不参与证据 grounding、永不写成用户事实。
+   */
+  dialogueContext?: string;
   /** 整合失败回灌次数（封顶后丢弃，防毒候选无限重跑） */
   attempts?: number;
 };
+
+/** 合并候选携带的助手回应语境（只作语境，不参与证据 grounding）。 */
+function buildDialogueContext(candidates: readonly MemoryCandidate[]): string {
+  const parts = candidates
+    .map((c) => (c.dialogueContext ?? "").trim())
+    .filter((v) => v.length >= 2);
+  if (parts.length === 0) return "";
+  return parts.join("\n").slice(0, 2400);
+}
 
 type DecidedCandidate = {
   candidate: MemoryCandidate;
@@ -409,6 +423,7 @@ export class MemoryConsolidationService {
         const profileContext = isMemoryUnifiedExtractEnabled()
           ? await this.resolveProfileContext(actorId, combined, true, profileCache)
           : undefined;
+        const dialogueContext = buildDialogueContext(sorted);
         const unified = isMemoryUnifiedExtractEnabled()
           ? await extractUnified(combined, {
               client: this.unifiedClient ?? undefined,
@@ -422,6 +437,7 @@ export class MemoryConsolidationService {
                 role: "user" as const,
               })),
               ...(profileContext ? { profileContext } : {}),
+              ...(dialogueContext ? { dialogueContext } : {}),
             })
           : null;
         if (unified) {
@@ -471,6 +487,7 @@ export class MemoryConsolidationService {
         const profileContext = isMemoryUnifiedExtractEnabled()
           ? await this.resolveProfileContext(actorId, candidate.text, true, profileCache)
           : undefined;
+        const dialogueContext = buildDialogueContext([candidate]);
         const unified = isMemoryUnifiedExtractEnabled()
           ? await extractUnified(candidate.text, {
               client: this.unifiedClient ?? undefined,
@@ -478,6 +495,7 @@ export class MemoryConsolidationService {
               sourceRef: candidate.source,
               sourceEventId: candidate.eventId ?? candidate.id,
               ...(profileContext ? { profileContext } : {}),
+              ...(dialogueContext ? { dialogueContext } : {}),
             })
           : null;
         if (unified) {
@@ -543,12 +561,14 @@ export class MemoryConsolidationService {
         const profileContext = isMemoryUnifiedExtractEnabled()
           ? await this.resolveProfileContext(actorId, combined, false, profileCache)
           : undefined;
+        const dialogueContext = buildDialogueContext(sorted);
         const unified = isMemoryUnifiedExtractEnabled()
           ? await extractUnified(combined, {
               client: this.unifiedClient ?? undefined,
               actorId,
               sources: sorted.map((candidate) => ({ id: candidate.eventId ?? candidate.id!, text: candidate.text, sourceRef: candidate.source, observedAt: candidate.createdAt, role: "user" as const })),
               ...(profileContext ? { profileContext } : {}),
+              ...(dialogueContext ? { dialogueContext } : {}),
             })
           : null;
         if (unified) {

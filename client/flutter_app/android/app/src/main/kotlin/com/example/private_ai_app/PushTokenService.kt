@@ -24,10 +24,17 @@ import org.json.JSONObject
 class PushTokenService : HmsMessageService() {
     override fun onNewToken(token: String?) {
         if (token.isNullOrEmpty()) return
+        // 缓存必须带「属于哪个 AGC 应用 + 写入时间」：MobilePushPlugin.getPushToken
+        // 据此判断缓存是否可信，换过 AGC 应用的旧 token 不会再被上报。
+        val appId = MobilePushPlugin.agcAppId(this) ?: ""
         getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_TOKEN, token)
+            .putString(MobilePushPlugin.KEY_TOKEN_APP_ID, appId)
+            .putLong(MobilePushPlugin.KEY_TOKEN_AT, System.currentTimeMillis())
             .apply()
+        // token 轮换即时通知 Dart 重报，不必等下一次 WS 重连
+        MobilePushPlugin.notifyTokenRefreshed(token)
     }
 
     override fun onMessageReceived(message: RemoteMessage?) {

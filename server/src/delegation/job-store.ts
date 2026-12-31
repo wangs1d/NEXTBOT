@@ -1,13 +1,18 @@
 /**
  * 子 Agent 工单记录与存储（JobRecord / JobStore）。
  *
- * 默认内存实现；给出 filePath 时对终态做 JSONL 追加落盘（best-effort，读回时同 jobId 后者覆盖），
- * 后续可无痛替换为 task-plane 的 SQLite 表（接口不变）。
+ * 持久化（2026-12-31 归并，接口不变）：与 task-plane 台账同一套机制——
+ * kernel/json-store 原子写（tmp+rename）。默认纯内存；给出 filePath 时
+ * 1s 防抖全量落盘、构造时读回，落盘目录与 TaskHub 同在 data/task-plane/。
+ * 口径：
+ *   - 终态 + input_required/confirm_required 落盘（审批与断点续跑状态要活过重启）；
+ *   - running/queued 不落盘（专家执行体不随进程存活，重启即死，读回时剔除）。
+ * 原 JSONL 追加实现已删：与全局落盘口径不一致的孤儿格式，且生产从未启用
+ * （bootstrap 未传 filePath，工单此前实际是纯内存）。
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { readJson, writeJson } from "../kernel/json-store.js";
 import type { EnvelopeArtifact, EnvelopeCost, JobStatus, ResultEnvelope, TaskBrief } from "../agents/protocol.js";
-import { isTerminalStatus } from "../agents/protocol.js";
+import { isInterruptedStatus, isTerminalStatus } from "../agents/protocol.js";
 import type { SpecialistStep } from "../agents/specialist.js";
 
 export const JOB_TTL_RUNNING_MS = 2 * 60 * 60_000;
@@ -66,10 +71,14 @@ export class JobStore {
   private readonly jobs = new Map<string, JobRecord>();
   private readonly byDedupe = new Map<string, string>();
   private readonly maxJobs: number;
+  /** 落盘路径（null=纯内存，测试友好默认） */
+  private readonly filePath: string | null;
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly opts: { filePath?: string; maxJobs?: number } = {}) {
     this.maxJobs = opts.maxJobs ?? 2000;
-    if (opts.filePath) this.loadFromDisk(opts.filePath);
+    this.filePath = opts.filePath ?? null;
+    if (this.filePath) this.loadFromDisk(this.filePath);
   }
 
   save(job: JobRecord): JobRecord {
@@ -81,7 +90,7 @@ export class JobStore {
         : job.createdAt + JOB_TTL_RUNNING_MS;
     this.jobs.set(job.jobId, job);
     this.byDedupe.set(job.dedupeKey, job.jobId);
-    if (isTerminalStatus(job.status)) this.persist(job);
+    if (this.filePath) this.schedulePersist();
     if (this.jobs.size > this.maxJobs) this.evictOldest();
     return job;
   }
@@ -132,33 +141,45 @@ export class JobStore {
     }
   }
 
-  private persist(job: JobRecord): void {
-    const filePath = this.opts.filePath;
-    if (!filePath) return;
-    try {
-      mkdirSync(dirname(filePath), { recursive: true });
-      const { uiReceipt: _ui, stepsSnapshot, ...rest } = job;
-      const slimSteps = stepsSnapshot?.map(({ result: _r, ...s }) => s);
-      const diskJob = { ...rest, ...(slimSteps ? { stepsSnapshot: slimSteps } : {}) };
-      appendFileSync(filePath, `${JSON.stringify(diskJob)}\n`, "utf8");
-    } catch {
-      // 落盘失败不影响内存态执行
+  /** 防抖写盘（1s，与 TaskHub 同款）；高频进度更新不逐条碰磁盘 */
+  private schedulePersist(): void {
+    if (!this.filePath || this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      this.flushPersistence();
+    }, 1_000);
+    if (typeof this.persistTimer.unref === "function") this.persistTimer.unref();
+  }
+
+  /** 立即落盘（shutdown/测试用）：只写可恢复口径（终态 + 等确认/等输入），running 不落 */
+  flushPersistence(): void {
+    if (!this.filePath) return;
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
     }
+    const persistable = [...this.jobs.values()].filter(
+      (j) => isTerminalStatus(j.status) || isInterruptedStatus(j.status),
+    );
+    writeJson(this.filePath, { jobs: persistable.map((j) => this.slimForDisk(j)) });
+  }
+
+  /** 剔除不落盘的载荷（UI 回执仅内存缓存；步骤快照结果可能很大） */
+  private slimForDisk(job: JobRecord): JobRecord {
+    const { uiReceipt: _ui, stepsSnapshot, ...rest } = job;
+    const slimSteps = stepsSnapshot?.map(({ result: _r, ...s }) => s);
+    return { ...rest, ...(slimSteps ? { stepsSnapshot: slimSteps } : {}) };
   }
 
   private loadFromDisk(filePath: string): void {
-    if (!existsSync(filePath)) return;
-    try {
-      const lines = readFileSync(filePath, "utf8").split("\n").filter(Boolean);
-      for (const line of lines.slice(-this.maxJobs)) {
-        const job = JSON.parse(line) as JobRecord;
-        if (job?.jobId) {
-          this.jobs.set(job.jobId, job);
-          this.byDedupe.set(job.dedupeKey, job.jobId);
-        }
-      }
-    } catch {
-      // 损坏的历史文件忽略
+    const parsed = readJson<{ jobs?: JobRecord[] }>(filePath, {});
+    const list = Array.isArray(parsed.jobs) ? parsed.jobs.slice(-this.maxJobs) : [];
+    for (const job of list) {
+      if (!job?.jobId) continue;
+      // running/queued 不复活：专家执行体已随上个进程消亡（旧 JSONL 时代的遗留也在此剔除）
+      if (!isTerminalStatus(job.status) && !isInterruptedStatus(job.status)) continue;
+      this.jobs.set(job.jobId, job);
+      this.byDedupe.set(job.dedupeKey, job.jobId);
     }
   }
 }

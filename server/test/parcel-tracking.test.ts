@@ -488,10 +488,14 @@ test("追踪：未配置数据源时一次请求都不发，如实返回未配�
   }
 });
 
-test("数据源选择：auto 无 key 回落 fixture，ADAPTIVE fixture 有状态推进", async () => {
+test("数据源选择：auto 无 key 走免 key 免费链（不再回落 fixture），fixture 需显式开启", async () => {
   const auto = resolveParcelTrackingProvider({ provider: "auto" });
-  assert.equal(auto?.name, "fixture");
+  assert.equal(auto?.name, "cainiao_public");
+  assert.equal(auto?.isConfigured(), true);
   assert.ok(resolveParcelTrackingProvider({ disabled: "1" }) === null);
+  assert.equal(resolveParcelTrackingProvider({ provider: "fixture" })?.name, "fixture");
+  assert.equal(resolveParcelTrackingProvider({ provider: "public" })?.name, "kuaidi100_public");
+  assert.equal(resolveParcelTrackingProvider({ provider: "cainiao" })?.name, "cainiao_public");
   assert.equal(
     resolveParcelTrackingProvider({ provider: "kuaidi100", customer: "c", key: "k" })?.name,
     "kuaidi100",

@@ -18,23 +18,47 @@
     },
     {
       "name": "widget_desc",
-      "value": "数字人 + 现在/下一件 + 倒计时 + 快递账单轮播"
+      "value": "数字人 + 现在/下一件 + 倒计时 + 快递账单提醒"
     },
     {
       "name": "widget_2x2_name",
-      "value": "今日 · 小"
+      "value": "今日 · 下一件"
     },
     {
       "name": "widget_2x2_desc",
-      "value": "数字人 + 正在做的事 / 下一件事 + 倒计时，空闲时说句话"
+      "value": "下一件时间与剩余时长"
+    },
+    {
+      "name": "widget_2x2_c_name",
+      "value": "今日 · 提醒"
+    },
+    {
+      "name": "widget_2x2_c_desc",
+      "value": "下一件提醒与快递账单"
     },
     {
       "name": "widget_4x2_name",
-      "value": "今日 · 宽"
+      "value": "今日 · 形象"
     },
     {
       "name": "widget_4x2_desc",
-      "value": "数字人 + 现在 / 下一件 + 倒计时 + 快递账单提醒，可点直达"
+      "value": "数字人形象与提醒卡片"
+    },
+    {
+      "name": "widget_4x2_b_name",
+      "value": "今日 · 面板"
+    },
+    {
+      "name": "widget_4x2_b_desc",
+      "value": "当前事项、下一件与提醒动态"
+    },
+    {
+      "name": "widget_4x2_c_name",
+      "value": "今日 · 日程"
+    },
+    {
+      "name": "widget_4x2_c_desc",
+      "value": "下一件提醒与快递账单"
     }
   ]
 }

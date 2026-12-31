@@ -11,6 +11,7 @@ import "../core/services/ha_mdns_discovery.dart";
 import "../core/services/home_smart_service.dart";
 import "../core/services/model_api_tester.dart";
 import "../core/services/sms_access_service.dart";
+import "../core/services/phone_data_probe_service.dart";
 import "../core/services/phone_bridge_service.dart";
 import "../features/alarm/alarm_engine.dart";
 import "../features/home/home_oauth_webview_page.dart";
@@ -51,6 +52,23 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
   bool _callForever = false;
   bool _smsBusy = false;
   bool _callBusy = false;
+
+  /// 授权通过后的真实可读性探测结果（2026-12-31）。
+  ///
+  /// 纯血鸿蒙的卓易通容器里权限检查会通过、授权窗也能点允许，但短信/通话记录
+  /// ContentProvider 恒返回 0 行——只看权限态会误亮「已连接」。这里以原生探测
+  /// 结果区分「已连接（真能读到）」与「授权了但读不到数据」。
+  PhoneDataProbeResult _smsProbe = PhoneDataProbeResult.unknown;
+  PhoneDataProbeResult _callProbe = PhoneDataProbeResult.unknown;
+
+  /// 短信是否真正可读（权限 + 探测到数据）。
+  bool get _smsReadable => _smsGranted && _smsProbe.readable;
+
+  /// 短信已授权但读不到数据（系统未返回任何行或查询失败）。
+  bool get _smsNoData => _smsGranted && !_smsProbe.readable;
+
+  bool get _callReadable => _callGranted && _callProbe.readable;
+  bool get _callNoData => _callGranted && !_callProbe.readable;
 
   /// 用户点了「连接」但被永久拒绝、已跳系统设置：返回后补做桥接持久化。
   bool _bridgeAwaitingGrant = false;
@@ -126,6 +144,10 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
       AlarmAccessService.instance.isGranted(),
       AlarmAccessService.instance.isBatteryOptimizationIgnored(),
     ]);
+    // 权限通过后立即核对数据源是否真的读得到（limit=1 的只读探测，毫秒级）。
+    // 鸿蒙容器会「假授权」：这里探测到 0 行时卡片不亮「已连接」，改显「未读到数据」。
+    final PhoneDataProbeSnapshot probe =
+        await PhoneDataProbeService.instance.probe();
     if (!mounted) return;
     final bool alarm = local[4];
     // 权限从未授予翻到已授予（用户刚在系统设置里开了精确闹钟）→ 必须全量
@@ -137,6 +159,10 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
       _smsForever = local[1];
       _callGranted = local[2];
       _callForever = local[3];
+      _smsProbe =
+          local[0] ? probe.sms : PhoneDataProbeResult.unknown;
+      _callProbe =
+          local[2] ? probe.callLog : PhoneDataProbeResult.unknown;
       _alarmSupported = AlarmAccessService.instance.isSupported;
       _alarmGranted = alarm;
       _alarmBatteryIgnored = local[5];
@@ -204,11 +230,16 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
     setState(() => _smsBusy = true);
     final bool ok = await SmsAccessService.instance.ensureGranted();
     final bool forever = await SmsAccessService.instance.isPermanentlyDenied();
+    // 授权通过后立刻探测数据源是否真能读到：鸿蒙容器假授权会在这里现形。
+    final PhoneDataProbeResult probe = ok
+        ? (await PhoneDataProbeService.instance.probe()).sms
+        : PhoneDataProbeResult.unknown;
     if (!mounted) return;
     setState(() {
       _smsBusy = false;
       _smsGranted = ok;
       _smsForever = forever;
+      _smsProbe = probe;
     });
     // 点过「连接」即视为持久授权：桥接开关落盘，后续启动自动恢复
     if (ok) unawaited(PhoneBridgeService.instance.enable());
@@ -228,11 +259,15 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
     final bool ok = await CallLogAccessService.instance.ensureGranted();
     final bool forever =
         await CallLogAccessService.instance.isPermanentlyDenied();
+    final PhoneDataProbeResult probe = ok
+        ? (await PhoneDataProbeService.instance.probe()).callLog
+        : PhoneDataProbeResult.unknown;
     if (!mounted) return;
     setState(() {
       _callBusy = false;
       _callGranted = ok;
       _callForever = forever;
+      _callProbe = probe;
     });
     if (ok) unawaited(PhoneBridgeService.instance.enable());
     unawaited(PhoneBridgeService.instance.refreshCapabilities());
@@ -881,17 +916,26 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
             icon: Icons.sms_outlined,
             iconColor: p.online,
             title: "短信",
-            desc: _smsGranted
+            desc: _smsReadable
                 ? "Agent 可按需读取本机短信，识别账单与快递通知"
-                : _smsForever
-                    ? "已在系统中被拒绝，请到系统设置开启「短信」权限"
-                    : "整理短信内容，提醒你关注重要信息",
+                : _smsNoData
+                    ? (_smsProbe.containerSuspected
+                        ? "系统未开放短信数据（鸿蒙/容器环境）"
+                        : (_smsProbe.queryOk
+                            ? "已授权，系统暂未返回短信数据"
+                            : "读取短信失败，点右侧状态重试"))
+                    : _smsForever
+                        ? "已在系统中被拒绝，请到系统设置开启「短信」权限"
+                        : "整理短信内容，提醒你关注重要信息",
             trailing: _trailing(
               p,
               granted: _smsGranted,
+              noData: _smsNoData,
               busy: _smsBusy,
               onTap: _connectSms,
+              onNoDataTap: () => unawaited(_refresh()),
             ),
+            footer: _smsNoData ? _noDataNote(p, _smsProbe, "短信") : null,
           ),
           const SizedBox(height: 12),
           _connectorCard(
@@ -899,17 +943,28 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
             icon: Icons.call_outlined,
             iconColor: p.online,
             title: "通话记录",
-            desc: _callGranted
+            desc: _callReadable
                 ? "Agent 可按需读取本机通话记录"
-                : _callForever
-                    ? "已在系统中被拒绝，请到系统设置开启「通话记录」权限"
-                    : "查看你的通话记录",
+                : _callNoData
+                    ? (_callProbe.containerSuspected
+                        ? "系统未开放通话记录（鸿蒙/容器环境）"
+                        : (_callProbe.queryOk
+                            ? "已授权，系统暂未返回通话记录"
+                            : "读取通话记录失败，点右侧重试"))
+                    : _callForever
+                        ? "已在系统中被拒绝，请到系统设置开启「通话记录」权限"
+                        : "查看你的通话记录",
             trailing: _trailing(
               p,
               granted: _callGranted,
+              noData: _callNoData,
               busy: _callBusy,
               onTap: _connectCallLog,
+              onNoDataTap: () => unawaited(_refresh()),
             ),
+            footer: _callNoData
+                ? _noDataNote(p, _callProbe, "通话记录")
+                : null,
           ),
           const SizedBox(height: 12),
           _connectorCard(
@@ -979,6 +1034,54 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
               color: p.textMuted,
             ),
           ),
+          const SizedBox(height: 6),
+          Text(
+            "纯血鸿蒙（卓易通容器）内系统不向三方应用开放短信与通话记录，安卓真机不受影响。",
+            style: TextStyle(
+              fontSize: 12,
+              height: 1.45,
+              color: p.textMuted,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 已授权但读不到数据时的说明（短信 / 通话记录卡片底部）。
+  ///
+  /// 纯血鸿蒙 + 卓易通容器是典型场景：系统允许授权但不开放数据源；安卓真机
+  /// 只有手机里确实没有数据时才走到这里。文案如实说明原因，不再假装已连接。
+  Widget _noDataNote(
+    MobilePalette p,
+    PhoneDataProbeResult probe,
+    String kind,
+  ) {
+    final String text;
+    if (probe.containerSuspected) {
+      text = "当前设备疑似运行在纯血鸿蒙 / 卓易通等容器中：系统允许授权但不向本应用开放$kind数据源，安卓真机不受影响。";
+    } else if (!probe.queryOk) {
+      text = "$kind查询失败（${probe.reason ?? "未知原因"}），可点右侧状态重新检测。";
+    } else {
+      text = "已获得权限，但系统没有返回任何$kind。如果手机里确实有$kind却读不到，可能是系统未向本应用开放数据源。";
+    }
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Icon(Icons.info_outline_rounded, size: 14, color: p.textMuted),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              text,
+              style: TextStyle(
+                fontSize: 11.5,
+                height: 1.45,
+                color: p.textMuted,
+              ),
+            ),
+          ),
         ],
       ),
     );
@@ -987,19 +1090,48 @@ class _MobileCapabilitiesPageState extends State<MobileCapabilitiesPage>
   /// 右侧状态区：未就绪转圈，已连接显示绿色对勾，否则是「连接」。
   /// [onGrantedTap] 用于已连接后仍可操作（邮箱换授权码），未传则已连接时不可点。
   /// [loading] 覆盖全局就绪门（邮箱状态独立加载时用）。
+  /// [noData] 已授权但探测不到数据：显示琥珀色「未读到数据」，点击 [onNoDataTap] 重新探测。
   Widget _trailing(
     MobilePalette p, {
     required bool granted,
     required bool busy,
     required VoidCallback onTap,
     VoidCallback? onGrantedTap,
+    VoidCallback? onNoDataTap,
     bool loading = false,
+    bool noData = false,
   }) {
     if (!_ready || loading) {
       return SizedBox(
         width: 16,
         height: 16,
         child: CircularProgressIndicator(strokeWidth: 2, color: p.textMuted),
+      );
+    }
+    if (noData) {
+      final Widget chip = Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          const Icon(Icons.error_outline_rounded, size: 15, color: Colors.orange),
+          const SizedBox(width: 4),
+          const Text(
+            "未读到数据",
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w500,
+              color: Colors.orange,
+            ),
+          ),
+        ],
+      );
+      if (onNoDataTap == null) return chip;
+      return InkWell(
+        onTap: onNoDataTap,
+        borderRadius: BorderRadius.circular(MobileTheme.bubbleRadius),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+          child: chip,
+        ),
       );
     }
     if (granted) {

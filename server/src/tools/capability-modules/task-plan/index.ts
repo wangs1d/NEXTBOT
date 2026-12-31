@@ -17,6 +17,8 @@ export { registerTaskPlanTools, type TaskPlanModuleDeps } from "./handlers.js";
 
 /** CapabilityModule 描述符组装（goalPlanner 晚绑定；store 走进程级单例） */
 export function buildTaskPlanModule(deps: TaskPlanModuleDeps = {}) {
+  // 注意：调用方必须透传 deps 对象引用（handler 调用时才读 deps.goalPlanner），
+  // 不能传字段快照——capabilityModuleDeps.goalPlanner 是模块注册之后才晚绑定赋值的。
   return {
     domain: "task_plan",
     label: "任务计划（会话内多步 + 长期目标统一入口）",

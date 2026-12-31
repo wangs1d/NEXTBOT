@@ -837,6 +837,9 @@ export class SkillManager {
     const result = await this.sandbox.execute(skill, input, {
       sessionId: context.sessionId,
       userId: context.userId,
+      // 连接权威身份一并透传：技能里 resolveActorId(execContext) 优先读它，
+      // 旁聊线程（sessionId=`side:…`）里也能拿到账号身份（2026-12-31）
+      ...(context.actorId ? { actorId: context.actorId } : {}),
       chatUserMessageId: context.chatUserMessageId,
       // 环境上下文透传（2026-11-05 根修）：此前只传 sessionId/userId，导致技能里
       // execContext.clientLocation / requestLocation 恒为空——「按用户当前位置算路程」

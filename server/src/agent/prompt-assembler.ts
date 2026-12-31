@@ -1,6 +1,7 @@
 import type { AgentPromptMemoryContext } from "../external-model/types.js";
 import { RENDER_PROTOCOL_PROMPT } from "../services/render-protocol-prompt.js";
 import { recordPromptInjection } from "./prompt-ledger.js";
+import { estimateTextTokens, recordContextTrace } from "./context-trace.js";
 
 /**
  * Prompt 单一组装出口（2026-08-28 注入路径统一重构）。
@@ -18,10 +19,11 @@ import { recordPromptInjection } from "./prompt-ledger.js";
  *  - dynamicContext：本轮易变块（时间/召回/任务/短期上下文）
  *
  * 家族合并（块数 40+ → 10 组）：
- *  - 【短期上下文】：工作记忆与会话工作状态（近期原文只由线程消息窗口提供）
  *  - 【用户档案】：画像/偏好/事实（3→1）
- *  - [Turn Task Context]：任务/追问锚点/建议工具链（3→1）
- * 注：2026-12-31 起待办/承诺/日程/提醒回执类块已从每轮上下文整体移除。
+ *  - [Turn Task Context]：任务/建议工具链（2→1）
+ * 注：2026-12-31 起待办/承诺/日程/提醒回执类块已从每轮上下文整体移除；
+ * 每轮自由文本工作记忆（workingMemorySummary）与当日日志（journalRecall）同样下线，
+ * 近期回顾只由线程原话窗口 + 统一回忆证据（memoryRecall，唯一召回出口）承载。
  */
 
 /**
@@ -39,12 +41,8 @@ export const GLOBAL_MEMORY_RULE = [
   "问一答一铁律（2026-11-12 实测事故）：画像/档案/理解块是「你恰好知道」的背景知识，不是逐条朗读的答题卡。用户问某一项个人信息时（如「我现在多少岁」），由你自己判断问的是哪个字段、只回答那一项——同一块里相邻的其他字段（称呼/生日/职业…）即使可见也绝不连带输出：被问年龄的老朋友不会顺带报名字。仅当用户同轮明确问了多项、或该项是回答的直接前提时才可以带出。",
   "无痕运用：画像/记忆直接体现在判断里，像老朋友一样自然知道，禁止说「根据我的记忆/画像/档案」「资料显示你」这类元话语暴露记忆系统的存在。健康/财务/家庭等敏感记忆只在用户主动提起该话题时才可运用。",
   "按需回忆：常驻画像和当前对话里没有的用户个人信息（姓名、年龄、居住地、职业、持仓、爱好、亲友、过往经历、答应过的事等），只要本轮问题需要，先调用 brain.recall 检索长期记忆再回答；回忆问句（「还记得吗」「我之前说过什么」）同样先查再答。不要凭印象说不知道，也不要编造；检索为空再如实说没找到。",
-  "近期原文、滚动摘要和短期上下文只用于理解与指代，不构成主动提及许可；用户切换话题后，一次性活动与临时状态不得顺嘴带回，只有当前问题直接需要或用户主动提起时才可使用。",
+  "近期原文与回忆证据只用于理解与指代，不构成主动提及许可；用户切换话题后，一次性活动与临时状态不得顺嘴带回，只有当前问题直接需要或用户主动提起时才可使用。",
 ].join("\n");
-
-/** 短期上下文家族头的简短免责（覆盖原"最近对话回顾/今日日志"两处分散免责）。 */
-const SHORT_TERM_DISCLAIMER =
-  "（仅用于理解与指代，不构成主动提及许可；用户切换话题后，一次性活动与临时状态不得顺嘴带回，只有当前问题直接需要或用户主动提起时才可使用）";
 
 /**
  * 参与渲染的记忆字段全集（单一清单，替代旧版两份不一致的 gate 列表）。
@@ -63,7 +61,6 @@ const RENDERED_MEMORY_FIELDS: ReadonlyArray<keyof AgentPromptMemoryContext> = [
   "persona",
   "agentCaps",
   "skillIndex",
-  "interestList",
   // 稳定层·SLOW
   // 稳定层·MEMORY（旧理解/事实/关系/长期画像注入位已删除；长期画像唯一入口是下方 residentProfile）
   // 稳定层·最底（常驻核心画像快照）
@@ -77,17 +74,13 @@ const RENDERED_MEMORY_FIELDS: ReadonlyArray<keyof AgentPromptMemoryContext> = [
   "travelState",
   "webEvidence",
   "taskContext",
-  "followUpAnchor",
   "toolPlan",
   "currentUserState",
   "userLocation",
   "turnAside",
   "onboardingHint",
-  "narrativeRecall",
-  "eventRecall",
   "memoryCurrentState",
   "memoryRecall",
-  "workingMemorySummary",
   "interruptedContext",
   "currentTime",
   "conversationTimeline",
@@ -144,6 +137,68 @@ export type LayeredSections = {
   dynamicContext: string[];
 };
 
+/** 动态层块键（顺序仅作调试可读，真正顺序由稳定性等级决定）。 */
+export type DynamicBlockKey =
+  | "memoryCurrentState"
+  | "personaMood"
+  | "emotionState"
+  | "semanticIntent"
+  | "forcedSkillDirective"
+  | "turnAddressing"
+  | "temporalAddressing"
+  | "taskPlan"
+  | "travelState"
+  | "webEvidence"
+  | "taskBlock"
+  | "currentUserState"
+  | "userLocation"
+  | "turnAside"
+  | "onboardingHint"
+  | "interruptedContext"
+  | "currentTime"
+  | "deviceEnvironment"
+  | "clientSurfaces"
+  | "conversationTimeline"
+  | "replyStyleGuide"
+  | "memoryRecall";
+
+/**
+ * 动态层稳定性等级（数值越小越稳定 → 越靠前；数值越大越易变 → 越靠后）。
+ *
+ * 2026-12-31 夜用户拍板：「动态块按更容易变动的优先排序」——即越稳定的放动态块
+ * 前侧、越不稳定的放后面。分带依据是「跨轮字节保持能力」：
+ *  - 10~20  会话/档案级慢变：当前状态（后台画像写入才变）、设备类别（会话内固定）
+ *  - 25~40  数轮级：情绪、说话适配（模式/语气）、会话内任务步骤、行程
+ *  - 45~65  本轮理解级：意图、任务上下文、寻址、前置检索证据
+ *  - 70~85  本轮事件级：当下状态/位置、顺嘴机会、冷启动/中断、界面、时间线
+ *  - 90~95  每轮必变：当前时间
+ *  - 100    每轮回召结果（最不稳定，恒沉底贴当前输入）
+ */
+export const DYNAMIC_BLOCK_STABILITY: Readonly<Record<DynamicBlockKey, number>> = Object.freeze({
+  memoryCurrentState: 10,
+  deviceEnvironment: 15,
+  personaMood: 25,
+  replyStyleGuide: 30,
+  taskPlan: 35,
+  travelState: 38,
+  emotionState: 40,
+  semanticIntent: 45,
+  taskBlock: 48,
+  turnAddressing: 55,
+  temporalAddressing: 58,
+  webEvidence: 60,
+  forcedSkillDirective: 65,
+  currentUserState: 70,
+  userLocation: 72,
+  turnAside: 75,
+  onboardingHint: 78,
+  interruptedContext: 80,
+  clientSurfaces: 84,
+  conversationTimeline: 90,
+  currentTime: 95,
+  memoryRecall: 100,
+});
+
 /**
  * 分层渲染（单一出口）：stable 在前、dynamic 在后。
  * 旧版 buildLayeredSystemPrompt 与 buildLayeredSystemPromptSections 顺序不一致
@@ -185,7 +240,6 @@ export function assembleLayeredSections(memory?: AgentPromptMemoryContext): Laye
   if (m.persona) stableCore.push(m.persona);
   if (m.agentCaps) stableCore.push(`【能力与工具】\n${m.agentCaps}`);
   if (m.skillIndex) stableCore.push(m.skillIndex);
-  if (m.interestList) stableCore.push(m.interestList);
 
   // SLOW：夜间级
 
@@ -203,74 +257,75 @@ export function assembleLayeredSections(memory?: AgentPromptMemoryContext): Laye
   const stablePrefix: string[] = [...stableCore, ...stableSlow, ...stableMemory];
 
   // ── 动态层 ──
-  const dynamicContext: string[] = [];
-  // 记忆两块（编译器唯一产出）：当前状态 / 按需回忆。
-  if (m.memoryCurrentState) dynamicContext.push(m.memoryCurrentState);
-  if (m.memoryRecall) dynamicContext.push(m.memoryRecall);
-  const personaMoodBlock = m.personaMood;
-  if (personaMoodBlock) dynamicContext.push(personaMoodBlock);
+  // 2026-12-31 夜（用户拍板「动态块内部按稳定性排序」）：动态块里每一项都带易变等级，
+  // 越稳定的排在越前面（更容易跨轮保持字节一致），越不稳定的越靠后；召回证据最易变，
+  // 恒在最后、紧贴当前输入。这样即使动态块整体每轮重发（不被前缀缓存），尾部重新
+  // 生成的部分也最短；且未来若把动态块拆成多段缓存或按段评估命中，边界也是确定的。
+  const dynamicEntries: Array<{ key: DynamicBlockKey; stability: number; order: number; block: string }> = [];
+  let dynOrder = 0;
+  const pushDynamic = (key: DynamicBlockKey, block: string | undefined | null): void => {
+    if (!block) return;
+    dynamicEntries.push({ key, stability: DYNAMIC_BLOCK_STABILITY[key], order: dynOrder++, block });
+  };
+  // 记忆两块（编译器唯一产出）：当前状态在前；统一回忆证据沉底（见下）。
+  pushDynamic("memoryCurrentState", m.memoryCurrentState);
+  pushDynamic("personaMood", m.personaMood);
   // 当下情绪（2026-11-13 补渲染）：此前只填不渲染，runtime-kernel 的
   // MINIMAL_PROMPT_FIELDS 却把它列为"剥离会让 Agent 失去情绪感知"——
   // 产出侧一直在算（agent-core：情绪显著时才给值），渲染侧漏了。
   // 内容极短（"对方情绪：偏低"），只报事实不给行为指令。
-  if (m.emotionState) dynamicContext.push(`【当下情绪】\n${m.emotionState}`);
-  if (m.semanticIntent) dynamicContext.push(`【意图理解】\n${m.semanticIntent}`);
+  if (m.emotionState) pushDynamic("emotionState", `【当下情绪】\n${m.emotionState}`);
+  if (m.semanticIntent) pushDynamic("semanticIntent", `【意图理解】\n${m.semanticIntent}`);
   // 用户显式选择的技能：本轮硬指令，优先级高于模型自行判断
-  if (m.forcedSkillDirective) dynamicContext.push(m.forcedSkillDirective);
+  pushDynamic("forcedSkillDirective", m.forcedSkillDirective);
   // 本轮寻址（2026-09-29 P0-1）：用户最新消息命中的理解话题/事实字段清单。
   // 理解档案/事实块本体在稳定层渲染为字节稳定版（不带逐条寻址标记），命中
   // 信息由此块沉底承载——标记位置从稳定层挪到动态层，前缀缓存不再逐轮断裂。
-  if (m.turnAddressing) dynamicContext.push(m.turnAddressing);
+  pushDynamic("turnAddressing", m.turnAddressing);
   // 时间问句定位：用户问"2024年6月我住哪"时给区间查询的确定答案
-  if (m.temporalAddressing) dynamicContext.push(m.temporalAddressing);
+  pushDynamic("temporalAddressing", m.temporalAddressing);
   // 会话级任务步骤（TaskPlanStore）：本会话的执行路径，完成即归档。
-  if (m.taskPlan) dynamicContext.push(m.taskPlan);
-  if (m.travelState) dynamicContext.push(m.travelState);
+  pushDynamic("taskPlan", m.taskPlan);
+  pushDynamic("travelState", m.travelState);
   // 前置检索证据：realtime_lookup 轮的程序化搜索结果，块内自带以证据为准的强约束
-  if (m.webEvidence) dynamicContext.push(m.webEvidence);
-  // 任务家族（3→1）：任务上下文 / 追问锚点 / 建议工具链
+  pushDynamic("webEvidence", m.webEvidence);
+  // 任务家族（2→1）：任务上下文 / 建议工具链（追问锚点块已下线：指代对齐由原话
+  // 窗口本身承担，锚点注满规则反而诱导模型把旧话题硬扯回来）
   const taskBlock = buildFamilyBlock("[Turn Task Context]", undefined, [
     { label: "任务", content: m.taskContext },
-    { label: "追问锚点", content: m.followUpAnchor },
     { label: "建议工具链", content: m.toolPlan },
   ]);
-  if (taskBlock) dynamicContext.push(taskBlock);
+  pushDynamic("taskBlock", taskBlock);
   // 当下状态（P0）：贴此刻的屏幕焦点/在线状态，顺嘴与关心的 grounded 依据
-  if (m.currentUserState) dynamicContext.push(`【当下状态】\n${m.currentUserState}`);
-  if (m.userLocation) dynamicContext.push(`【用户位置】\n${m.userLocation}`);
+  if (m.currentUserState) pushDynamic("currentUserState", `【当下状态】\n${m.currentUserState}`);
+  if (m.userLocation) pushDynamic("userLocation", `【用户位置】\n${m.userLocation}`);
 
-
-
-  // 记忆图联想检索：保留专属免责（项目硬约束：该块必须带免责声明）。
-  // 衔接口径（2026-10-06 治啰嗦 P2-6 合并）：旧事只在话题相关时顺着提，
-  // 不主动翻旧账、不以承接话开头——与【消息时间戳】的【话题切换】禁令同源。
-  if (m.narrativeRecall) {
-    dynamicContext.push(
-      `【记忆图联想检索】\n（历史记忆检索结果，可能来自更早会话，非用户本轮所述；其中提到的事发生时间不等于现在，别把旧事当刚发生，不确定时如实说明，与当前对话冲突时以用户最新消息为准）\n（仅当与当前话题相关时才引用，可自然带出处如"你之前提过…"；不主动翻旧账，不以"接着上次"开头）\n${m.narrativeRecall}`,
-    );
-  }
-  // 事件回忆（L0）：仅时间回溯意图 + 真实命中时才有值，沉底动态层。
-  if (m.eventRecall) dynamicContext.push(m.eventRecall);
-  // 近期原文与 rolling recap 由线程消息窗口提供；这里只承载其未覆盖的工作状态。
-  const shortTermBlock = buildFamilyBlock("【短期上下文】", SHORT_TERM_DISCLAIMER, [
-    { label: "工作记忆", content: m.workingMemorySummary },
-    { label: "今日日志", content: m.journalRecall },
-  ]);
-  if (shortTermBlock) dynamicContext.push(shortTermBlock);
+  // 2026-12-31 统一召回通道：叙事/事件/长尾/会话原话/跨会话历史全部经
+  // memory-context-compiler 编译进 memoryRecall（单一出口、单一免责），
+  // 不再有独立的【记忆图联想检索】/【事件回忆】/【召回证据】渲染位。
   // 2026-12-31：待办/承诺/未完成事项、在办目标、待触发日程快照、提醒触达回执
   // 不再以任何形式注入每轮 prompt/上下文；相应数据只留在各自服务里，由工具按需查询，
   // 历史事项由 memory.recall 回忆。
+  // 每轮自由文本工作记忆（workingMemorySummary）与当日日志（journalRecall）同批下线：
+  // 它们都是「每轮 LLM 重写/累积的历史」，既与待办禁令冲突，又会把某条记忆抬成常驻
+  // 高权重而被反复提起。近期回顾只由线程原话窗口 + 受控召回证据承载。
   // 顺嘴机会（P1 主动性搭车）：块内自带织入形态指令（括号旁注、不搭不提）
-  if (m.turnAside) dynamicContext.push(m.turnAside);
-  if (m.onboardingHint) dynamicContext.push(m.onboardingHint);
-  if (m.interruptedContext) dynamicContext.push(m.interruptedContext);
-  if (m.currentTime) dynamicContext.push(`【当前时间】\n${m.currentTime}`);
-  // 运行环境（手机/电脑）：紧贴时间块，同属「此刻事实」动态层
-  if (m.deviceEnvironment) dynamicContext.push(m.deviceEnvironment);
-  if (m.clientSurfaces) dynamicContext.push(m.clientSurfaces);
-  if (m.conversationTimeline) dynamicContext.push(m.conversationTimeline);
-  const replyStyleGuide = buildReplyStyleGuide(m);
-  if (replyStyleGuide) dynamicContext.push(replyStyleGuide);
+  pushDynamic("turnAside", m.turnAside);
+  pushDynamic("onboardingHint", m.onboardingHint);
+  pushDynamic("interruptedContext", m.interruptedContext);
+  if (m.currentTime) pushDynamic("currentTime", `【当前时间】\n${m.currentTime}`);
+  // 运行环境（手机/电脑）：同属「此刻事实」动态层
+  pushDynamic("deviceEnvironment", m.deviceEnvironment);
+  pushDynamic("clientSurfaces", m.clientSurfaces);
+  pushDynamic("conversationTimeline", m.conversationTimeline);
+  pushDynamic("replyStyleGuide", buildReplyStyleGuide(m));
+  // 统一回忆证据（2026-12-31 终稿 L2）：放在动态层最末、紧贴当前输入——
+  // 既吃注意力末端权重，也不打断前面窗口与稳定层的前缀缓存。
+  pushDynamic("memoryRecall", m.memoryRecall);
+
+  const dynamicContext: string[] = dynamicEntries
+    .sort((a, b) => a.stability - b.stability || a.order - b.order)
+    .map((e) => e.block);
 
   return { stablePrefix, dynamicContext };
 }
@@ -337,6 +392,17 @@ export function assembleSystemPrompt(
   });
   const stableSystemPrompt = [base, ...headBlocks, ...stablePrefix].join("\n\n").trim();
   const dynamicSystemPrompt = dynamicContext.join("\n\n").trim() || undefined;
+  try {
+    recordContextTrace({
+      assembly: {
+        stableTokens: estimateTextTokens(stableSystemPrompt),
+        dynamicTokens: estimateTextTokens(dynamicSystemPrompt ?? ""),
+        recallTokens: estimateTextTokens(memory?.memoryRecall ?? ""),
+      },
+    });
+  } catch {
+    // 观测失败不影响组装
+  }
   return {
     fullSystemPrompt: dynamicSystemPrompt
       ? `${stableSystemPrompt}\n\n${dynamicSystemPrompt}`

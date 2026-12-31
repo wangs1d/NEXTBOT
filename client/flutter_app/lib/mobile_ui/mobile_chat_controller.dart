@@ -3,6 +3,7 @@ import "dart:convert";
 import "dart:io" show Platform;
 
 import "package:flutter/foundation.dart";
+import "package:flutter/material.dart" show MaterialPageRoute, NavigatorState;
 import "package:flutter/scheduler.dart";
 import "package:flutter/services.dart" show Clipboard, ClipboardData;
 import "package:http/http.dart" as http;
@@ -45,6 +46,9 @@ import "../features/chat/render_envelope_dispatcher.dart"
     show extractEnvelopeBlocks;
 import "../features/chat/travel_plan_launcher.dart";
 import "../features/chat/travel_plan_archive.dart";
+import "../core/navigation/app_navigator.dart";
+import "../features/chat/parcel_tracking_card.dart" show ParcelCardView, ParcelTrackingCard;
+import "parcel_detail_page.dart";
 
 // ===== 消息 ID 统一（2026-12-20，与桌面端 main.dart / 服务端同口径）=====
 // 每条助手消息只有一个持久化 id：
@@ -4674,11 +4678,10 @@ class MobileChatController extends ChangeNotifier {
 
   /// 本地卡内动作：卡片按钮里写 `local.*` 的，客户端当场执行（不落消息、不走服务端）。
   ///
-  /// 目前是快递卡用的三个（2026-12-13）：
-  ///   local.copy     剪贴板复制（取件码 / 运单号）
-  ///   local.navigate 拉起高德 App 导航（payload.lat / lng；没有坐标就按柜机名搜索），
-  ///                  拉起失败回落高德网页版；OpenLogistics 时再给「打开对话」。
-  ///   local.call     拨打快递员电话（走手机桥接的原生拨号确认窗）
+  /// 目前是快递卡用的三个（2026-12-31 精简）：
+  ///   local.copy       剪贴板复制（取件码 / 运单号）
+  ///   local.viewParcel 打开快递详情页（payload.trackingNo，卡片数据取自 cardData）
+  ///   local.call       联系快递员：只把号码放进系统拨号盘（不自动呼出）
   ///
   /// 返回是否受理（false = 参数不全，调用方据此提示而不是发消息）。
   bool _runLocalCardAction(
@@ -4698,8 +4701,21 @@ class MobileChatController extends ChangeNotifier {
         final String what = (payload["label"] ?? "").toString().trim();
         _localNotice(what.isEmpty ? "已复制 $value" : "$what 已复制：$value");
         return true;
-      case "local.navigate":
-        unawaited(_openParcelNavigation(payload));
+      case "local.viewParcel":
+        final String no = (payload["trackingNo"] ?? "").toString().trim();
+        if (no.isEmpty) return false;
+        ParcelCardView? target;
+        for (final ParcelCardView v in ParcelTrackingCard.viewsOf(cardData)) {
+          if (v.trackingNo == no) {
+            target = v;
+            break;
+          }
+        }
+        if (target == null) return false;
+        final NavigatorState? nav = AppNavigator.key?.currentState;
+        if (nav == null) return false;
+        final ParcelCardView view = target;
+        unawaited(nav.push(MaterialPageRoute<void>(builder: (_) => ParcelDetailPage(parcel: view))));
         return true;
       case "local.call":
         final String phone = (payload["phone"] ?? "").toString().trim();
@@ -4714,52 +4730,12 @@ class MobileChatController extends ChangeNotifier {
     }
   }
 
-  /// 拉起导航：优先高德 App（geo: → androidamap://），失败回落高德网页版。
-  /// 没有坐标时按柜机/驿站名做关键词搜索（计划：算不出位置就不显示地图卡，
-  /// 但按钮仍然可用——按名字搜到附近）。
-  Future<void> _openParcelNavigation(Map<String, dynamic> payload) async {
-    final num? lat = payload["lat"] is num ? payload["lat"] as num : num.tryParse("${payload["lat"] ?? ""}");
-    final num? lng = payload["lng"] is num ? payload["lng"] as num : num.tryParse("${payload["lng"] ?? ""}");
-    final String name = (payload["label"] ?? "取件点").toString().trim();
-    final List<Uri> candidates = <Uri>[];
-    if (lat != null && lng != null) {
-      candidates.add(Uri.parse(
-          "androidamap://viewMap?sourceApplication=nextbot&poiname=${Uri.encodeComponent(name)}&lat=$lat&lon=$lng&dev=0"));
-      candidates.add(Uri.parse("geo:$lat,$lng?q=$lat,$lng(${Uri.encodeComponent(name)})"));
-      candidates.add(Uri.parse(
-          "https://uri.amap.com/marker?position=$lng,$lat&name=${Uri.encodeComponent(name)}&callnative=1"));
-    } else {
-      candidates.add(Uri.parse(
-          "androidamap://keywordNavi?sourceApplication=nextbot&keyword=${Uri.encodeComponent(name)}&style=2"));
-      candidates.add(Uri.parse(
-          "https://uri.amap.com/search?keyword=${Uri.encodeComponent(name)}&callnative=1"));
-    }
-    for (final Uri uri in candidates) {
-      try {
-        if (await launchUrl(uri, mode: LaunchMode.externalApplication)) return;
-      } catch (_) {
-        /* 试下一个 */
-      }
-    }
-    _localNotice("没找到能打开导航的应用");
-  }
-
-  /// 拨打快递员电话：走原生拨号确认窗（与 Agent 发起的外呼同一个 [PhoneDialInvoker]），
-  /// 桥接不可用（桌面 / 没有插件）时回落系统 tel: 链接。
+  /// 拨打快递员电话：只把号码放进系统拨号盘（预填，用户自己点拨打），
+  /// 不弹确认窗、不直接呼出（2026-12-31 用户定：Agent 代拨是后续能力）。
+  /// 桥接不可用（桌面 / 没有插件）时回落系统 tel: 链接；都不行就把号码提示出来。
   Future<void> _dialCourier(String phone, String name) async {
-    final Map<String, dynamic> result = await PhoneDialInvoker.dial(
-      number: phone,
-      contactName: name,
-      reason: "快递员联系",
-    );
-    if (result["ok"] == true) return;
-    try {
-      if (await launchUrl(Uri.parse("tel:$phone"), mode: LaunchMode.externalApplication)) {
-        return;
-      }
-    } catch (_) {
-      /* 落到底部提示 */
-    }
+    final bool ok = await PhoneDialInvoker.openDialPad(number: phone, contactName: name);
+    if (ok) return;
     _localNotice("这台设备没法拨号，号码是 $phone");
   }
 

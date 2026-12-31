@@ -42,8 +42,6 @@ export type ChatUserTurn = {
 export type AgentPromptMemoryContext = {
   /** 宿主 Agent 内置能力说明（钱包、日程、虚拟电话、子 Agent 委派等，非 UAP KV） */
   agentCaps?: string;
-  /** BM25+Qdrant+RRF 融合后的履历/叙事摘录，供本轮推理引用 */
-  narrativeRecall?: string;
   /**
    * 时间问句定位块（2026-10-19）：用户问「2024 年 6 月我住哪」这类带时间词的
    * 问题且命中档案字段时，程序化给出那个时间点有效的值（来自 valid_from/valid_to
@@ -57,15 +55,6 @@ export type AgentPromptMemoryContext = {
    * 改由本块沉底注入动态层，功能等价（"我老婆是谁"仍直达对应条目）。
    */
   turnAddressing?: string;
-  memoryCommitments?: string;
-  memoryOpenLoops?: string;
-  /**
-   * 提醒触达回执（统一回执层，2026-11-30）：近 24h 已弹窗/推送送达的提醒 + 纪律行。
-   * 由 ReminderDeliveryLedger 渲染，经 prompt-context-builder 的
-   * deliveryReceiptProvider 注入。编译器不消费本字段（非候选源，直通渲染）——
-   * 模型据此不再把已送达提醒当未完成事项重提。
-   */
-  reminderDeliveryReceipt?: string;
   /**
    * 常驻核心画像（2026-12-27）：不看本轮 query 也必须知道的少量稳定事实
    * （称呼/沟通偏好/理解/配偶/宠物/计划/作息/饮食偏好）。
@@ -80,9 +69,13 @@ export type AgentPromptMemoryContext = {
    * 由 memory-context-compiler 唯一产出；上游各块被清空，不再单独渲染。
    */
   memoryCurrentState?: string;
-  /** 编译块二·在办（≤300 字）：未完成任务最多 3 条，带龄期。 */
-  memoryPending?: string;
-  /** 编译块三·按需回忆（≤400 字）：事件/叙事召回最多 5 行，带发生时间。 */
+  /**
+   * 编译块二·回忆证据（唯一召回出口，2026-12-31 统一）：所有召回来源——
+   * 会话原话窗口外召回 / 跨会话历史 / 长期叙事 / 事件回忆 / 长尾事实 / 主库
+   * 记忆条目——一律以 typed candidate 进入 memory-context-compiler，由编译器
+   * 统一去重、冲突裁决与预算后渲染到本字段；不再存在第二条召回注入通道。
+   * 渲染在动态层最末、紧贴当前输入。无命中不占位。
+   */
   memoryRecall?: string;
   /** 用户打断的回复上下文，用于整合到下一次回复中 */
   interruptedContext?: string;
@@ -106,21 +99,9 @@ export type AgentPromptMemoryContext = {
   relationshipGuidance?: string;
   /** 冷启动引导（P2）：画像还是模板且会话首轮时的一条自然破冰提示（动态层） */
   onboardingHint?: string;
-  /** 短句追问时锚定上一轮对话，避免跨话题串台 */
-  followUpAnchor?: string;
-  /** 服务端 ScheduleTaskService 实时日程快照（每轮刷新） */
-  scheduleSnapshot?: string;
-  /**
-   * 在办目标摘要（2026-10-19 三层尺度架构）：GoalBoard 活跃目标的前 3 条，
-   * 一行一个（标题 · 进度 · 下一步是否等确认）。让对话面知道「我正在替用户
-   * 办这件事」——用户问「那事怎么样了」时不必靠记忆模糊召回。
-   * 一天只变几次（进度随步骤推进），只进动态层，绝不进稳定层。
-   */
-  activeGoals?: string;
   /**
    * 会话级任务步骤（TaskPlanStore）：本轮有 plan 才有，携带完整步骤表。
-   * 与 activeGoals 互补——goal 是跨会话意图，plan 是本会话的执行路径；
-   * 完成即归档，通常只在几轮内存在。
+   * 是会话内执行路径的唯一注入通道（原「在办目标」块已下线）。
    */
   taskPlan?: string;
   /**
@@ -170,28 +151,6 @@ export type AgentPromptMemoryContext = {
    */
   skillIndex?: string;
   /**
-   * 当前工作记忆摘要（活跃目标 / 已知槽位 / 待办），来自 WorkingMemoryCortex.toSummary。
-   * 作为独立块注入 system prompt（不再拼入 narrativeRecall），避免被 formatNarrativeRecallPrompt
-   * 的 slice(0,4) 截断或块结构被拍平。解决"上下文跳转、不能针对当前话回复"的连续性问题。
-   */
-  workingMemorySummary?: string;
-  /**
-   * 当日对话日志检索命中（DailyJournalService.searchToday 结果）。
-   * 短期记忆：当天对话由 md 文件承载，注入 prompt 供 agent 读取当前对话历史；
-   * 过往日期已固化进长期记忆图，不再走本条文件检索（跨天由图谱/KV 召回兜底）。
-   */
-  journalRecall?: string;
-  /**
-   * 长尾事实召回块（structured_facts category=tail:*）：用户过去表达过的偏好/
-   * 习惯，仅当与当前话题强相关时带出。只作背景，不是本轮指令。
-   */
-  tailFactsRecall?: string;
-  /**
-   * 事件回忆块（L0 memory_events）：用户出现时间回溯意图且命中真实事件时
-   * 注入的动态块，带发生时间与龄期，≤6 行。只作往事回答依据，不主动翻旧账。
-   */
-  eventRecall?: string;
-  /**
    * 语义意图理解结果：LLM 对用户本轮句子的真实意图解析。
    * 作为独立块注入，让主 LLM 明确知道"用户想做什么"，避免答非所问。
    */
@@ -201,12 +160,6 @@ export type AgentPromptMemoryContext = {
    * 不得手写结果或改用其它路径。普通轮缺省（零注入）。
    */
   forcedSkillDirective?: string;
-  /**
-   * 用户兴趣关注列表（InterestWatcher 接线）：agent 在 system 中看到用户
-   * 长期关注的人/事/物（【用户兴趣关注列表】块），话题接得住。
-   * 无列表时不注入（零开销）。
-   */
-  interestList?: string;
   /**
    * 未兑现承诺摘要（P2-11 承诺草稿板接线）：active/pending_confirmation 的
    * 承诺注入【未兑现承诺】块——用户问"我这周要干嘛/有什么没办"时 agent
@@ -355,17 +308,6 @@ export type AgentStreamOptions = {
    * （识情/路由/收尾汇总）一律不置位，保持默认采样。
    */
   chatSamplingBoost?: boolean;
-  /**
-   * 纯闲聊轮硬隔离（2026-10-06 语感治理追加）：agent-core 对话面且路由判定
-   * 本轮为纯闲聊（routeIntent==="chat"）时置位。置位后 agent-core 不向本轮注入
-   * 任何工具（toolExposureProfile "none"），provider 同时裁掉展示形式协议
-   * （RENDER_HINT/卡片/NEXT_UP 接续建议）——闲聊轮模型看不见工具就不会推销
-   * "要不要我帮你查/设/记"，看不见 NEXT_UP 协议就不会在聊天末尾挂任务胶囊。
-   * 误判兜底：用户闲聊里冒出正事，下一轮路由重分类即恢复工具；2026-10-07 追加
-   * 程序层安全网——消息带动作/查数据信号（turnNeedsToolFloor）时不置位本字段、
-   * 不做零工具隔离，两处消费口径恒一致。
-   */
-  chatLanePureChat?: boolean;
   /**
    * 本轮是否已注入前置检索证据块（2026-09-23）：工具循环出口检查用于豁免
    * "realtime 意图 + 证据已在 prompt 里 + 模型零工具直答"的正确行为轮。

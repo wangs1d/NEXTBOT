@@ -571,28 +571,28 @@ test("续跑：needs_input → 用户补充 → 同 jobId 重入完成；cancel 
 
 // ───────────────────────────── 6. 持久化与 observe ─────────────────────────────
 
-test("JobStore：终态落盘可读回；过期清理", async () => {
-  const { mkdtempSync, readFileSync, existsSync, rmSync } = await import("node:fs");
+test("JobStore：落盘可读回（2026-12-31 归并 json-store 原子写口径）；过期清理", async () => {
+  const { mkdtempSync, existsSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const dir = mkdtempSync(join(tmpdir(), "nextbot-jobs-"));
-  const file = join(dir, "jobs.jsonl");
+  const file = join(dir, "jobs.json");
   try {
-    const { plane } = makePlane({ store: new JobStore({ filePath: file }) });
+    const store = new JobStore({ filePath: file });
+    const { plane } = makePlane({ store });
     await plane.invoke({ toolName: "travel", action: "route", args: { action: "route", to: "重庆" }, base: BASE });
+    const jobId = plane.jobs().all()[0]!.jobId;
+    store.flushPersistence();
     assert.equal(existsSync(file), true);
-    const lines = readFileSync(file, "utf8").trim().split("\n");
-    assert.equal(lines.length, 1);
     const loaded = new JobStore({ filePath: file });
-    const job = JSON.parse(lines[0]!) as { jobId: string };
-    assert.equal(loaded.get(job.jobId)?.status, "completed");
+    assert.equal(loaded.get(jobId)?.status, "completed");
     // 过期清理：24h 后终态记录被清理
-    const store = new JobStore();
+    const fresh = new JobStore();
     const jobRecord = plane.jobs().all()[0]!;
-    store.save({ ...jobRecord });
-    assert.equal(store.sweep(Date.now()), 0);
-    assert.equal(store.sweep(jobRecord.expiresAt + 1), 1);
-    assert.equal(store.get(jobRecord.jobId), undefined);
+    fresh.save({ ...jobRecord });
+    assert.equal(fresh.sweep(Date.now()), 0);
+    assert.equal(fresh.sweep(jobRecord.expiresAt + 1), 1);
+    assert.equal(fresh.get(jobRecord.jobId), undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

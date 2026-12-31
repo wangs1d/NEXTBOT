@@ -714,15 +714,67 @@ export class MemoryPrimaryStore {
 
   // ───────────────────────── FTS 投影 ─────────────────────────
 
+  /** 词元文档频率缓存（按 actor）：FTS 写入置脏，见 tokenDocumentFrequency。 */
+  private dfCache = new Map<string, { map: Map<string, number>; dirty: boolean }>();
+
+  private dfCacheFor(actorId: string): { map: Map<string, number>; dirty: boolean } {
+    let entry = this.dfCache.get(actorId);
+    if (!entry) {
+      entry = { map: new Map(), dirty: true };
+      this.dfCache.set(actorId, entry);
+    }
+    return entry;
+  }
+
+  /**
+   * 词元文档频率（2026-12-31）：actor 全部 FTS 文档里每个词元出现在多少条文档。
+   * 供上层做 IDF 加权覆盖率——「我的/记得」这类口语填充词在语料里到处都是，
+   * 权重自然趋零；「生日」这类字段词只在一两条事实里出现，权重自然最高。
+   * 语料自适应，无任何人工词表（替代本日曾用过的虚词表硬过滤方案）。
+   * 缓存到 FTS 写入时失效；文档量超上限时返回空表（上层回落无权重模式）。
+   */
+  tokenDocumentFrequency(actorId: string): Map<string, number> {
+    const entry = this.dfCacheFor(actorId);
+    if (!entry.dirty) return entry.map;
+    const rows = this.db
+      .prepare(`SELECT tokens FROM memory_fts WHERE actor_id = ? LIMIT 20000`)
+      .all(actorId) as Array<{ tokens: string }>;
+    if (rows.length >= 20000) return entry.map;
+    // 事件记忆有独立 FTS 表（memory_events_fts，agentic-memory/event-store 写入），
+    // 词汇表必须合并——否则「我叫」这类只出现在事件原话里的词会被误判成语料外
+    // （2026-12-31 实测导致「我叫什么名字」→ 姓名 事实被 IDF 覆盖率误杀）。
+    let eventRows: Array<{ tokens: string }> = [];
+    try {
+      eventRows = this.db
+        .prepare(`SELECT tokens FROM memory_events_fts WHERE actor_id = ? LIMIT 20000`)
+        .all(actorId) as Array<{ tokens: string }>;
+    } catch {
+      // 旧库无事件 FTS 表时忽略
+    }
+    const map = new Map<string, number>();
+    for (const r of [...rows, ...eventRows]) {
+      for (const t of new Set(r.tokens.split(" "))) {
+        if (t) map.set(t, (map.get(t) ?? 0) + 1);
+      }
+    }
+    entry.map = map;
+    entry.dirty = false;
+    return map;
+  }
+
   upsertFts(ownerKind: "fact" | "episode", ownerId: string, actorId: string, text: string): void {
     this.db.prepare(`DELETE FROM memory_fts WHERE owner_kind = ? AND owner_id = ? AND actor_id = ?`).run(ownerKind, ownerId, actorId);
     this.db
       .prepare(`INSERT INTO memory_fts(owner_kind, owner_id, actor_id, tokens, text) VALUES(?, ?, ?, ?, ?)`)
       .run(ownerKind, ownerId, actorId, ftsTokens(text).join(" "), text);
+    const entry = this.dfCacheFor(actorId);
+    entry.dirty = true;
   }
 
   deleteFts(ownerKind: "fact" | "episode", ownerId: string, actorId: string): void {
     this.db.prepare(`DELETE FROM memory_fts WHERE owner_kind = ? AND owner_id = ? AND actor_id = ?`).run(ownerKind, ownerId, actorId);
+    const entry = this.dfCacheFor(actorId);
+    entry.dirty = true;
   }
 
   /** FTS5 BM25 原始分：SQLite bm25() 越小越相关（通常为负数），这里统一返回「越大越相关」的 -bm25。 */

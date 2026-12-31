@@ -10,13 +10,12 @@ import {
 } from "./resident-profile.js";
 import type { MemoryFact } from "../memory-primary/types.js";
 import { factCandidate, understandingCandidate, type MemoryContextCandidate } from "./memory-context-candidate.js";
+import { collectProfileIntrospectionCandidates } from "./profile-introspection.js";
 import { profileFieldMatchesNeed, requestedProfileTimes, sensitiveMemoryAllowed } from "./memory-needs.js";
 import { persistMemoryInjectionTrace, recordMemoryInjectionTrace } from "./memory-injection-trace.js";
 import { contentRevision, readClaimMetadata } from "../agentic-memory/claim-metadata.js";
 import { getMemoryComponents } from "../agentic-memory/index.js";
 import { peekMemorySuppressionStore } from "../agentic-memory/memory-suppression.js";
-import { getMemoryDocStore, pickMemoryDocLines } from "../agentic-memory/memory-doc.js";
-import { buildEventRecallBlock } from "../agentic-memory/event-auto-recall.js";
 import { planMemoryRecall, type MemoryRecallPlan } from "./recall-planner.js";
 import { CAPABILITY_DOMAINS, type CapabilityDomain } from "./agent-capabilities.js";
 import { getAgentRuntimeConfig } from "./agent-runtime-config.js";
@@ -35,6 +34,7 @@ import {
 } from "../services/travel-prompt-snapshot.js";
 import type { ScheduleTaskService } from "../services/schedule-task-service.js";
 import { getChatThreadStore } from "../external-model/chat-thread-store.js";
+import { shortTermConfig } from "./short-term-config.js";
 import { getConversationTimelineService } from "../services/conversation-timeline.js";
 import { getTaskPlanStore, taskPlanKey } from "./task-plan-store.js";
 import type { VirtualPhoneService } from "../services/virtual-phone-service.js";
@@ -45,8 +45,15 @@ import type {
   ToolLoopAfterBatchInfo,
 } from "../external-model/types.js";
 import type { PersonalizationPromptSlice } from "../services/user-personalization/user-personalization-service.js";
-import { dedupeMemoryLines, semanticFingerprint } from "../services/memory-record-utils.js";
 import { compileMemoryContext } from "./memory-context-compiler.js";
+import {
+  buildRecallCandidatesFromBlock,
+  unifiedRecall,
+  unifiedRecallSync,
+  type UnifiedRecallResult,
+} from "./unified-recall.js";
+
+export { buildRecallCandidatesFromBlock };
 import {
   buildConversationCoverage,
   compileTurnShortTermContext,
@@ -55,7 +62,6 @@ import {
 import { markInjectedMemory } from "../services/memory-echo-guard.js";
 import type { ShortTermMemoryGatewayService } from "../services/short-term-memory-gateway.js";
 import { redactSensitiveText } from "../utils/redact.js";
-import { stripDisplayProtocol } from "../utils/stream-marker-guard.js";
 
 /**
  * 常驻核心画像已迁到独立模块（agent/resident-profile.ts，2026-12-27）：
@@ -72,29 +78,6 @@ function resolveResidentProfile(actorId: string): ResidentCoreProfile {
   } catch {
     return EMPTY_RESIDENT_PROFILE;
   }
-}
-
-/**
- * 追问锚点块（2026-10-10 语义化重写）：由模型判定的 reference 驱动。
- * 只说清「承接对象」帮指代对齐，不携带推进旧任务的压力——原「FU|anchor=...」
- * 密文 + 词表判定（把「你叫我什么？」误判成追问轮锚到上一条旅游回复）已退役。
- */
-function buildFollowUpAnchorFromUnderstanding(
-  understanding?: TurnUnderstanding,
-): string | undefined {
-  if (!understanding || understanding.reference === "none") return undefined;
-  const target =
-    understanding.reference === "prev_assistant"
-      ? "你（Agent）上一条回复"
-      : understanding.reference === "prev_user_request"
-        ? "用户自己上一条请求"
-        : "更早的对话/长期记忆";
-  return [
-    `【追问锚点】模型判定：用户这句话在承接${target}。`,
-    "- 回应本句前先对齐承接对象（它指什么、哪个方案、哪个对象），别答成新话题；",
-    "- 若用户本句实际开启了新话题，直接回应新话题，绝不把旧话题硬扯进来；",
-    "- 锚点只影响指代消解，不构成继续旧任务的承诺。",
-  ].join("\n");
 }
 
 /**
@@ -235,25 +218,6 @@ function compactSchemaField(text: string, maxChars: number): string {
   return `${trimmed.slice(0, Math.max(0, maxChars - 3)).trimEnd()}...`;
 }
 
-function splitPromptLines(block: string | undefined): string[] {
-  return (block ?? "")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-}
-
-function dedupePromptBlock(block: string | undefined, existingFingerprints: Set<string>): string | undefined {
-  if (!block) return undefined;
-  const lines = dedupeMemoryLines(splitPromptLines(block), { preferLatest: false });
-  const kept = lines.filter((line) => {
-    const fp = conversationFingerprint(line) || semanticFingerprint(line) || line;
-    if (existingFingerprints.has(fp)) return false;
-    existingFingerprints.add(fp);
-    return true;
-  });
-  return kept.length > 0 ? kept.join("\n") : undefined;
-}
-
 /**
  * 本轮寻址块（2026-09-29 P0-1 缓存优化）：用户最新消息命中的理解话题/事实
  * 字段清单，沉底注入动态层。等价承接旧版「← 本轮提问相关，基于此回答」的
@@ -343,6 +307,8 @@ export function formatNarrativeRecallPrompt(text: string | undefined): string | 
 
 export type BuildPromptContextInput = {
   actorId: string;
+  /** 统一召回权威源预取结果（agent-core 异步预取；缺省走同步本地降级） */
+  unifiedRecall?: UnifiedRecallResult;
   profileRecall?: ProfileRecallPacket;
   sessionId?: string;
   userText?: string;
@@ -362,18 +328,12 @@ export type BuildPromptContextInput = {
    */
   threadMessageCount?: number;
   /**
-   * 本轮语义理解标记（2026-10-10 词表判定退役）：L1 路由 LLM 产出的追问锚定/
-   * 记忆召回/日程/旅行等语境标记。追问锚点、scheduleSnapshot、travelState、
-   * 各上下文块压缩档统一读取本轮语义理解；缺省（路由失败）时按普通轮处理。
+   * 本轮语义理解标记（2026-10-10 词表判定退役）：L1 路由 LLM 产出的追问/召回/
+   * 日程/旅行等语境标记。scheduleSnapshot/travelState/各上下文块压缩档统一读取
+   * 本轮语义理解；缺省（路由失败）时按普通轮处理。
    */
   understanding?: TurnUnderstanding;
   recallPlan?: MemoryRecallPlan;
-  /**
-   * 当前工作记忆摘要（来自 WorkingMemoryCortex.toSummary）。
-   * 作为独立块注入 system prompt，不再拼入 narrativeRecall，
-   * 避免被 formatNarrativeRecallPrompt 的条目上限截断或块结构被拍平。
-   */
-  workingMemorySummary?: string;
   onToolLoopAfterBatch?: (info: ToolLoopAfterBatchInfo) => void;
   /** 深度优化：用户画像（来自 OnlineLearningCortex），注入 prompt 让 LLM 感知用户偏好/习惯/否定模式 */
   userPattern?: {
@@ -568,7 +528,7 @@ export class PromptContextBuilder {
   private assembleMemory(input: BuildPromptContextInput): AgentPromptMemoryContext {
     const config = getAgentRuntimeConfig();
     const userText = input.userText?.trim() ?? "";
-    // 本轮语义理解标记（L1 路由产出）：追问/锚定/日程/旅行判定全部读此处，
+    // 本轮语义理解标记（L1 路由产出）：追问/日程/旅行判定读此处，
     // 缺省（路由失败）按「无特殊处理」执行——误注入=串台，漏注入=少点可选上下文。
     // 本变量是本轮路由语义，与长期用户理解档案的候选不同。
     const turnUnderstanding = input.understanding;
@@ -598,11 +558,6 @@ export class PromptContextBuilder {
     // 长期记忆读路径：按轮召回 typed 候选，经编译器裁决进动态层；常驻核心画像
     // （称呼/沟通偏好/理解/配偶/宠物/计划/作息/饮食偏好）单独走 resident-profile
     // 快照进稳定层最底部（2026-12-27），与本轮召回互不占预算、互不双写。
-    // 追问锚点（2026-10-10 语义化重写）：原「FU|anchor=...」密文 + 词表判定退役。
-    // 仅当模型判定本轮话头锚定上文（reference ≠ none）时注入，锚文本改用自然
-    // 语言说清「承接对象」——只解决指代对齐，不催促推进旧任务（「你叫我什么？」
-    // 被硬编码判成追问轮、锚到上一条旅游回复导致答非所问的教训）。
-    const followUpAnchor = buildFollowUpAnchorFromUnderstanding(turnUnderstanding);
     // 行程状态热层：仅模型判定本轮在问行程/旅行时注入一行回执列表（目的地/日期/planId），
     // 完整明细不进上下文，由 travel.get-itinerary 按需回查（见 travel-prompt-snapshot.ts）
     const travelState =
@@ -615,10 +570,12 @@ export class PromptContextBuilder {
         : undefined;
     // 追问场景扩容：900 → 1500 字，保留更多任务脉络
     const shortTermTaskContextLimit = followUpTurn ? 1500 : 900;
+    // 2026-12-31 终稿：每轮只取 STM 的「轮次引导」（短 ping / 悬空问句抑制 / 话题切换信号）；
+    // active/paused/completed 任务上下文与自由文本工作记忆不再进入每轮 prompt。
     const shortTermTaskContext =
       input.sessionId && this.deps.shortTermMemoryGateway
         ? compactPromptBlock(
-            this.deps.shortTermMemoryGateway.buildPromptContext(input.sessionId, userText, turnUnderstanding),
+            this.deps.shortTermMemoryGateway.buildPromptContext(input.sessionId, userText, turnUnderstanding, "guidance"),
             shortTermTaskContextLimit,
           )
         : undefined;
@@ -634,32 +591,53 @@ export class PromptContextBuilder {
     const hasKnownUser = (components.factStore?.getActiveFacts(input.actorId).length ?? 0) > 0 ||
       (components.primary?.listFacts(input.actorId, { status: "active", limit: 1 }).length ?? 0) > 0 ||
       (components.understandingStore?.getActiveUnderstandings(input.actorId).length ?? 0) > 0;
-    // 仿人记忆连续性：提升阈值让更多召回记忆能被 LLM 看到，避免关键上下文被截断
-    const narrativeRecall = compactPromptBlock(formatNarrativeRecallPrompt(input.narrativeRecall), 800);
-    // 工作记忆只保留线程未覆盖的状态；近期原文与 rolling recap 由线程窗口唯一提供。
-    const workingMemorySummaryLimit = followUpTurn ? 300 : 600;
-    const rawWorkingMemorySummary = compactPromptBlock(
-      input.workingMemorySummary ? stripDisplayProtocol(input.workingMemorySummary) : input.workingMemorySummary,
-      workingMemorySummaryLimit,
-    );
+    // 2026-12-31 统一召回权威源：所有召回来源（会话原话/跨会话/主库事实与情景/
+    // 程序性记忆/事件/旧块）只由 unified-recall 一个入口融合、去重、排序后返回一次；
+    // builder 不再自己检索或逐通道拼候选。agent-core 已在首字前异步预取（含语义），
+    // 直接调用装配的旧路径走同步本地降级（不含异步语义主库召回）。
     let conversationCoverage = buildConversationCoverage([]);
+    let windowText = "";
     if (input.sessionId) {
       try {
-        conversationCoverage = buildConversationCoverage(getChatThreadStore().thread(input.sessionId, ""));
+        const threadMessages = getChatThreadStore().thread(input.sessionId, "");
+        conversationCoverage = buildConversationCoverage(threadMessages);
+        // 当前窗口文本供统一召回做「窗口优先去重」；窗口条数上限与裁剪配置同源。
+        windowText = threadMessages
+          .slice(-shortTermConfig().maxMessages)
+          .map((msg) => (typeof msg.content === "string" ? msg.content : ""))
+          .filter(Boolean)
+          .join("\n");
       } catch {
         // 覆盖账本读取失败时保持空集，不影响主回复；不会转而注入第二份近期历史。
       }
     }
+    let recallCandidates: MemoryContextCandidate[] = [];
+    if (input.unifiedRecall) {
+      recallCandidates = input.unifiedRecall.candidates;
+    } else if (input.plane === "chat" && userText) {
+      try {
+        const fallback = unifiedRecallSync({
+          actorId: input.actorId,
+          sessionId: input.sessionId,
+          query: userText,
+          scene: "prompt",
+          understanding: input.understanding,
+          legacyNarrativeBlock: input.narrativeRecall ? formatNarrativeRecallPrompt(input.narrativeRecall) : undefined,
+          deps: {
+            gateway: this.deps.shortTermMemoryGateway ?? null,
+            windowText,
+          },
+        });
+        recallCandidates = fallback.candidates;
+      } catch {
+        // 召回失败不阻塞主回复
+      }
+    }
     const shortTerm = compileTurnShortTermContext({
       coverage: conversationCoverage,
-      workingMemorySummary: rawWorkingMemorySummary,
       sessionTaskContext: shortTermTaskContext,
     });
-    const workingMemorySummary = shortTerm.workingMemorySummary;
     const sessionTaskContext = shortTerm.sessionTaskContext;
-    // followUpAnchor 追问场景扩容：180 → 400 字，增加指代消解线索
-    const followUpAnchorLimit = followUpTurn ? 400 : 180;
-    const compactFollowUpAnchor = compactPromptBlock(followUpAnchor, followUpAnchorLimit);
     const compactTravelState = compactPromptBlock(travelState, 300);
     // 手机端对话式首启引导（2026-11-07）优先：账号级状态机给出「该接哪一步」
     // 的意图（只给状态，不教措辞），跑完自动消失。引导未激活时回退到原来的
@@ -705,8 +683,6 @@ export class PromptContextBuilder {
       console.log(`[PromptContextBuilder] 任务步骤注入失败（忽略）: ${err}`);
     }
 
-    const seenMemory = new Set<string>(conversationCoverage.fingerprints);
-    const dedupedNarrativeRecall = dedupePromptBlock(narrativeRecall, seenMemory);
     // 对话时间线事实：首次对话/累计轮次/最近对话（ConversationTimelineService，
     // 每轮 turn-lifecycle 更新；无记录返回 null 零注入）。
     let conversationTimeline: string | undefined;
@@ -739,30 +715,6 @@ export class PromptContextBuilder {
         turnAside = this.turnAsideProvider(input.actorId) ?? undefined;
       } catch (err) {
         console.log(`[PromptContextBuilder] 顺嘴机会注入失败（忽略）: ${err}`);
-      }
-    }
-
-    // 事件回忆（L0）：只在对话面、用户出现时间回溯意图且命中真实事件时注入；
-    // 无命中零注入，失败静默（事件层不可用不影响本轮 prompt）。
-    let eventRecallBlock: string | undefined;
-    if (input.plane === "chat" && recallPlan.channels.includes("event")) {
-      try {
-        eventRecallBlock = buildEventRecallBlock(input.actorId, userText, input.understanding);
-      } catch (err) {
-        console.log(`[PromptContextBuilder] 事件回忆注入失败（忽略）: ${err}`);
-      }
-    }
-
-    // 长尾事实召回（structured_facts tail:*）：用户过去表达过的偏好/习惯，
-    // 仅在与本轮话题强相关时带出；定位是往事背景，不是本轮指令。
-    let tailFactsRecallBlock: string | undefined;
-    if (input.plane === "chat" && recallPlan.channels.includes("tailFacts") && !getMemoryComponents().primary) {
-      try {
-        tailFactsRecallBlock =
-          getMemoryComponents().factStore?.renderTailRecallBlock(input.actorId, userText) ??
-          undefined;
-      } catch (err) {
-        console.log(`[PromptContextBuilder] 长尾事实召回失败（忽略）: ${err}`);
       }
     }
 
@@ -802,16 +754,9 @@ export class PromptContextBuilder {
         ? { relationshipGuidance: input.personalization.relationshipGuidance }
         : {}),
       ...(agentCaps ? { agentCaps } : {}),
-      ...(dedupedNarrativeRecall
-        ? { narrativeRecall: dedupedNarrativeRecall }
-        : {}),
-      ...(eventRecallBlock ? { eventRecall: eventRecallBlock } : {}),
-      ...(tailFactsRecallBlock ? { tailFactsRecall: tailFactsRecallBlock } : {}),
       // 原始线程已覆盖的近期对话不会在这里产生第二份 Prompt 表示。
-      ...(workingMemorySummary ? { workingMemorySummary } : {}),
       ...(onboardingHint ? { onboardingHint } : {}),
       ...(interruptedContext ? { interruptedContext: interruptedContext } : {}),
-      ...(compactFollowUpAnchor ? { followUpAnchor: compactFollowUpAnchor } : {}),
       // 会话步骤（TaskPlan）仍只进动态层；待办/目标/日程/提醒回执已整体下线。
       ...(taskPlanBlock ? { taskPlan: taskPlanBlock } : {}),
       ...(compactTravelState ? { travelState: compactTravelState } : {}),
@@ -843,7 +788,7 @@ export class PromptContextBuilder {
     // a projection, not a second fact authority. Lists must not bypass selection/budget.
     const compiled = compileMemoryContext(promptMemory,
       Date.now(), recallPlan.budgetChars, {
-        candidates: typedCandidates,
+        candidates: [...typedCandidates, ...recallCandidates],
         conversationFingerprints: conversationCoverage.fingerprints,
         residentFingerprints: new Set(residentProfile.fingerprints),
       });
@@ -921,6 +866,14 @@ export class PromptContextBuilder {
       const primaryHasData = primaryActiveFields.size > 0;
       // 主库长期事实不再每轮预取；本轮事实画像只走稳定层常驻核心画像，其余由模型按需调 brain.recall
       const primarySync = { candidates: [] as MemoryContextCandidate[], activeCurrentFields: primaryHasData ? primaryActiveFields : new Set<string>() };
+      // 画像元问题（"你对我的了解"）：概览型查询不走 top-k 检索，直接读画像全量
+      // 投影视图（2026-12-31）。命中即显式画像请求；常驻块已有的事实随后统一剔除。
+      if (primary && primaryHasData) {
+        for (const c of collectProfileIntrospectionCandidates(primary, input.actorId, query)) {
+          if (c.field && suppressed.has(c.field)) continue;
+          result.set(c.id, c);
+        }
+      }
       const isLegacyFact = (c: MemoryContextCandidate) => c.source === "fact" && c.kind !== "memory_primary" && c.field &&
         c.temporal === "current" && primarySync.activeCurrentFields.has(c.field);
       for (const candidate of packet?.candidates ?? []) {
@@ -969,33 +922,8 @@ export class PromptContextBuilder {
         result.set(edge.id, { id: edge.id, source: "relationship", section: "state", text: `用户的${edge.subKind ?? edge.kind}：${entity.canonicalName}`,
           explicit: true, relevance: 0.94, reason: "explicit_relationship", confidence: Math.min(edge.confidence, entity.confidence), metadata: readClaimMetadata(null) });
       }
-      // 程序性记忆（做事规则）和「我和他之间」记忆行与其它候选一起进编译器：
-    // 统一走预算/去重/injection trace/回声防护，不再在编译后直接追加。
-    try {
-      const primaryForRecall = components.primary;
-      if (primaryForRecall && query) {
-        const procs = primaryForRecall.searchProcedures(input.actorId, query, { limit: 3 });
-        for (const p of procs) {
-          const id = `proc:${p.id}`;
-          result.set(id, {
-            id, source: "recall", section: "recall",
-            text: `用户此前的做事要求（仅在适用时照做）：${p.instruction}`,
-            relevance: 0.84, reason: "procedure", explicit: false, updatedAt: p.updatedAt,
-          });
-        }
-      }
-      if (query) {
-        const docLines = pickMemoryDocLines(getMemoryDocStore().peekText(input.actorId), query, 3);
-        for (const line of docLines) {
-          const id = `mdoc:${contentRevision(line)}`;
-          result.set(id, {
-            id, source: "recall", section: "recall",
-            text: `我们之间：${line}`,
-            relevance: 0.8, reason: "memory_doc", explicit: false,
-          });
-        }
-      }
-    } catch { /* 附加候选失败不影响主召回 */ }
+      // 程序性记忆与「我和他之间」记忆行已收口到统一召回权威源（unified-recall），
+      // 不再在此处单独产出 recall 候选。
     const interests = this.interestListProvider?.(input.actorId);
       for (const raw of interests?.split("\n") ?? []) {
         const topic = raw.replace(/^[-*]\s*/, "").split(/[：:（(｜|]/)[0]?.trim();
@@ -1123,11 +1051,8 @@ export class PromptContextBuilder {
       residentProfile: redact(ctx.residentProfile),
       memoryCurrentState: redact(ctx.memoryCurrentState),
       memoryRecall: redact(ctx.memoryRecall),
-      narrativeRecall: redact(ctx.narrativeRecall),
       taskContext: redact(ctx.taskContext),
       travelState: redact(ctx.travelState),
-      workingMemorySummary: redact(ctx.workingMemorySummary),
-      journalRecall: redact(ctx.journalRecall),
     };
   }
 
@@ -1138,13 +1063,11 @@ export class PromptContextBuilder {
       Boolean(memory.memoryCurrentState) ||
       Boolean(memory.memoryRecall) ||
       Boolean(memory.agentCaps) ||
-      Boolean(memory.narrativeRecall) ||
       Boolean(memory.interruptedContext) ||
       Boolean(memory.userLocation) ||
       Boolean(memory.taskContext) ||
       Boolean(memory.relationshipGuidance) ||
       Boolean(memory.toneGuidance) ||
-      Boolean(memory.followUpAnchor) ||
       Boolean(memory.travelState) ||
       Boolean(memory.toolPlan) ||
       Boolean(memory.skillIndex) ||
@@ -1152,7 +1075,6 @@ export class PromptContextBuilder {
       Boolean(memory.currentTime) ||
       Boolean(memory.deviceEnvironment) ||
       Boolean(memory.clientSurfaces) ||
-      Boolean(memory.workingMemorySummary) ||
       Boolean(memory.semanticIntent)
     );
   }

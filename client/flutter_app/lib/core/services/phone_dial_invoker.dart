@@ -1,12 +1,13 @@
 import "package:flutter/foundation.dart";
 import "package:flutter/services.dart";
+import "package:url_launcher/url_launcher.dart";
 
 /// 手机桥接拨号的原生通道包装。
 ///
 /// 与 Android 端 [PhoneBridgePlugin]（Kotlin）配套：
 /// `dial` 拉起原生拨号确认窗，用户确认后 ACTION_CALL/ACTION_DIAL，
-/// 返回 `{ok, state, ...}`；任何异常都归一化为 `{ok: false, error: ...}`，
-/// 不会向调用方抛出——调用方（PhoneBridgeService）拿结果直接回执服务端。
+/// 返回 `{ok, state, ...}`；`mode: "dialpad"` 时只把号码放进系统拨号盘（用户自己拨）。
+/// 任何异常都归一化为 `{ok: false, error: ...}`，不会向调用方抛出。
 class PhoneDialInvoker {
   PhoneDialInvoker._();
 
@@ -46,6 +47,27 @@ class PhoneDialInvoker {
       return <String, dynamic>{"ok": false, "error": "native_channel_missing"};
     } catch (e) {
       return <String, dynamic>{"ok": false, "error": "dial_exception:$e"};
+    }
+  }
+
+  /// 把号码填进系统拨号盘（`ACTION_DIAL` 预填，不直接呼出）：2026-12-31 用户定，
+  /// 快递卡/详情页的「联系快递员」一律走这里。原生不可用（非安卓 / 无插件）时
+  /// 回落 `tel:` 链接；两者都不行返回 false，由调用方把号码提示给用户。
+  static Future<bool> openDialPad({
+    required String number,
+    String contactName = "",
+  }) async {
+    final Map<String, dynamic> r = await dial(
+      number: number,
+      contactName: contactName,
+      reason: "快递员联系",
+      mode: "dialpad",
+    );
+    if (r["ok"] == true) return true;
+    try {
+      return await launchUrl(Uri.parse("tel:$number"), mode: LaunchMode.externalApplication);
+    } catch (_) {
+      return false;
     }
   }
 }

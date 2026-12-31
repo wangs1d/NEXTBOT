@@ -21,6 +21,8 @@ import { BROWSER_SESSION_SITES } from "./browser-session-sites.js";
 import { platformSupportsCheckout } from "./shopping-platforms/index.js";
 import { stableCardId } from "./card-identity.js";
 import { rideMap3dEnabled } from "./ride-map-config.js";
+import { buildParcelTrackingCardFromView } from "./parcel-tracking/parcel-card.js";
+import type { ParcelTrackedView } from "./parcel-tracking/parcel-record.js";
 
 /** 与 agent-result-formatter 的 items 类型推断一致：check/warn/num；条目只承载展示内容，不带网页跳转链接 */
 export interface ToolCardItem {
@@ -40,6 +42,8 @@ export interface ToolCardPayload {
   title: string;
   items: ToolCardItem[];
   footer?: string;
+  /** 场景自带语义 cardId（如行程需求卡 req_days、快递卡 parcel_<单号>）；缺省内容寻址生成 */
+  cardId?: string;
   /** 前端 _SpecializedCard 的卡型：weather/schedule/wallet/order/file 或空串=通用 */
   cardType: string;
   /** product_compare 卡：分侧大图头部（A/B 两列并排，试色/商品图） */
@@ -489,7 +493,43 @@ function buildFlyaiDiscoverCard(r: Record<string, unknown>): ToolCardPayload | n
   };
 }
 
+/**
+ * 快递单号查询/登记（parcel.track）→ `parcel_tracking` 卡（2026-12-31）。
+ *
+ * 与主动推送、动态页共用 `buildParcelTrackingCardFromView` 的载荷（extra.parcels
+ * 里是同一份 ParcelTrackedView + badge），手机端 ParcelTrackingCard 直接渲染。
+ * 工具回执里的 `parcel` 为空/缺单号时返回 null（调用方回退文本）。
+ */
+function buildParcelTrackCard(r: Record<string, unknown>): ToolCardPayload | null {
+  const raw = r.parcel;
+  if (!raw || typeof raw !== "object") return null;
+  const view = raw as Record<string, unknown>;
+  if (!str(view.trackingNo)) return null;
+  const provider = str(r.provider);
+  const card = buildParcelTrackingCardFromView(view as unknown as ParcelTrackedView, {
+    ...(provider ? { provider } : {}),
+    timeline: true,
+  });
+  const items: ToolCardItem[] = (card.items ?? [])
+    .filter((it) => str(it?.text))
+    .map((it) => ({ type: "num" as const, text: String(it.text) }));
+  if (items.length === 0) {
+    // 暂无轨迹（刚下单未揽收）：卡面仍要给一条兜底文案，否则 decideToolCards 会跳过空卡
+    items.push({ type: "num", text: card.footer || "已登记，等待物流轨迹" });
+  }
+  return {
+    title: card.title,
+    items,
+    ...(card.footer ? { footer: card.footer } : {}),
+    cardType: "parcel_tracking",
+    extra: card.extra,
+    cardId: card.cardId,
+  };
+}
+
 const BUILDERS: Record<string, ToolCardBuilder> = {
+  // 快递单号查询/登记（2026-12-31）：对话里给出单号 → 查物流 + 接入后台监测
+  "parcel.track": buildParcelTrackCard,
   /**
    * 注意（2026-11-05 用户定稿）：search_web **不再注册 builder**。
    * 搜索回执只作为模型上下文，正文由模型自己总结；不允许出现「搜索结果」卡、

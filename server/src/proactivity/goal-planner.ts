@@ -98,6 +98,41 @@ export type AdvanceOutcome =
   | { ok: true; action: "finished"; summary: string }
   | { ok: false; error: string };
 
+/** 推进成功分支（建档即开跑回执用：createPlan.autoAdvance 只可能是这些） */
+export type AdvanceSuccessOutcome = Exclude<AdvanceOutcome, { ok: false }>;
+
+/** 建档即开跑的推进结果摘要（序列化给模型；finished 无 step）。两个对话入口（goal.plan.create / plan.write 提升）共用。 */
+export function describeAutoAdvance(outcome: AdvanceSuccessOutcome): Record<string, unknown> {
+  switch (outcome.action) {
+    case "dispatched":
+      return { action: outcome.action, step: outcome.step.title, stepStatus: outcome.step.status, remaining: outcome.remaining };
+    case "awaiting_confirm":
+    case "blocked":
+      return { action: outcome.action, step: outcome.step.title, stepStatus: outcome.step.status, reason: outcome.reason };
+    case "already_doing":
+      return { action: outcome.action, step: outcome.step.title, stepStatus: outcome.step.status };
+    case "finished":
+      return { action: outcome.action, summary: outcome.summary };
+  }
+}
+
+/** 建档即开跑的回执提示（按推进结果给模型对应的复述口径）。两个对话入口共用同一份口径。 */
+export function autoAdvanceHint(outcome: AdvanceSuccessOutcome | undefined): string {
+  if (!outcome) return "已立长期目标（跨会话推进、有每日预算）。向用户复述拆步结果（一两句），外部动作会先征求意见";
+  switch (outcome.action) {
+    case "dispatched":
+      return `已立长期目标，第 1 步「${outcome.step.title}」已在后台开跑。向用户一句话复述即可，外部动作会先征求意见`;
+    case "awaiting_confirm":
+      return `已立长期目标；第 1 步「${outcome.step.title}」涉及外部操作，先征求用户同意（同意后 goal_advance 带 confirmExternal=true 放行）`;
+    case "blocked":
+      return `已立长期目标；第 1 步「${outcome.step.title}」暂无法开跑：${outcome.reason}。向用户如实说明即可`;
+    case "finished":
+      return "已立长期目标且已全部完成。向用户复述结果";
+    default:
+      return "已立长期目标（跨会话推进、有每日预算）。向用户复述拆步结果（一两句），外部动作会先征求意见";
+  }
+}
+
 /** 单计划步骤上限（防一步计划拆成一百步的滥用） */
 const MAX_STEPS = 12;
 /** 自动放行外部步骤的总开关（默认关：外部动作必须用户确认） */
@@ -140,7 +175,13 @@ export class GoalPlanner {
     successCriteria?: string;
     /** 模板 id（命中时记录，供成本报告归因） */
     templateId?: string;
-  }): { ok: true; goal: GoalRecord } | { ok: false; error: string } {
+    /**
+     * 建档即开跑（2026-12-31，对话路径专用）：创建成功后立即推进第一步，
+     * 外部敏感步骤照旧进 awaiting_confirm 等用户点头。目标页等非对话路径
+     * 不传（保持「页面改完由用户自己点继续推进」的既有口径）。
+     */
+    autoAdvance?: boolean;
+  }): { ok: true; goal: GoalRecord; autoAdvance?: AdvanceSuccessOutcome } | { ok: false; error: string } {
     const title = String(input.title ?? "").trim();
     let rawSteps = (input.steps ?? []).map((s) => String(s ?? "").trim()).filter(Boolean);
     if (!title) return { ok: false, error: "缺少 title（目标一句话）" };
@@ -195,7 +236,17 @@ export class GoalPlanner {
         rec.salience = rec.salience ?? 1;
       }
     }
-    return { ok: true, goal: this.deps.goalBoard.get(goal.goalId) ?? goal };
+    const finalGoal = this.deps.goalBoard.get(goal.goalId) ?? goal;
+    // 建档即开跑（对话路径）：不等 GoalRunner 下一跳（最长 30min），当轮就把
+    // 第一步派出去。推进结果原样带回给模型（dispatched/awaiting_confirm/blocked），
+    // 由它向用户一句话复述；敏感闸门/预算/通道不可用的兜底全在 advance 内。
+    if (input.autoAdvance) {
+      const outcome = this.advance(finalGoal.goalId, input.actorId);
+      return outcome.ok
+        ? { ok: true, goal: finalGoal, autoAdvance: outcome }
+        : { ok: true, goal: finalGoal };
+    }
+    return { ok: true, goal: finalGoal };
   }
 
   /** 某 actor 的全部计划（活跃在前，最近更新优先） */

@@ -11,6 +11,7 @@
         "autoDesignWidth": true
       },
       "colorMode": "auto",
+      "isDynamic": true,
       "isDefault": false,
       "updateEnabled": true,
       "updateDuration": 1,
@@ -20,7 +21,27 @@
       ]
     },
     {
-      "name": "widget_2x4",
+      "name": "widget_2x2_c",
+      "displayName": "$string:widget_2x2_c_name",
+      "description": "$string:widget_2x2_c_desc",
+      "src": "ets/widget/Widget2x2C.ets",
+      "uiSyntax": "arkts",
+      "window": {
+        "designWidth": 720,
+        "autoDesignWidth": true
+      },
+      "colorMode": "auto",
+      "isDynamic": true,
+      "isDefault": false,
+      "updateEnabled": true,
+      "updateDuration": 1,
+      "defaultDimension": "2*2",
+      "supportDimensions": [
+        "2*2"
+      ]
+    },
+    {
+      "name": "widget_4x2",
       "displayName": "$string:widget_4x2_name",
       "description": "$string:widget_4x2_desc",
       "src": "ets/widget/Widget4x2.ets",
@@ -30,7 +51,48 @@
         "autoDesignWidth": true
       },
       "colorMode": "auto",
+      "isDynamic": true,
       "isDefault": true,
+      "updateEnabled": true,
+      "updateDuration": 1,
+      "defaultDimension": "2*4",
+      "supportDimensions": [
+        "2*4"
+      ]
+    },
+    {
+      "name": "widget_4x2_b",
+      "displayName": "$string:widget_4x2_b_name",
+      "description": "$string:widget_4x2_b_desc",
+      "src": "ets/widget/Widget4x2B.ets",
+      "uiSyntax": "arkts",
+      "window": {
+        "designWidth": 720,
+        "autoDesignWidth": true
+      },
+      "colorMode": "auto",
+      "isDynamic": true,
+      "isDefault": false,
+      "updateEnabled": true,
+      "updateDuration": 1,
+      "defaultDimension": "2*4",
+      "supportDimensions": [
+        "2*4"
+      ]
+    },
+    {
+      "name": "widget_4x2_c",
+      "displayName": "$string:widget_4x2_c_name",
+      "description": "$string:widget_4x2_c_desc",
+      "src": "ets/widget/Widget4x2C.ets",
+      "uiSyntax": "arkts",
+      "window": {
+        "designWidth": 720,
+        "autoDesignWidth": true
+      },
+      "colorMode": "auto",
+      "isDynamic": true,
+      "isDefault": false,
       "updateEnabled": true,
       "updateDuration": 1,
       "defaultDimension": "2*4",

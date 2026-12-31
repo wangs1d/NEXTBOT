@@ -1,27 +1,26 @@
-import "dart:async";
-
 import "package:flutter/material.dart";
-import "package:flutter/services.dart";
 
 import "../../core/utils/agent_result_parser.dart";
 import "../../mobile_ui/mobile_theme.dart";
 
-/// 快递追踪卡（`cardType = parcel_tracking`）—— 2026-12-13，照设计稿图 1。
+/// 快递追踪卡（`cardType = parcel_tracking`）—— 2026-12-13 建，2026-12-31 精简。
 ///
 /// 一份数据源、三个出口：
 ///   1. 主对话：主动推送（done 帧 pushedCards）与工具结果（parcel.track/list）都落到这里；
-///   2. 动态页「快递/物流」页：每个运单一张卡 + 首张带节点时间轴；
+///   2. 动态页「快递/物流」页：每个运单一张卡（同款精简版式）；
 ///   3. 历史回填：重开 App 后卡片从 WAL 的 pushedCards 还原，渲染路径与当轮完全一致。
 ///
-/// 结构（自上而下）：
-///   承运商色块（色 + 简写，不引图片资源）+ 名称 + 状态角标
-///   运单号 · 柜机/驿站 · 时间行
-///   分割线
-///   大号取件码（待取件时）
-///   两个按钮：待取件「复制取件码 / 导航去取件」；其余「联系快递员 / 查看物流」
+/// 卡面只放**现在就要知道**的几件事（2026-12-31 用户定：卡要简洁，详细轨迹去详情页看）：
+///   ① 抬头：承运商字标（品牌色圆角块 + 名称简写，纯客户端绘制）+ 名称 + 状态角标
+///   ② 待取件：大号取件码 + 取件点（一行）+ 保管提醒
+///      其他状态：最新一条动态（最多两行）+ 时间
+///   ③ 待取件：「复制取件码」；其余：「联系快递员」「查看物流」
+/// 整张卡可点 = 「查看物流」→ 打开快递详情页（`ParcelDetailPage`，经宿主 `local.viewParcel`）。
+/// 运单号、完整时间轴、快递员卡一律在详情页，卡里不画；「导航去取件」已按用户要求去掉。
+/// 「已取件」手动按钮已去掉（2026-12-31 用户定）：取件状态由数据源自动更新，不让用户手点。
 ///
-/// 卡内动作全部是**本地动作**（`local.copy` / `local.navigate` / `local.call`），
-/// 不产生消息、不依赖服务端；「已取件」走 POST /api/dynamics/parcels/picked。
+/// 卡内动作全部是**本地动作**（`local.copy` / `local.viewParcel` / `local.call`），
+/// 不产生消息、不依赖服务端。
 /// 动作经 [onUserAction] 交回宿主（手机会话控制器拦截 local.*），
 /// 本组件自己不直接发网络请求——预览/动态页可只读渲染。
 class ParcelTrackingCard extends StatelessWidget {
@@ -29,8 +28,6 @@ class ParcelTrackingCard extends StatelessWidget {
     super.key,
     required this.data,
     this.onUserAction,
-    this.onPicked,
-    this.showTimeline = true,
     this.compact = false,
   });
 
@@ -38,12 +35,6 @@ class ParcelTrackingCard extends StatelessWidget {
 
   /// 卡内动作（payload 里带 `cardAction: local.*`）；为 null 时按钮只在可本地执行的动作上可用
   final void Function(AgentResultAction action, {required AgentResultData cardData})? onUserAction;
-
-  /// 「已取件」回调（宿主负责 POST 并刷新）；为 null 时该按钮不出现
-  final Future<void> Function(String trackingNo)? onPicked;
-
-  /// 是否画节点时间轴（推送卡只画首张；动态页首张带时间轴）
-  final bool showTimeline;
 
   /// 紧凑模式（列表内多张卡时收窄间距）
   final bool compact;
@@ -80,26 +71,21 @@ class ParcelTrackingCard extends StatelessWidget {
     final Object? hintRaw = data.extra?["hint"];
     final String hintText = (hintRaw ?? "").toString();
     final String provider = (data.extra?["provider"] ?? "").toString();
-    bool timelinePainted = false;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         for (int i = 0; i < views.length; i += 1)
           Builder(builder: (BuildContext context) {
             final ParcelCardView v = views[i];
-            final bool withTimeline = showTimeline && !timelinePainted && v.timeline.isNotEmpty;
-            if (withTimeline) timelinePainted = true;
             return Padding(
               padding: EdgeInsets.only(top: i == 0 || !compact ? 0 : 8),
               child: _ParcelCardBody(
                 p: p,
                 view: v,
-                showTimeline: withTimeline,
                 provider: provider,
                 hint: i == 0 && hintText.isNotEmpty ? hintText : null,
                 onTapAction: (AgentResultAction action) =>
                     onUserAction?.call(action, cardData: data),
-                onPicked: onPicked,
               ),
             );
           }),
@@ -116,10 +102,13 @@ class ParcelCardView {
     this.carrierName,
     this.carrierShort = "",
     this.carrierColor,
+    this.carrierLogo,
+    this.currentCity,
     this.status = "in_transit",
     this.statusLabel = "",
     this.pickupCode,
     this.pickedUp = false,
+    this.itemLabel,
     this.lockerName,
     this.lockerAddress,
     this.freeUntil,
@@ -138,10 +127,19 @@ class ParcelCardView {
   final String? carrierName;
   final String carrierShort;
   final Color? carrierColor;
+
+  /// 承运商品牌 logo（菜鸟接口 cpLogUrl；2026-12-31 用户定：卡片统一用自绘字标，
+  /// 不再加载外部图片——菜鸟给京东的是一张卡通图不是字标，各家的图风格也不统一）
+  final String? carrierLogo;
+
+  /// 包裹当前所在城市（菜鸟 currentAddress，城市级，如「黔西南州」）
+  final String? currentCity;
   final String status;
   final String statusLabel;
   final String? pickupCode;
   final bool pickedUp;
+  /// 商品名（2026-12-31）：卡面「买的是什么」小组件；服务端自动识别，拿不到为 null 不显示
+  final String? itemLabel;
   final String? lockerName;
   final String? lockerAddress;
   final String? freeUntil;
@@ -166,9 +164,12 @@ class ParcelCardView {
       carrierShort: (badge is Map ? badge["short"] : null)?.toString() ??
           _shortOf(json["carrierName"]?.toString()),
       carrierColor: _parseColor(badgeColor),
+      carrierLogo: _optStr(json["carrierLogo"] ?? (badge is Map ? badge["logo"] : null)),
+      currentCity: _optStr(json["currentCity"]),
       status: (json["status"] ?? "in_transit").toString(),
       statusLabel: (json["statusLabel"] ?? "").toString(),
       pickupCode: _optStr(json["pickupCode"]),
+      itemLabel: _optStr(json["itemLabel"]),
       pickedUp: json["pickedUp"] == true,
       lockerName: _optStr(json["lockerName"] ?? _nested(json["locker"], "name")),
       lockerAddress: _optStr(json["lockerAddress"] ?? _nested(json["locker"], "address")),
@@ -189,6 +190,7 @@ class ParcelCardView {
                 at: (m["at"] ?? "").toString(),
                 text: (m["text"] ?? "").toString(),
                 area: _optStr(m["area"]),
+                statusText: _optStr(m["statusText"]),
               ))
           .toList(growable: false),
     );
@@ -227,13 +229,73 @@ class ParcelCardView {
 }
 
 class ParcelTimelineItem {
-  const ParcelTimelineItem({required this.at, required this.text, this.area});
+  const ParcelTimelineItem({required this.at, required this.text, this.area, this.statusText});
   final String at;
   final String text;
   final String? area;
+
+  /// 节点状态中文（菜鸟 statusDesc，如「已揽件」「派送中」）
+  final String? statusText;
 }
 
 // ─────────────────────────── 渲染 ─────────────────────────── //
+
+/// 承运商字标：品牌色圆角块 + 名称简写（纯客户端绘制，不加载任何外部图片）。
+///
+/// 2026-12-31 用户定：卡片/详情页统一用「字标」——例如京东物流就是红底白字「京东」。
+/// 之前接菜鸟 cpLogUrl 的问题：京东给的是一张卡通快递员图（不是字标），各家图片
+/// 尺寸/风格也不统一，还依赖外网加载，离线会掉成破图，所以全部弃用。
+///
+/// 字色按底色亮度自适应（2026-12-31 修）：之前固定白字，一旦底色回落成浅色
+/// （动态页老服务端没带 badge → 客户端回落 textPrimary，暗色主题下是白色）
+/// 就白底白字看不见。底色亮就换深字。
+class ParcelCarrierAvatar extends StatelessWidget {
+  const ParcelCarrierAvatar({
+    super.key,
+    required this.p,
+    required this.short,
+    required this.color,
+    this.size = 28,
+  });
+
+  final MobilePalette p;
+  final String short;
+  final Color color;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final String label = short.trim().isEmpty ? "快递" : short.trim();
+    // 相对亮度 > 0.6 视为浅底，换深色字，保证任何底色下字都看得见
+    final bool lightBg = color.computeLuminance() > 0.6;
+    final Color fg = lightBg ? const Color(0xFF20242B) : Colors.white;
+    return Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      padding: EdgeInsets.symmetric(horizontal: size * 0.1),
+      decoration: BoxDecoration(
+        color: color,
+        borderRadius: BorderRadius.circular(size <= 28 ? 8 : 10),
+      ),
+      // 两字简写（京东/顺丰）在 28dp 里也完整显示，不被裁掉半个字
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Text(
+          label,
+          maxLines: 1,
+          style: TextStyle(
+            color: fg,
+            fontSize: size * 0.42,
+            fontWeight: FontWeight.w700,
+            height: 1.1,
+            letterSpacing: 0.2,
+          ),
+        ),
+      ),
+    );
+  }
+}
 
 class _Shell extends StatelessWidget {
   const _Shell({required this.p, required this.child});
@@ -258,26 +320,53 @@ class _ParcelCardBody extends StatelessWidget {
   const _ParcelCardBody({
     required this.p,
     required this.view,
-    required this.showTimeline,
     required this.provider,
     required this.hint,
     required this.onTapAction,
-    required this.onPicked,
   });
 
   final MobilePalette p;
   final ParcelCardView view;
-  final bool showTimeline;
   final String provider;
   final String? hint;
   final void Function(AgentResultAction action) onTapAction;
-  final Future<void> Function(String trackingNo)? onPicked;
+
+  /// 整卡可点 → 详情页（与「查看物流」按钮同一个本地动作）。
+  AgentResultAction _detailAction() => AgentResultAction(
+        id: "view_logistics",
+        label: "查看物流",
+        variant: "secondary",
+        payload: <String, dynamic>{
+          "cardAction": "local.viewParcel",
+          "trackingNo": view.trackingNo,
+        },
+      );
+
+  /// 「当前在 XX」只在还在路上/派送时显示；待取件看取件点、已签收看签收文案，重复显示城市没意义。
+  bool _showCity(ParcelCardView v) {
+    final String city = (v.currentCity ?? "").trim();
+    if (city.isEmpty || v.pickedUp) return false;
+    return v.status == "in_transit" ||
+        v.status == "out_for_delivery" ||
+        v.status == "collected" ||
+        v.status == "pending" ||
+        v.status == "exception";
+  }
 
   @override
   Widget build(BuildContext context) {
-    final bool awaiting = view.status == "awaiting_pickup" && !view.pickedUp;
-    final Color carrierColor = view.carrierColor ?? p.textPrimary;
-    return _Shell(
+    final bool awaiting = view.status == "awaiting_pickup" &&
+        !view.pickedUp &&
+        (view.pickupCode ?? "").isNotEmpty;
+    // 品牌色缺失时的兜底：用服务端「未识别承运商」的中性深灰，而不是 textPrimary
+    // （暗色主题下 textPrimary 是白色 → 白块白字，图标等于隐形，2026-12-31 修）
+    final Color carrierColor = view.carrierColor ?? const Color(0xFF5B6472);
+    final String pickupPoint = <String>[
+      if ((view.lockerName ?? '').isNotEmpty) view.lockerName!,
+      if ((view.lockerAddress ?? '').isNotEmpty) view.lockerAddress!,
+    ].join(' · ');
+
+    final Widget card = _Shell(
       p: p,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -286,24 +375,13 @@ class _ParcelCardBody extends StatelessWidget {
           // 承运商色块 + 名称 + 状态角标
           Row(
             children: <Widget>[
-              Container(
-                width: 34,
-                height: 34,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: carrierColor,
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Text(
-                  view.carrierShort,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
+              ParcelCarrierAvatar(
+                p: p,
+                short: view.carrierShort,
+                color: carrierColor,
+                size: 28,
               ),
-              const SizedBox(width: 10),
+              const SizedBox(width: 8),
               Expanded(
                 child: Text(
                   view.carrierName ?? "快递",
@@ -328,73 +406,93 @@ class _ParcelCardBody extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 10),
-          // 运单号 · 柜机 · 时间
-          _MetaLine(
-            p: p,
-            icon: Icons.confirmation_number_outlined,
-            text: view.displayNo.isEmpty ? view.trackingNo : view.displayNo,
-            onCopy: () => _copy(context, view.displayNo.isEmpty ? view.trackingNo : view.displayNo),
-          ),
-          if ((view.lockerName ?? "").isNotEmpty)
-            _MetaLine(
-              p: p,
-              icon: Icons.inventory_2_outlined,
-              text: <String>[
-                view.lockerName!,
-                if ((view.lockerAddress ?? "").isNotEmpty) "（${view.lockerAddress}）",
-              ].join(),
-            ),
-          if ((view.latestAt ?? "").isNotEmpty)
-            _MetaLine(
-              p: p,
-              icon: Icons.schedule,
-              text: _timeLabel(view.latestAt!),
-            ),
-          const SizedBox(height: 10),
-          Divider(height: 1, thickness: 0.6, color: p.divider),
-          // 大号取件码（待取件）
-          if (awaiting && (view.pickupCode ?? "").isNotEmpty) ...<Widget>[
-            const SizedBox(height: 12),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: <Widget>[
-                Text(
-                  "取件码",
-                  style: TextStyle(color: p.textMuted, fontSize: 12),
-                ),
-                const SizedBox(width: 10),
-                Text(
-                  view.pickupCode!,
-                  style: TextStyle(
-                    color: p.textPrimary,
-                    fontSize: 26,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 1.5,
-                    fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+          // 「买的是什么」小组件（2026-12-31）：自动识别出商品名才显示，绝不编造
+          if ((view.itemLabel ?? "").isNotEmpty) ...<Widget>[
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+              decoration: BoxDecoration(
+                color: p.innerFieldBackground,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Row(
+                children: <Widget>[
+                  Icon(Icons.shopping_bag_outlined, size: 13, color: p.textMuted),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      view.itemLabel!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: p.textSecondary, fontSize: 12),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-            if ((hint ?? "").isNotEmpty || (view.freeUntil ?? "").isNotEmpty) ...<Widget>[
+            const SizedBox(height: 8),
+          ],
+          if (awaiting) ...<Widget>[
+            Text("取件码", style: TextStyle(color: p.textMuted, fontSize: 11)),
+            const SizedBox(height: 2),
+            Text(
+              view.pickupCode!,
+              style: TextStyle(
+                color: p.textPrimary,
+                fontSize: 28,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 1.5,
+                height: 1.15,
+                fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+              ),
+            ),
+            if (pickupPoint.isNotEmpty) ...<Widget>[
               const SizedBox(height: 6),
               Text(
-                hint ?? "免费保管到 ${_dayLabel(view.freeUntil!)}，记得早点去取",
+                pickupPoint,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: p.textSecondary, fontSize: 12),
+              ),
+            ],
+            if ((view.freeUntil ?? "").isNotEmpty || (hint ?? "").isNotEmpty) ...<Widget>[
+              const SizedBox(height: 2),
+              Text(
+                (hint ?? "").isNotEmpty
+                    ? hint!
+                    : "免费保管到 ${_dayLabel(view.freeUntil!)}，记得早点去取",
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
                 style: TextStyle(color: p.textMuted, fontSize: 11),
               ),
             ],
-          ] else if ((view.latestText ?? "").isNotEmpty) ...<Widget>[
-            const SizedBox(height: 10),
-            Text(
-              view.latestText!,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(color: p.textSecondary, fontSize: 13, height: 1.4),
-            ),
-          ],
-          // 时间轴（首张）
-          if (showTimeline) ...<Widget>[
-            const SizedBox(height: 10),
-            _Timeline(p: p, items: view.timeline.take(5).toList(growable: false)),
+          ] else ...<Widget>[
+            if (_showCity(view)) ...<Widget>[
+              Row(
+                children: <Widget>[
+                  Icon(Icons.location_on_outlined, size: 12, color: p.textMuted),
+                  const SizedBox(width: 2),
+                  Text(
+                    "当前在 ${view.currentCity}",
+                    style: TextStyle(color: p.textMuted, fontSize: 11),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+            ],
+            if ((view.latestText ?? "").isNotEmpty)
+              Text(
+                view.latestText!,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: p.textSecondary, fontSize: 13, height: 1.45),
+              ),
+            if ((view.latestAt ?? "").isNotEmpty) ...<Widget>[
+              const SizedBox(height: 4),
+              Text(
+                _timeLabel(view.latestAt!),
+                style: TextStyle(color: p.textMuted, fontSize: 11),
+              ),
+            ],
           ],
           const SizedBox(height: 12),
           _Actions(
@@ -402,18 +500,15 @@ class _ParcelCardBody extends StatelessWidget {
             view: view,
             awaiting: awaiting,
             onTapAction: onTapAction,
-            onPicked: onPicked,
           ),
         ],
       ),
     );
-  }
 
-  Future<void> _copy(BuildContext context, String value) async {
-    await Clipboard.setData(ClipboardData(text: value));
-    if (!context.mounted) return;
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text("已复制 $value"), duration: const Duration(seconds: 2)),
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => onTapAction(_detailAction()),
+      child: card,
     );
   }
 }
@@ -496,124 +591,18 @@ class _StatusBadge extends StatelessWidget {
   }
 }
 
-class _MetaLine extends StatelessWidget {
-  const _MetaLine({
-    required this.p,
-    required this.icon,
-    required this.text,
-    this.onCopy,
-  });
-
-  final MobilePalette p;
-  final IconData icon;
-  final String text;
-  final VoidCallback? onCopy;
-
-  @override
-  Widget build(BuildContext context) {
-    final Widget line = Padding(
-      padding: const EdgeInsets.only(top: 4),
-      child: Row(
-        children: <Widget>[
-          Icon(icon, size: 13, color: p.textMuted),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Text(
-              text,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(color: p.textSecondary, fontSize: 12),
-            ),
-          ),
-          if (onCopy != null)
-            GestureDetector(
-              onTap: onCopy,
-              behavior: HitTestBehavior.opaque,
-              child: Icon(Icons.copy_rounded, size: 13, color: p.textMuted),
-            ),
-        ],
-      ),
-    );
-    return line;
-  }
-}
-
-class _Timeline extends StatelessWidget {
-  const _Timeline({required this.p, required this.items});
-  final MobilePalette p;
-  final List<ParcelTimelineItem> items;
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        for (int i = 0; i < items.length; i += 1)
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Column(
-                children: <Widget>[
-                  Container(
-                    margin: const EdgeInsets.only(top: 5),
-                    width: 7,
-                    height: 7,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: i == 0 ? p.textPrimary : p.divider,
-                    ),
-                  ),
-                  if (i != items.length - 1)
-                    Container(width: 1, height: 22, color: p.divider),
-                ],
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.only(bottom: 6),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      Text(
-                        items[i].text,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: i == 0 ? p.textPrimary : p.textSecondary,
-                          fontSize: 12,
-                          height: 1.35,
-                        ),
-                      ),
-                      Text(
-                        _timeLabel(items[i].at),
-                        style: TextStyle(color: p.textMuted, fontSize: 10),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ],
-          ),
-      ],
-    );
-  }
-}
-
 class _Actions extends StatelessWidget {
   const _Actions({
     required this.p,
     required this.view,
     required this.awaiting,
     required this.onTapAction,
-    required this.onPicked,
   });
 
   final MobilePalette p;
   final ParcelCardView view;
   final bool awaiting;
   final void Function(AgentResultAction action) onTapAction;
-  final Future<void> Function(String trackingNo)? onPicked;
 
   AgentResultAction _action(String id, String label, String variant, Map<String, dynamic> payload) {
     return AgentResultAction(
@@ -635,12 +624,6 @@ class _Actions extends StatelessWidget {
           "label": "取件码",
         }));
       }
-      actions.add(_action("navigate_pickup", "导航去取件", actions.isEmpty ? "primary" : "secondary", <String, dynamic>{
-        "cardAction": "local.navigate",
-        if (view.hasCoord) "lat": view.lat,
-        if (view.hasCoord) "lng": view.lng,
-        "label": view.lockerName ?? view.lockerAddress ?? "取件点",
-      }));
     } else {
       if ((view.courierPhone ?? "").isNotEmpty) {
         actions.add(_action("call_courier", "联系快递员", "primary", <String, dynamic>{
@@ -650,11 +633,8 @@ class _Actions extends StatelessWidget {
         }));
       }
       actions.add(_action("view_logistics", "查看物流", actions.isEmpty ? "primary" : "secondary", <String, dynamic>{
-        "cardAction": "local.navigate",
-        if (view.hasCoord) "lat": view.lat,
-        if (view.hasCoord) "lng": view.lng,
-        "label": view.lockerName ?? view.lockerAddress ?? "取件点",
-        "openLogistics": true,
+        "cardAction": "local.viewParcel",
+        "trackingNo": view.trackingNo,
       }));
     }
     return Row(
@@ -663,27 +643,14 @@ class _Actions extends StatelessWidget {
           Expanded(
             child: Padding(
               padding: EdgeInsets.only(left: i == 0 ? 0 : 8),
-              child: _button(context, actions[i]),
-            ),
-          ),
-        if (awaiting && onPicked != null)
-          Padding(
-            padding: const EdgeInsets.only(left: 8),
-            child: TextButton(
-              onPressed: () => unawaited(onPicked!(view.trackingNo)),
-              style: TextButton.styleFrom(
-                foregroundColor: p.textSecondary,
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                minimumSize: const Size(0, 38),
-              ),
-              child: const Text("已取件", style: TextStyle(fontSize: 12)),
+              child: _button(actions[i]),
             ),
           ),
       ],
     );
   }
 
-  Widget _button(BuildContext context, AgentResultAction action) {
+  Widget _button(AgentResultAction action) {
     final bool primary = action.variant == "primary";
     void onTap() => onTapAction(action);
     return SizedBox(
@@ -754,6 +721,8 @@ Map<String, dynamic> parcelCardPayloadFor({
           "trackingNo": trackingNo,
           "displayNo": trackingNo,
           "carrierName": carrierName,
+          "carrierLogo": null,
+          "currentCity": null,
           "status": status,
           "statusLabel": "",
           "pickupCode": pickupCode,

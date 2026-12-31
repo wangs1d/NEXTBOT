@@ -4,9 +4,9 @@ import { HIGH_RISK_TOOL_REASON, isHighRiskToolName } from "../services/agent-tas
 /**
  * RuntimeKernel prompt 模式：
  * - legacy              保持旧式完整 prompt（包括身份/工具说明/记忆等全部字段）
- * - dynamic             剥离非白名单字段（长期记忆块/画像/语气等），保留动态上下文（taskContext/memorySummary/currentTime 等）与人格正文
+ * - dynamic             剥离非白名单字段（长期记忆块/画像/语气等），保留动态上下文（taskContext/memoryCurrentState/currentTime 等）与人格正文
  * - conversation_only   仅保留 microPrompt + taskContext，其余全部剥离；同时 maxThreadMessages 收紧
- * - minimal             真正"层 A 不进 prompt"模式：只保留本轮对话必需的最小动态字段（taskContext/memorySummary/currentTime/narrativeRecall/scheduleSnapshot/interruptedContext），
+ * - minimal             真正"层 A 不进 prompt"模式：只保留本轮对话必需的最小动态字段（taskContext/memoryCurrentState/memoryRecall/currentTime/interruptedContext 等），
  *                       身份/价值观/能力/工具说明/风格/时间戳说明全部下沉到 state 不发；身份由 buildSessionSystem 在会话首条 system 一次性注入
  */
 export type RuntimeKernelPromptMode = "legacy" | "dynamic" | "conversation_only" | "minimal";
@@ -93,14 +93,16 @@ const MINIMAL_PROMPT_FIELDS: Array<keyof AgentPromptMemoryContext> = [
   "currentTime",
   // 运行环境（手机/电脑，2026-10-07）：剥离会让模型不知道用户在哪类设备上
   "deviceEnvironment",
-  "narrativeRecall",
-  // 事件回忆（L0）：仅在时间回溯意图且真实命中时有值，剥离即丢掉「上次那事」的事实依据
-  "eventRecall",
+  // 事件/叙事/长尾/会话原话/跨会话历史统一编译进 memoryRecall（唯一召回出口，已在上方保留）
   "travelState",
   "webEvidence",
   "interruptedContext",
-  "followUpAnchor",
+  // 会话级计划步骤（TaskPlanStore / 计划页）：执行路径的注入位
+  "taskPlan",
+  // 用户显式点名的技能硬指令：剥离会让「必须用这个技能」在 minimal 下失效
+  "forcedSkillDirective",
   // 2026-12-31：待办/承诺/在办/日程/提醒回执已整体下线，不再保留注入位。
+  // 2026-12-31：追问锚点块已删除，不再保留注入位。
   // 动态用户适配：剥离会导致 LLM 失去对用户画像/语气/关系/位置的感知
   "residentProfile",
   "toneGuidance",
@@ -123,7 +125,6 @@ const MINIMAL_PROMPT_FIELDS: Array<keyof AgentPromptMemoryContext> = [
 ];
 
 const DYNAMIC_PROMPT_FIELDS: Array<keyof AgentPromptMemoryContext> = [
-  "followUpAnchor",
   "travelState",
   "webEvidence",
   "taskContext",
@@ -133,10 +134,10 @@ const DYNAMIC_PROMPT_FIELDS: Array<keyof AgentPromptMemoryContext> = [
   "turnAside",
   // 人格：正文（唯一出口）与每轮 mood 都不剥离
   "personaMood",
-  "narrativeRecall",
-  "eventRecall",
   "memoryCurrentState",
   "memoryRecall",
+  "taskPlan",
+  "forcedSkillDirective",
   "interruptedContext",
   "currentTime",
   // 运行环境（手机/电脑，2026-10-07）：同 minimal，剥离即失联
@@ -538,7 +539,7 @@ export class RuntimeKernel {
     return [
       `You are ${persona}${styleExtra} — the user's personal butler and someone close to the user, not a customer-service bot. Reply in the user's language (usually Chinese).`,
       values ? `Care about: ${values}.` : "",
-      "A close tone is style, not evidence: never invent familiarity, relationships, or who the user knows; stay grounded in this turn and injected memory.",
+      "If the user explicitly asks this turn for a different way of addressing them, tone, or role-play, follow the current request; earlier assistant replies are not binding.",
       "Current time is always in context (【当前时间】block) — compute today/tomorrow from it; never call a tool for the current time and never claim time is unavailable. `[ts:...]` prefixes / timeline blocks appear on some turns and outrank guesses when present; never echo metadata prefixes in your reply. Topic switch: respond to the newest message only; don't continue the previous topic or echo prior tool results.",
       // 2026-10-11 P0（对标 Claude Code）：应用会往对话里注入上下文块（时间戳/回顾/围栏/上游
       // 控制帧），显式告诉模型这些是应用上下文——对「复读帧」最便宜的缓解，输出侧过滤器只做兜底。

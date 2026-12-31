@@ -15,7 +15,7 @@ function occurrences(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
 
-test("同一近期事件在原文、工作记忆与 STM 中只保留一种 Prompt 表示", () => {
+test("同一近期事件在原文与 STM 引导中只保留一种 Prompt 表示", () => {
   const walk = "我出来散步了";
   const coverage = buildConversationCoverage([
     { role: "user", content: walk, metadata: { clientMessageId: "turn-walk" } },
@@ -23,19 +23,14 @@ test("同一近期事件在原文、工作记忆与 STM 中只保留一种 Promp
   ]);
   const compiled = compileTurnShortTermContext({
     coverage,
-    workingMemorySummary: `${walk}\n活跃目标：记录散步时的想法`,
     sessionTaskContext: `${walk}\ncurrent-focus: 记录散步时的想法`,
   });
 
-  const finalText = [
-    coverage.text,
-    compiled.workingMemorySummary,
-    compiled.sessionTaskContext,
-  ].filter(Boolean).join("\n");
+  const finalText = [coverage.text, compiled.sessionTaskContext].filter(Boolean).join("\n");
   assert.equal(occurrences(finalText, walk), 1);
-  assert.ok(finalText.includes("活跃目标：记录散步时的想法"));
+  assert.ok(finalText.includes("记录散步时的想法"));
   assert.deepEqual(compiled.trace.coveredTurnIds, ["turn-walk"]);
-  assert.ok(compiled.trace.coveredLinesDropped >= 2);
+  assert.ok(compiled.trace.coveredLinesDropped >= 1);
 });
 
 test("rolling recap 与长期候选使用同一覆盖账本，不把窗口外事件再次召回", () => {
@@ -67,11 +62,10 @@ test("覆盖去重只处理同源副本，不吞掉新的有效工作状态", ()
   const coverage = buildConversationCoverage([{ role: "user", content: "我出来散步了" }]);
   const compiled = compileTurnShortTermContext({
     coverage,
-    workingMemorySummary: "活跃目标：完成记忆架构根修",
     sessionTaskContext: "current-focus: 验证真实对话回归",
   });
-  assert.ok(compiled.workingMemorySummary?.includes("记忆架构根修"));
   assert.ok(compiled.sessionTaskContext?.includes("真实对话回归"));
+  assert.equal("workingMemorySummary" in compiled, false, "自由文本工作记忆字段已下线");
 });
 
 test("指纹剥离 recap 排版与角色，但不改变内容语义", () => {

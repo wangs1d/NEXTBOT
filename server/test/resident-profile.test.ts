@@ -20,6 +20,7 @@ import {
   getResidentCoreProfileSnapshot,
   resetResidentProfileSnapshotForTest,
   residentProfileSnapshotTtlMs,
+  residentSummaryMaxChars,
 } from "../src/agent/resident-profile.js";
 import { MemoryPrimaryService } from "../src/memory-primary/service.js";
 import { MemoryPrimaryStore } from "../src/memory-primary/store.js";
@@ -120,10 +121,10 @@ test("选材：覆盖稳定画像 + 敏感/only_when_asked/已抑制/过去事�
   assert.match(block, /- 爱好：.*周杰伦的歌曲/);
   assert.match(block, /- 作息与生活：作息：熬夜/);
   assert.match(block, /- 其他备注：有个哥哥/);
-  // 理解最多 3 条（按 content 排序取 a/b/c，d 被截掉）
-  assert.match(block, /关于他的「a」/);
-  assert.match(block, /关于他的「b」/);
-  assert.match(block, /关于他的「c」/);
+  // 2026-12-31：理解档案（夜间推测）不再进常驻画像，只在主库可溯源
+  assert.doesNotMatch(block, /关于他的「a」/);
+  assert.doesNotMatch(block, /关于他的「b」/);
+  assert.doesNotMatch(block, /关于他的「c」/);
   assert.doesNotMatch(block, /关于他的「d」/);
   // 不常驻：敏感、only_when_asked、已抑制、过去事实
   assert.doesNotMatch(block, /航天电子/);
@@ -133,7 +134,7 @@ test("选材：覆盖稳定画像 + 敏感/only_when_asked/已抑制/过去事�
   assert.doesNotMatch(block, /通宵/);
   assert.deepEqual(
     [...profile.factIds].sort(),
-    ["a1", "c1", "c2", "h1", "h2", "n1", "note1", "s1", "u1", "u2", "u3", "w1"].sort(),
+    ["a1", "c1", "c2", "h1", "h2", "n1", "note1", "s1", "w1"].sort(),
   );
   assert.equal(profile.fingerprints.length, block.split("\n").length - 2);
 });
@@ -263,5 +264,38 @@ test("装配接线：常驻精炼摘要进 residentProfile 稳定字段，不再
     if (prev === undefined) delete process.env.RESIDENT_PROFILE_SNAPSHOT_TTL_MS;
     else process.env.RESIDENT_PROFILE_SNAPSHOT_TTL_MS = prev;
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* Windows sqlite 句柄偶发占用 */ }
+  }
+});
+
+test("瘦身（2026-12-31 夜）：默认预算 700、每槽位配额收窄，回滚开关恢复旧配额", () => {
+  const prevSlim = process.env.RESIDENT_PROFILE_SLIM;
+  const prevMax = process.env.RESIDENT_PROFILE_SUMMARY_MAX_CHARS;
+  try {
+    delete process.env.RESIDENT_PROFILE_SLIM;
+    delete process.env.RESIDENT_PROFILE_SUMMARY_MAX_CHARS;
+    assert.equal(residentSummaryMaxChars(), 700, "默认常驻画像正文预算收窄到 700 字");
+
+    const hobbies = Array.from({ length: 8 }, (_, i) =>
+      fact({ id: `h${i}`, predicate: "爱好", value: `爱好${i}` }),
+    );
+    const slim = buildResidentCoreProfile(hobbies);
+    assert.match(slim.block ?? "", /爱好0/);
+    assert.match(slim.block ?? "", /爱好3/);
+    assert.doesNotMatch(slim.block ?? "", /爱好4/, "瘦身后爱好最多常驻 4 条");
+    assert.equal(slim.factIds.length, 4);
+
+    process.env.RESIDENT_PROFILE_SLIM = "0";
+    assert.equal(residentSummaryMaxChars(), 1200, "回滚后预算恢复 1200 字");
+    const legacy = buildResidentCoreProfile(hobbies);
+    assert.match(legacy.block ?? "", /爱好7/, "回滚后恢复旧配额（最多 8 条）");
+    assert.equal(legacy.factIds.length, 8);
+
+    process.env.RESIDENT_PROFILE_SUMMARY_MAX_CHARS = "150";
+    assert.equal(residentSummaryMaxChars(), 150, "显式预算 env 优先");
+  } finally {
+    if (prevSlim === undefined) delete process.env.RESIDENT_PROFILE_SLIM;
+    else process.env.RESIDENT_PROFILE_SLIM = prevSlim;
+    if (prevMax === undefined) delete process.env.RESIDENT_PROFILE_SUMMARY_MAX_CHARS;
+    else process.env.RESIDENT_PROFILE_SUMMARY_MAX_CHARS = prevMax;
   }
 });

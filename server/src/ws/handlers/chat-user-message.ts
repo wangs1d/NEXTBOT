@@ -39,7 +39,6 @@ import {
 import { getAgentRuntimeConfig } from "../../agent/agent-runtime-config.js";
 import {
   getChatThreadStore,
-  isRecapEchoText,
 } from "../../external-model/chat-thread-store.js";
 import { getMemoryComponents } from "../../agentic-memory/index.js";
 import {
@@ -913,11 +912,8 @@ async function processBatchedMessage(
   // 设计说明见 agent/utterance-assembler.ts；不变量 I1-I5 有单测。
   const utterance = new UtteranceAssembler({ utteranceId: batched.originalMessageId });
 
-  // 撤回 = 垃圾回收（2026-11-25 统一管道收敛）：本层机制只剩一个出口防御
-  // 职责——流中出现的垃圾回显（recap echo，历史轮结论被模型复述回来）。触发
-  // 时撤回已流文本（chat.stream_reset）、清空气泡账本，该轮由 assistant_done
-  // 的残差回填按普通文本轮收口。模型自产结构化标记不再触发撤回——统一管道
-  // 下正文恒流式，标记在 chunk 出口被 streamMarkerGuard 剥除，卡片照常 done 附加，
+  // 撤回 = 垃圾回收（2026-11-25 统一管道收敛）：本层机制不再保留通用撤回闸。
+  // 模型自产结构化标记在 chunk 出口被 streamMarkerGuard 剥除，卡片照常 done 附加，
   // 不存在「泡在、done 翻案」。
   // 识图轮降级为普通文本轮（2026-11-10 根修）：用户发照片的回复直接以正文
   // 流式送达（照片经 visionFrames 进模型上下文，视觉模型照常作答）。不再
@@ -928,33 +924,6 @@ async function processBatchedMessage(
   // 本轮最终正文是否被飞猪 ai-search 成稿直出覆盖（2026-12-18）：done 出口据此
   // 丢掉模型无视提示词仍流出的复述泡，只保留成稿单条正文。
   let aiSearchReplyForced = false;
-  // 流式文字块已外发后命中防御闸时，用既有 chat.stream_reset 撤回已落屏的
-  // 文字（不新增事件类型）；气泡账本清零后 done 以单条收口。
-  let streamRetracted = false;
-  const retractAndSuppressStream = (): void => {
-    const wasSuppressed = suppressStreamForCards;
-    suppressStreamForCards = true;
-    if (!wasSuppressed && !streamRetracted) {
-      streamRetracted = true;
-      if (!isStale() && bubbleTracker.hasBubbles) {
-        ctx.socket.send(
-          JSON.stringify({
-            type: ServerEventType.ChatStreamReset,
-            payload: {
-              sessionId: msgActor,
-              messageId: assistantMessageId,
-              traceId: batched.originalMessageId,
-              threadId,
-            },
-          }),
-        );
-      }
-    }
-    // 垃圾回显已撤回：气泡账本清零（幂等），done 不再携带 bubbles——本轮
-    // 就是普通的单条轮，不会出现「流式旧块 + done 新单条」并存。
-    bubbleTracker.reset();
-  };
-
   // [ts:...] 是系统注入的元数据标记，仅供 LLM 上下文使用，绝不能透出到用户可见消息。
   // 2026-09-03 收紧：此前只剥首块，后续块里模型复述的时间戳帧（含残缺帧）会直透前端。
   // 现在每个 chunk 出口都剥"帧"：
@@ -1058,9 +1027,6 @@ async function processBatchedMessage(
     cleanedChunk = stripInternalFrames(cleanedChunk, {
       preserveWhitespaceOnly: true,
     });
-    if (!suppressStreamForCards && cleanedChunk && isRecapEchoText(cleanedChunk)) {
-      retractAndSuppressStream();
-    }
     cleanedChunk = streamMarkerGuard.feed(cleanedChunk);
     if (suppressStreamForCards || !cleanedChunk) return;
     if (firstAssistantChunkAt == null) firstAssistantChunkAt = Date.now();
@@ -2620,13 +2586,6 @@ async function processBatchedMessage(
       finalText = extracted.text;
     }
 
-    // recap 回显终判（2026-10-12）：与流式出口同口径。done 阶段 finalText 若整块
-    // 是摘要复述，清空 → 无卡片/无正文时走 nothingToShow 撤泡路径，气泡不落。
-    if (finalText && isRecapEchoText(finalText)) {
-      console.log("[chat] recap echo detected in finalText -> blanked");
-      finalText = "";
-    }
-
     // [调试] 图片搜索链路诊断：记录工具名 / items / 卡片是否注入，用于排查前端照片不显示
     try {
       const debugItems = Array.isArray((toolResult?.result as any)?.items)
@@ -2899,7 +2858,6 @@ async function processBatchedMessage(
         firstAssistantOrder = null;
         firstAssistantChunkAt = null;
       }
-      streamRetracted = true;
       bubbleTracker.reset();
     }
     const streamedBubbles = bubbleTracker.snapshot;
