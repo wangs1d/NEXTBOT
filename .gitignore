@@ -164,3 +164,33 @@ sphere-overlay-py/load_overlay_test.py
 *.mp4
 /videos/
 
+
+# 所有图片/截图/返回图/图标一律不入库、不上传 GitHub（2026-12-31 定调，覆盖此前“图标可上传”的口径）
+# 本地保留、构建/运行照常使用；任何 png/jpg/webp/gif/ico/svg 等都不提交，不再给图标开白名单。
+*.png
+*.jpg
+*.jpeg
+*.jfif
+*.webp
+*.gif
+*.bmp
+*.tif
+*.tiff
+*.ico
+*.svg
+*.psd
+*.heic
+*.icns
+# 截图 / 渲染输出常见目录
+screenshots/
+screenshots_*/
+shots/
+snapshots/
+captures/
+# 其它常见视频成品后缀
+*.mov
+*.avi
+*.mkv
+*.webm
+*.wmv
+*.flv
