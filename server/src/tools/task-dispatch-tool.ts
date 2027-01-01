@@ -33,7 +33,7 @@ export const TASK_DISPATCH_TOOL_DEFINITION: ChatCompletionTool = {
   function: {
     name: "task.dispatch",
     description:
-      "后台任务派发：预计超过约 1 分钟、多步/浏览器/代码/外部等待，或用户说「慢慢办/办完告诉我」时调用，把任务排进后台并立即返回 taskId；完成后再单独汇报。",
+      "后台任务派发：凡是多步办理、连续等待、浏览器/代码/外部等待等不能立刻出结果的活，或用户说「慢慢办/办完告诉我/帮我盯着」时调用，把任务排进后台并立即返回 taskId；当前对话不被阻塞、可马上继续回应用户，任务完成后再单独汇报。办事类请求拿不准耗时时优先派后台，不要在前台逐轮等待。",
     parameters: {
       type: "object",
       properties: {

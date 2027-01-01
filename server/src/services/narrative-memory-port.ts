@@ -136,7 +136,7 @@ export class NarrativeMemoryFacade implements NarrativeMemoryPort {
 
   /**
    * 写入统一事实主库（返回是否成功提交主库写入）。原则：
-   *   1) L0 一律写原始候选原话（opts.evidenceSources），绝不把 `用户原话：“…”` 拼接摘要当用户原话；
+   *   1) L0 一律写原始候选原话（opts.evidenceSources），绝不把 `用户当时对助手说：“…”` 拼接摘要当用户原话；
    *   2) L1 事实证据 quote 必须逐字出现在某条真实 user L0 中，且值在该 quote 中，找不到就不落 L1；
    *   3) 显式遗忘/DELETE 先于新事实处理，新事实用新 L0 的 eventTime 触发重学；
    *   4) 每条原始来源独立算准入 TTL；非 user 来源只落 L0（角色准确、带 TTL），绝不进 L1。

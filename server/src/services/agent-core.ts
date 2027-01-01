@@ -249,6 +249,7 @@ import { getChatThreadStore } from "../external-model/chat-thread-store.js";
 import { stripInternalControlTags, ToolIntentWithoutToolsError } from "../external-model/stream-chat-helpers.js";
 import { AgentTaskOrchestrator } from "./agent-task-orchestrator.js";
 import type { AgentTaskOrchestratorDeps, RunTaskOptions } from "./agent-task-orchestrator.js";
+import type { AgentTask } from "./agent-task-types.js";
 import { getAgentTaskStore } from "./agent-task-store.js";
 import { getRuntimeKernel } from "../agent/runtime-kernel.js";
 import { getTaskHub } from "../task-plane/task-hub.js";
@@ -257,6 +258,7 @@ import { acquireBgTaskSlots } from "./actor-quota.js";
 import { ToolContextFactory } from "../agent/execution/tool-context-factory.js";
 import { createDelegationPlane } from "../delegation/bootstrap.js";
 import { deliverDelegationResult } from "../delegation/completion-delivery.js";
+import { pushApprovalCardToThread } from "./approval-chat-card.js";
 import type { JobRecord } from "../delegation/job-store.js";
 import { getDataDir } from "../config/data-dir.js";
 import { join } from "node:path";
@@ -559,6 +561,16 @@ export class AgentCore {
             }
           }
         },
+        // 工单挂起等用户（2027-01-01 审批卡接线）：confirm 类动作把确认卡直接
+        // 推进对话流（此前只发内部事件，用户毫无感知，工单挂到过期）。
+        onNeedsUser: (job, next) => {
+          if (next.kind !== "confirm") return;
+          try {
+            this.deliverDelegationApprovalCard(job, next);
+          } catch (err) {
+            console.error(`[Delegation] job=${job.jobId} 确认卡投递失败: ${String(err)}`);
+          }
+        },
       });
       this.delegationPlane = plane;
       this.toolContextFactory.setDelegation(plane);
@@ -577,6 +589,14 @@ export class AgentCore {
       const orchestratorDeps: AgentTaskOrchestratorDeps = {
         provider: this.externalChat,
         toolRegistry: this.toolRegistry,
+        // 任务转 awaiting_approval（2027-01-01 审批卡接线）：确认卡直接进对话流
+        onApprovalRequired: (task, reason) => {
+          try {
+            this.deliverTaskApprovalCard(task, reason);
+          } catch (err) {
+            console.error(`[TaskApproval] task=${task.id} 确认卡投递失败: ${String(err)}`);
+          }
+        },
       };
       this.agentTaskOrchestrator = new AgentTaskOrchestrator(orchestratorDeps);
       // 2026-09-05 双面架构：LoopOrchestrator（React/PlanExecute 双策略 + LLM 进展评估）
@@ -588,6 +608,78 @@ export class AgentCore {
   /** 专家子 Agent 委派编排面（未开启 AGENT_SUBAGENT 时为 undefined；供路由/健康检查/基准读取）。 */
   getDelegationPlane(): DelegationPlane | undefined {
     return this.delegationPlane;
+  }
+
+  /** 已投递过确认卡的工单（防重复终态/重放触发双卡） */
+  private readonly deliveredApprovalCards = new Set<string>();
+
+  /**
+   * 子 Agent 挂起等确认 → 审批卡直接进对话流（2027-01-01，Muse/豆包式）：
+   * 落 WAL+线程 + WS 直投 + 离线系统推送；用户在卡上批准/拒绝后经
+   * card.action approval.resolve 续跑（ApprovalInboxService 分发）。
+   */
+  private deliverDelegationApprovalCard(job: JobRecord, next: { kind: string; confirm?: { title?: string; expiresAt?: string } }): void {
+    const actorId = job.actorId?.trim();
+    const confirm = next.confirm;
+    if (!actorId || !confirm) return;
+    if (this.deliveredApprovalCards.has(job.jobId)) return;
+    this.deliveredApprovalCards.add(job.jobId);
+    if (this.deliveredApprovalCards.size > 500) {
+      const oldest = this.deliveredApprovalCards.values().next().value;
+      if (oldest !== undefined) this.deliveredApprovalCards.delete(oldest);
+    }
+    const registry = this.wsRegistry;
+    const title = `需要确认：${confirm.title ?? job.agentId}`;
+    const summary = `专家「${job.agentId}」办这件事时需要你确认「${confirm.title ?? job.action}」这个动作；批准后继续执行，拒绝则不执行。`;
+    pushApprovalCardToThread(
+      actorId,
+      {
+        source: "delegation",
+        id: job.jobId,
+        title,
+        summary,
+        spend: true,
+        risk: "涉及资金",
+        expiresAt: confirm.expiresAt ? Date.parse(confirm.expiresAt) || null : null,
+      },
+      {
+        send: (aid, frame) => (registry ? registry.trySend(aid, frame) : false),
+        land: (input) => getHistoryLanding().land(input),
+        push: (input) => this.taskCompletionPush?.(input),
+        reserveOrder: (aid) => getTurnWalService().reserveOrder(aid),
+      },
+      job.sessionId,
+    );
+    console.info(`[Delegation] job=${job.jobId} 确认卡已推进对话流 actor=${actorId}`);
+  }
+
+  /**
+   * 任务面任务转 awaiting_approval → 审批卡直接进对话流（2027-01-01）。
+   * 批准/拒绝经 card.action approval.resolve → ApprovalInboxService → 编排器真续跑。
+   */
+  private deliverTaskApprovalCard(task: AgentTask, reason: string): void {
+    const actorId = task.actorId?.trim();
+    if (!actorId) return;
+    const registry = this.wsRegistry;
+    pushApprovalCardToThread(
+      actorId,
+      {
+        source: "task",
+        id: task.id,
+        title: `需要审批：${task.goal.slice(0, 40)}`,
+        summary: `任务「${task.goal.slice(0, 60)}」执行中需要你审批：${reason}。批准后继续执行，拒绝则终止任务。`,
+        spend: /(¥|￥|\d+\s*元)|购买|下单|支付|付款|充值|买票|订票|代订/.test(task.goal),
+        expiresAt: null,
+      },
+      {
+        send: (aid, frame) => (registry ? registry.trySend(aid, frame) : false),
+        land: (input) => getHistoryLanding().land(input),
+        push: (input) => this.taskCompletionPush?.(input),
+        reserveOrder: (aid) => getTurnWalService().reserveOrder(aid),
+      },
+      task.sessionId,
+    );
+    console.info(`[TaskApproval] task=${task.id} 确认卡已推进对话流 actor=${actorId}`);
   }
 
   /**
@@ -3209,12 +3301,27 @@ if (route.plane === "task") {
         return;
       }
       const firstAttemptStart = Date.now();
+      // 派发上下文兜底（2027-01-01）：模型主动 task.dispatch 的 launch 只透传 goal/note，
+      // 后台 ephemeral 执行（msgs=[] 不读 thread）曾全程「失忆」——画像/位置全靠模型
+      // 把 goal 写全。这里对缺省字段做廉价兜底：画像轻量切片（纯存储、零 LLM、零学习
+      // 副作用）+ 用户位置（快照/按需 RPC）。路由派发等已带上下文的调用方原样透传不受影响。
+      const carriedPersonalization =
+        input.personalization ??
+        ((await this.userPersonalizationService?.getProfileOnlySlice(actorId).catch(
+          () => ({}) as PersonalizationPromptSlice,
+        )) as PersonalizationPromptSlice | undefined) ??
+        {};
+      const carriedUserLocation =
+        input.userLocation ??
+        (await this.resolveUserLocationForPrompt(actorId).catch(() => undefined));
       // 外部轮上下文透传（2026-09-09）：ephemeral 执行 msgs=[] 不读 thread，记忆/
       // 召回/位置等全部依赖这些 prompt 块；两段执行（首跑 + 升级重跑）共用。
       const carriedTurnCtx = {
         ...(input.narrativeRecall ? { narrativeRecall: input.narrativeRecall } : {}),
-        ...(input.userLocation ? { userLocation: input.userLocation } : {}),
-        ...(input.personalization ? { personalization: input.personalization } : {}),
+        ...(carriedUserLocation ? { userLocation: carriedUserLocation } : {}),
+        ...(Object.keys(carriedPersonalization).length > 0
+          ? { personalization: carriedPersonalization }
+          : {}),
         ...(input.shortTermTurn ? { shortTermTurn: input.shortTermTurn } : {}),
         ...(input.orchestrateToolCtx ? { orchestrateToolCtx: input.orchestrateToolCtx } : {}),
         ...(input.cognitiveEmotion ? { cognitiveEmotion: input.cognitiveEmotion } : {}),
@@ -3223,6 +3330,61 @@ if (route.plane === "task") {
       const capturedMedia: Array<{ toolName: string; result: Record<string, unknown> }> = [];
       /** 行程回执捕获：travel.plan-itinerary 执行回执，收尾时确定性附行程卡（与 WS 对话路径同构）。 */
       const capturedTravel: Array<{ toolName: string; result: Record<string, unknown> }> = [];
+      // ── 里程碑进度推送（2027-01-01 v3：事件驱动 + 全程至多一条）──
+      // 大多数任务不推任何里程碑：完成即无缝衔接回复终局。仅当长任务中途出现
+      // 实质进展（progressLine 变更 + 内容去重 + 防抖门槛）且用户在线时，最多
+      // 推一条「有新进展」，其余细节走可查通道（progressLine / task.status）。
+      // 仅在线 WS 直投；离线不推不补投（终局必有系统推送兜底）。
+      const MILESTONE_FIRST_MIN_MS = 90_000;
+      const MILESTONE_MIN_GAP_MS = 180_000;
+      const MILESTONE_MAX = 1;
+      let milestoneCount = 0;
+      let lastMilestoneAt = 0;
+      let lastMilestoneLine = "";
+      const milestoneGoalHead =
+        input.goal.slice(0, 40) + (input.goal.length > 40 ? "…" : "");
+      const sendMilestone = (progress: string): void => {
+        const milestoneText = `「${milestoneGoalHead}」有新进展：${progress}。办好后会把结果发你。`;
+        milestoneCount += 1;
+        const milestoneEnvelope = buildRenderEnvelope({
+          finalText: milestoneText,
+          mediaCards: [],
+          renderBlocks: [],
+          legacyBlocks: buildReplyBlocks(milestoneText, []),
+        });
+        const delivered =
+          this.wsRegistry?.trySend(
+            actorId,
+            JSON.stringify({
+              type: ServerEventType.ChatAssistantDone,
+              payload: {
+                sessionId: actorId,
+                ...(sessionId !== actorId ? { threadId: sessionId } : {}),
+                messageId: `assistant-task-progress-${taskId}-${milestoneCount}`,
+                toolCalls: [],
+                source: "task_plane_progress",
+                ...expandEnvelopeToDoneFields(milestoneEnvelope),
+              },
+            }),
+          ) ?? false;
+        console.info(
+          `[AgentCore] 任务里程碑进度${delivered ? "已送达" : "未送达(离线丢弃)"} ${taskId} (#${milestoneCount}): ${progress}`,
+        );
+      };
+      const unsubscribeMilestone = getTaskHub().addExtraListener((record, kind) => {
+        if (record.taskId !== taskId || kind !== "progress") return;
+        if (isCancelled() || milestoneCount >= MILESTONE_MAX) return;
+        const line = (record.progressLine ?? "").trim();
+        // 内部排队术语不透出；内容与上次推送相同不推（去重）
+        if (!line || line === "等待并行执行槽位" || line === lastMilestoneLine) return;
+        const now = Date.now();
+        // 防抖：首条距任务开始 ≥90s，后续距上一条 ≥180s——工具密集时不会连续弹
+        const minGap = lastMilestoneAt > 0 ? MILESTONE_MIN_GAP_MS : MILESTONE_FIRST_MIN_MS;
+        if (now - Math.max(lastMilestoneAt, record.startedAt) < minGap) return;
+        lastMilestoneLine = line;
+        lastMilestoneAt = now;
+        sendMilestone(line);
+      });
       try {
         // 快速通道（默认起步，2026-09-05 先轻后重）：tool router 召回执行
         //（可见集=桥工具，零业务 schema）+ Flash 档；段1 即流式（A4，2026-09-08）：
@@ -3490,6 +3652,7 @@ if (route.plane === "task") {
           pushDone(notice, [], [], false);
         }
       } finally {
+        unsubscribeMilestone();
         releaseTaskSlot();
       }
     })();

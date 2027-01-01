@@ -40,6 +40,8 @@ export type AgentTaskOrchestratorDeps = {
   provider: ExternalChatProvider;
   toolRegistry: ToolRegistry;
   audit?: AuditService;
+  /** 任务转 awaiting_approval 时触达用户（2027-01-01 审批卡接线：确认卡进对话流） */
+  onApprovalRequired?: (task: AgentTask, reason: string) => void;
 };
 
 /** 启动任务执行的选项 */
@@ -96,6 +98,8 @@ export class AgentTaskOrchestrator {
   private readonly provider: ExternalChatProvider;
   private readonly toolRegistry: ToolRegistry;
   private readonly audit?: AuditService;
+  /** 任务转 awaiting_approval 时的用户触达回调（2027-01-01 审批卡接线） */
+  private readonly onApprovalRequired?: (task: AgentTask, reason: string) => void;
   /** 正在运行的任务 taskId 集合(防并发) */
   private readonly runningTasks = new Set<string>();
   /**
@@ -112,6 +116,7 @@ export class AgentTaskOrchestrator {
     this.provider = deps.provider;
     this.toolRegistry = deps.toolRegistry;
     this.audit = deps.audit;
+    this.onApprovalRequired = deps.onApprovalRequired;
   }
 
   /** 注入主动性模块（任务完成 → 主动恭喜的触发接线） */
@@ -349,6 +354,11 @@ export class AgentTaskOrchestrator {
                 t.requiresApproval = true;
               });
               this.emitProgress(task, "approval_required", `需要人工审批: ${check.reason}`, options, { toolName: name, args });
+              try {
+                this.onApprovalRequired?.(task, check.reason ?? "该操作需要人工审批");
+              } catch {
+                /* 触达失败不影响挂起主流程 */
+              }
               const errMsg = `操作需要人工审批: ${check.reason}`;
               collectedToolResults.push({ id: callId, name, ok: false, error: errMsg, durationMs: Date.now() - startTime });
               return { ok: false, result: { error: errMsg } };
@@ -599,6 +609,11 @@ ${input.recentHistory.length > 0 ? input.recentHistory.join("\n") : "(暂无历�
         t.requiresApproval = true;
       });
       this.emitProgress(task, "approval_required", `需要人工审批: ${output.requestApproval.reason}`, options);
+      try {
+        this.onApprovalRequired?.(task, output.requestApproval.reason);
+      } catch {
+        /* 触达失败不影响挂起主流程 */
+      }
       return;
     }
 

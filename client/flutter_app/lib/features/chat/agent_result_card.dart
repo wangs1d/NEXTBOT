@@ -25,6 +25,7 @@ import "display_effects/display_effects.dart";
 import "display_effects/soft_icon_chip.dart";
 import "media_gallery.dart";
 import "idea_suggestion_card.dart";
+import "approval_card.dart";
 import "parcel_tracking_card.dart";
 import "reminder_confirm_card.dart";
 import "ride_hailing_card.dart";
@@ -279,6 +280,13 @@ class AgentResultCard extends StatelessWidget {
           // 想法建议卡（2026-12-20）：IdeasService 生成的关心建议，由主动消息
           // 以卡片为载体发到主界面；卡内「让它去办」走 idea.delegate 原地换卡。
           return IdeaSuggestionCard(
+            data: data,
+            onUserAction: onUserAction,
+          );
+        case "approval_card":
+          // 审批确认卡（2027-01-01，Muse/豆包式）：需要拍板的事直接在对话流里
+          // 出卡，双端同一组件；卡内「批准执行/拒绝」走 approval.resolve 原地换卡。
+          return ApprovalCard(
             data: data,
             onUserAction: onUserAction,
           );

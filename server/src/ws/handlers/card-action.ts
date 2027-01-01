@@ -10,6 +10,7 @@ import { BROWSER_SESSION_SITES } from "../../services/browser-session-sites.js";
 import { getLoginCookieMarkerNames } from "../../services/browser-runtime/index.js";
 import { buildToolCard } from "../../services/tool-card-registry.js";
 import { buildIdeaCard } from "../../proactivity/ideas/idea-card.js";
+import { buildApprovalCard } from "../../services/approval-chat-card.js";
 import { regeocodeViaDidi } from "../../services/ride-pickup-candidates.js";
 import { getUnifiedPaymentService } from "../../payments/unified-payment-service.js";
 
@@ -68,6 +69,16 @@ export type CardActionDeps = {
     text: string,
     opts?: { source?: string },
   ) => { ok: true; taskId: string; message: string } | { ok: false; error: string };
+  /**
+   * 审批卡「批准/拒绝」（approval.resolve，2027-01-01）：对话流确认卡的拍板动作，
+   * 委托 ApprovalInboxService.resolve 按来源分发到既有续跑器。未装配时如实报错。
+   */
+  approvalResolve?: (
+    actorId: string,
+    source: string,
+    id: string,
+    decision: "approve" | "decline",
+  ) => Promise<{ ok: boolean; detail?: string }>;
 };
 
 type CardActionPayload = {
@@ -478,7 +489,8 @@ export async function handleCardActionEvent(
   const isPayment = payload.actionId.startsWith("payment.");
   const isRide = payload.actionId.startsWith("ride.");
   const isIdea = payload.actionId.startsWith("idea.");
-  if (!isShopping && !isPayment && !isRide && !isIdea) {
+  const isApproval = payload.actionId.startsWith("approval.");
+  if (!isShopping && !isPayment && !isRide && !isIdea && !isApproval) {
     // 未知族：明确回错误，别让卡片一直转圈
     send({ ok: false, error: `不支持的动作：${payload.actionId}` });
     return true;
@@ -497,6 +509,10 @@ export async function handleCardActionEvent(
   }
   if (isIdea && !deps.goalDelegate) {
     send({ ok: false, error: "委托通道未装配" });
+    return true;
+  }
+  if (isApproval && !deps.approvalResolve) {
+    send({ ok: false, error: "审批通道未装配" });
     return true;
   }
   // 收窄：shopping 族动作走到这里时 service 必非空（上方闸已回）；
@@ -1684,6 +1700,48 @@ export async function handleCardActionEvent(
               createdAt: num(data.createdAt) ?? Date.now(),
             },
             { state: "acted", taskId: res.taskId },
+          ),
+        });
+        return true;
+      }
+
+      // 审批卡「批准/拒绝」（2027-01-01，Muse/豆包式对话流拍板）：委托
+      // ApprovalInboxService.resolve 走各来源既有续跑器（egress 批准即执行一次、
+      // delegation 面内签发 token 续跑、task 审批真续跑）。零模型轮次；成功后
+      // 同一张卡原地换成已拍板态（去按钮 + footer 说明结果），失败→卡片恢复可点。
+      case "approval.resolve": {
+        const source = str(data.source);
+        const id = str(data.id);
+        const decision = str(data.decision) === "decline" ? "decline" : "approve";
+        if (!source || !id) {
+          send({ ok: false, error: "缺少审批标识" });
+          return true;
+        }
+        if (!deps.approvalResolve) {
+          send({ ok: false, error: "审批通道未装配" });
+          return true;
+        }
+        const res = await deps.approvalResolve(ctx.boundActorId, source, id, decision);
+        if (!res.ok) {
+          send({ ok: false, error: res.detail ?? "审批失败（可能已过期或已处理）" });
+          return true;
+        }
+        send({
+          ok: true,
+          card: buildApprovalCard(
+            {
+              source: source as import("../../services/approval-chat-card.js").ApprovalCardSource,
+              id,
+              title: str(data.title) || "需要确认",
+              summary: str(data.summary),
+              spend: data.spend === true,
+              risk: str(data.risk) || undefined,
+              expiresAt: num(data.expiresAt) ?? null,
+            },
+            {
+              state: decision === "approve" ? "approved" : "declined",
+              footer: res.detail || (decision === "approve" ? "已批准，继续执行中" : "已拒绝，该动作不会执行"),
+            },
           ),
         });
         return true;

@@ -39,7 +39,7 @@ const { registerMemoryComponents } = await import("../src/agentic-memory/index.j
 test("intro: 单条合并开场白，首句不带名字，空行后列出三问与同字号收尾语", () => {
   const text = buildIntroText();
   const lines = text.split("\n");
-  assert.equal(lines[0], "嗨，我是你的私人管家，以后生活里的大小事都可以交给我 😊");
+  assert.equal(lines[0], "嗨，我在呢 😊 以后生活里的大小事都可以交给我");
   assert.equal(lines[1], "", "第一句与三问之间空一行");
   assert.deepEqual(lines.slice(2, 5), [
     "1. 要不要给我起个新名字？",
@@ -190,7 +190,7 @@ function makeDeps(accountDisplayName?: string, opts: { modelBound?: boolean } = 
     now,
     hasModelBinding: () => model.bound,
   });
-  return { service, kv, pushes, broadcasts, facts, renames, memorySync, state, model };
+  return { service, kv, pushes, broadcasts, facts, renames, memorySync, state, model, now };
 }
 
 test("flow: 单条开场白下发，不发取名卡；注册称呼不再写入事实库", async () => {
@@ -202,7 +202,7 @@ test("flow: 单条开场白下发，不发取名卡；注册称呼不再写入�
   const frame = JSON.parse(d.pushes[0]!).payload;
   assert.ok(d.pushes[0]!.includes("first_meeting_intro"));
   assert.equal(frame.finalText, buildIntroText());
-  assert.ok(frame.finalText.includes("嗨，我是你的私人管家，"));
+  assert.ok(frame.finalText.includes("嗨，我在呢 😊"));
   assert.ok(frame.finalText.includes("\n\n1. 要不要给我起个新名字"));
   assert.ok(frame.messageId, "开场白带 messageId");
   assert.deepEqual(d.facts, [], "注册称呼不再自动落事实库");
@@ -517,4 +517,22 @@ test("e2e: 真实 KV+账号+prefs+事实库下，新用户手机端首连触发�
     !phoneFrames.some((f) => f.includes(veteran)),
     "老账号没有收到任何引导帧",
   );
+});
+
+// 2027-01-01 用户拍板：引导只在初始对话窗口内生效——开场白送达超过 48h 后，
+// 即使三问没答全也不再每轮注入【初次见面·引导中】，此后一律正常聊天。
+// （否则老账号永远顶着「初次见面」框架，管家式自我介绍在闲聊里复发。）
+test("hint TTL：开场白送达超 48h 后 hintForTurn 停止注入；窗口内仍正常", async () => {
+  const d: FakeDeps = makeDeps("小明");
+  const staleState = {
+    stage: "awaiting_agent_name",
+    at: new Date(d.now() - 49 * 60 * 60 * 1000).toISOString(),
+    introSentAt: new Date(d.now() - 49 * 60 * 60 * 1000).toISOString(),
+  };
+  await d.memorySync.setEntryAndWait("u-ttl", ONBOARDING_STATE_KV_KEY, JSON.stringify(staleState));
+  assert.equal(d.service.hintForTurn("u-ttl"), undefined, "超窗后引导 hint 不再注入");
+
+  const freshState = { ...staleState, introSentAt: new Date(d.now() - 1 * 60 * 60 * 1000).toISOString() };
+  await d.memorySync.setEntryAndWait("u-ttl", ONBOARDING_STATE_KV_KEY, JSON.stringify(freshState));
+  assert.match(d.service.hintForTurn("u-ttl") ?? "", /三件事/, "窗口内引导照常");
 });

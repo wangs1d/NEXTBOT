@@ -163,6 +163,26 @@ function formatReportAge(deltaMs: number): string | undefined {
 
 
 /**
+ * 能力块按需注入判定（2027-01-01 用户拍板）：闲聊轮零注入，杜绝「我是管家/
+ * 我能查日程」式自我介绍假人感——能力/工具纪律只在用户问能力或办事相关轮
+ * 才进 prompt（动态层沉底，紧贴当前输入）。
+ */
+const CAPABILITY_INTENT_RE =
+  /你会(什么|啥)|(能|会)干(什么|嘛|啥)|(能|会)做(什么|啥)|都会(什么|啥)|有什么(功能|本事|能力|技能|用)|(功能|能力)(清单|列表|介绍)|能帮我(做|干|办|查|订|买|设|记|创建|预约)|(能|可不可以|可以)(帮我)?(查|订|买|设|创建|预约|提醒|定个?闹钟|记账)|你是干嘛(用|来)?的|干什么用的|什么都能(做|干|办)/u;
+
+function isCapabilityRelevantTurn(
+  userText: string,
+  understanding?: TurnUnderstanding,
+  plane?: string,
+): boolean {
+  if (userText && CAPABILITY_INTENT_RE.test(userText)) return true;
+  // 任务面（办事轮，如「帮我写周报」「帮我定个闹钟」）：调度原则与执行约束对这轮有实际效力
+  if (plane === "task") return true;
+  // 办事相关轮（查日程/问行程）：调度原则与执行约束对这轮有实际效力
+  return understanding?.scheduleQuery === true || understanding?.travelQuery === true;
+}
+
+/**
  * 人格层行为约束块（2026-10-22 复审：能力总览不再进 prompt）。
  *
  * 原实现把 FeatureCatalog 的 12 生活域总览（每域 5 个工具名）+「调用
@@ -389,8 +409,7 @@ function pickPromptContextLayers(memory: AgentPromptMemoryContext): PromptContex
   >) {
     if (!value) continue;
     if (
-      key === "persona" ||
-      key === "agentCaps"
+      key === "persona"
     ) {
       stable[key] = value;
     } else if (
@@ -544,7 +563,9 @@ export class PromptContextBuilder {
     // 2026-12-31：待办/承诺/在办/日程/提醒回执不再以任何形式进入每轮 prompt。
     const fromKv: AgentPromptMemoryContext = {};
 
+    // 2027-01-01 用户拍板：能力/工具纪律块改为按需注入（动态层），闲聊轮不再常驻
     const agentCaps = config.memoryPrompt.agentCapsInPrompt
+      && isCapabilityRelevantTurn(userText, turnUnderstanding, input.plane)
       ? buildAgentBehaviorPrompt()
       : undefined;
 

@@ -1360,10 +1360,12 @@ class _MobileChatPageState extends State<MobileChatPage> {
       // 卡从信封块/正文标记原位读出，card.update 原地换卡同样实时生效。
       final List<AgentResultData> standaloneCards = _standaloneCardsOf(m);
       if (standaloneCards.isNotEmpty) {
-        // 想法卡（2026-12-20）：服务端 directText 仍是想法那句话（离线推送/老端回退用），
-        // 但手机上卡片本身就是载体——正文已在卡里，不再叠一条同文气泡。
+        // 想法卡（2026-12-20）/审批卡（2027-01-01）：服务端 directText 仍是原话
+        // （离线推送/老端回退用），但手机上卡片本身就是载体——正文已在卡里，
+        // 不再叠一条同文气泡。
         final bool ideaCardCarriesBody = standaloneCards.every(
-          (AgentResultData c) => c.cardType == "idea_suggestion",
+          (AgentResultData c) =>
+              c.cardType == "idea_suggestion" || c.cardType == "approval_card",
         );
         final bool hasBubbleText =
             !ideaCardCarriesBody && _assistantBubbleHasVisibleText(m);

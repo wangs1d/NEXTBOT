@@ -369,14 +369,14 @@ export const COMPOSITE_SPECS: CompositeSpec[] = [
   {
     name: "background_task",
     description:
-      "后台任务入口：预计超过约 1 分钟、多步/浏览器/代码/外部等待，或用户说「慢慢办/办完告诉我」时用 action=start，立即返回 taskId，完成后再单独汇报。",
+      "后台任务入口：凡是多步办理、连续等待、浏览器/代码/外部等待等不能立刻出结果的活，以及用户说「慢慢办/办完告诉我/帮我盯着」时，都用 action=start 派后台；派发立即返回 taskId，当前对话不被阻塞、可马上继续回应用户，办完后结果会自动单独送达。办事类请求拿不准耗时时优先派后台，不要在前台逐轮等待。",
     defaultAction: "status",
     actions: {
       start: {
         risk: "write", sensitivity: "act_internal", required: ["goal"],
         tool: "task.dispatch",
-        desc: "排进后台并立即返回 taskId",
-        keywords: ["后台", "慢慢办", "办完告诉我", "跑一会儿", "异步", "派人去查", "先放着办"],
+        desc: "排进后台并立即返回 taskId；本轮只需简短告知用户已派人去办，不用等待，办完结果会自动送达",
+        keywords: ["后台", "慢慢办", "办完告诉我", "办好了告诉我", "帮我盯着", "跑一会儿", "异步", "派人去查", "先放着办", "查好发我"],
         params: ["goal", "note"],
       },
       status: {

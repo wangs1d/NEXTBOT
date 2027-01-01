@@ -63,7 +63,9 @@ export type HistorySource =
   /** Agent 语音条（voice.send_message 合成落盘并推送的语音消息） */
   | "voice_message"
   /** 委派子任务终态结果（主轮只拿到 accepted 回执，完成后由编排面主动交付） */
-  | "delegation_result";
+  | "delegation_result"
+  /** 审批确认卡进对话流（2027-01-01：egress/委派/任务需要拍板时主动推进） */
+  | "approval_card";
 
 export type HistoryLandingInput = {
   actorId: string;

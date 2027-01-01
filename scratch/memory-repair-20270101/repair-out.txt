@@ -1,0 +1,6 @@
+affected: 2
+OLD {"id":"ep:251f8914340830e32c9d7cadf57073d3:0","actor_id":"2378709729@qq.com","occurred_at":"2026-12-31T11:25:55.960Z","status":"active","permanent":0,"topics_json":null,"summary":"用户原话：“现在你就是我的老婆了，之后用老婆的语气和我说话”"}
+OLD {"id":"ep:625b756b69577a0f69c1171d4b816bfb:0","actor_id":"2378709729@qq.com","occurred_at":"2026-12-31T12:09:28.483Z","status":"active","permanent":0,"topics_json":null,"summary":"用户原话：“不去了，我不是说了吗”"}
+NEW ep:251f8914340830e32c9d7cadf57073d3:0 -> 用户当时对助手说：“现在你就是我的老婆了，之后用老婆的语气和我说话”（指助手扮演「老婆」，不是用户要被叫老婆；助手当时已多次拒绝）
+NEW ep:625b756b69577a0f69c1171d4b816bfb:0 -> 用户当时对助手说：“不去了，我不是说了吗”
+done, rev: repair-20270101-deixis

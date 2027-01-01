@@ -17,7 +17,7 @@ import type { AgentPromptMemoryContext } from "../src/external-model/types.js";
 function buildFullMemory(overrides?: Partial<AgentPromptMemoryContext>): AgentPromptMemoryContext {
   return {
     // CORE 重配置级
-    persona: "【人格】\n你是用户的私人管家兼搭档。",
+    persona: "【人格】\n你是用户身边亲近的搭档。",
     agentCaps: "联网检索、日程管理。",
     skillIndex: "【技能索引】search_web、calendar.batch_create。",
     // 稳定层·最底带：常驻核心画像慢变快照（resident-profile 渲染产物）
@@ -36,16 +36,24 @@ function lcpBytes(a: string, b: string): number {
 }
 
 test("稳定层分带：CORE 全部先于常驻画像（MEMORY 带唯一成员）", () => {
-  const { stableSystemPrompt } = assembleSystemPrompt("你是助理。", buildFullMemory());
-  const coreMarkers = ["【人格】", "【能力与工具】", "【技能索引】"];
-  const pos = (s: string) => {
-    const i = stableSystemPrompt.indexOf(s);
-    assert.ok(i >= 0, `稳定层缺少块 ${s}`);
+  const { stableSystemPrompt, dynamicSystemPrompt } = assembleSystemPrompt("你是助理。", buildFullMemory());
+  const coreMarkers = ["【人格】", "【技能索引】"];
+  const pos = (s: string, haystack: string = stableSystemPrompt) => {
+    const i = haystack.indexOf(s);
+    assert.ok(i >= 0, `缺少块 ${s}`);
     return i;
   };
-  const maxCore = Math.max(...coreMarkers.map(pos));
+  const maxCore = Math.max(...coreMarkers.map((m) => pos(m)));
   const residentPos = pos("【常驻画像】");
   assert.ok(maxCore < residentPos, `CORE 块必须全部先于常驻画像（${maxCore} < ${residentPos}）`);
+});
+
+// 2027-01-01 用户拍板：agentCaps（【能力与工具】）改为动态层按需注入，
+// 闲聊轮不再常驻稳定层——杜绝「我是管家/我能查日程」式自我介绍假人感。
+test("【能力与工具】沉到动态层：不再进稳定层", () => {
+  const { stableSystemPrompt, dynamicSystemPrompt } = assembleSystemPrompt("你是助理。", buildFullMemory());
+  assert.doesNotMatch(stableSystemPrompt, /【能力与工具】/, "能力块不得进稳定层（前缀缓存常驻=闲聊也带能力话题）");
+  assert.match(dynamicSystemPrompt ?? "", /【能力与工具】/);
 });
 
 test("改写常驻画像：分歧落在该块内部，块前 CORE 字节不变", () => {

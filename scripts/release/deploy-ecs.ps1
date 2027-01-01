@@ -457,9 +457,11 @@ if (($deployOut -join "`n") -notmatch '\[ecs\] deploy verify OK') {
 }
 
 # ── 4. 外网验证（安全组 3000 是否放行） ──
+# 2027-01-01：nginx 对 curl 默认 UA 返回 403（UA 过滤），导致本步恒误报「外网不可达」；
+# 带浏览器 UA 实测 200。这里显式带 UA，让外网检查恢复真实判定力。
 Write-Host '== [4/5] 外网验证 =='
 Start-Sleep -Seconds 2
-$public = & curl.exe -s -m 8 "$ManifestUrl/api/client/manifest"
+$public = & curl.exe -s -m 8 -A "Mozilla/5.0" "$ManifestUrl/api/client/manifest"
 if ($public -match '"ok":true') {
   Write-Host "外网可达: $public" -ForegroundColor Green
 } else {

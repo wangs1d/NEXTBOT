@@ -374,7 +374,12 @@ export function groundUnifiedExtraction(
     const rejectedEvidence = pending.some((item) => item.metadata?.verification === "needs_review" &&
       item.metadata.evidence.some((evidence) => evidence.id === metadata.evidence[0]!.id));
     const claim = rejectedEvidence ? "" : pickAnchoredClaim(requested?.claim, quote);
-    const text = claim ? `${label}${claim}（原话：“${quote}”）` : `${label}用户原话：“${quote}”`;
+    // 引文方向锚定（2027-01-01 事故修复）：裸引文形态保留用户原话里的指示代词
+    // （「你就是我的老婆了」里的「你」=助手、「我」=用户）。写成中性的「用户原话」后，
+    // 这条文本被沉淀为 episode/记忆并在日后召回时重新入 prompt，指示代词的锚点丢失
+    // ——Agent 把「让助手当老婆」反向理解成「用户要被叫老婆」（2027-01-01 老婆事故）。
+    // 统一写成「用户当时对助手说」，把引文的角色方向钉死在写入时。
+    const text = claim ? `${label}${claim}（原话：“${quote}”）` : `${label}用户当时对助手说：“${quote}”`;
     return [{ text, ...(claim ? { claim } : {}), metadata: claim ? { ...metadata, epistemicStatus: "inferred" as const } : metadata }];
   });
   return { ...extraction, groundingApplied: true, facts: storedFacts, understandings: [...understandings, ...pending], profileOps: mergedProfileOps, corrections, referents, followUps, forget,

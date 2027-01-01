@@ -9,6 +9,7 @@ export type CreateDelegationPlaneOptions = {
   mode?: DelegationPlaneOptions["mode"];
   enabledAgents?: string[];
   onCompleted?: DelegationPlaneOptions["onCompleted"];
+  onNeedsUser?: DelegationPlaneOptions["onNeedsUser"];
   brainFor?: (agentId: string) => SpecialistBrain | undefined;
   privateToolSchemaFor?: (tool: string) => Record<string, unknown> | undefined;
   store?: DelegationPlaneOptions["store"];
@@ -30,6 +31,7 @@ export function createDelegationPlane(options: CreateDelegationPlaneOptions): De
     mode: options.mode ?? resolveSubagentMode(),
     ...(options.enabledAgents ? { enabledAgents: options.enabledAgents } : {}),
     ...(options.onCompleted ? { onCompleted: options.onCompleted } : {}),
+    ...(options.onNeedsUser ? { onNeedsUser: options.onNeedsUser } : {}),
     ...(options.brainFor ? { brainFor: options.brainFor } : {}),
     ...(options.privateToolSchemaFor ? { privateToolSchemaFor: options.privateToolSchemaFor } : {}),
     ...(options.store

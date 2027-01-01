@@ -331,7 +331,7 @@ export class OnboardingIntroService {
 
   /** 主对话每轮的引导意图（只给状态与意图，措辞归人格 prompt）。 */
   hintForTurn(actorId: string): string | undefined {
-    return onboardingTurnHint(this.deps.memorySync, actorId);
+    return onboardingTurnHint(this.deps.memorySync, actorId, this.deps.now);
   }
 
   private recordUserAlias(actorId: string, alias: string): boolean {

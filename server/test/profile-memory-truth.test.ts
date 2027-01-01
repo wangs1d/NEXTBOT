@@ -48,7 +48,7 @@ test("claim 层：锚定通过的归一 claim 入库，原话保留为溯源；�
     memoryEvidence: [{ text: "用户偏好拿铁", claim: "用户特别讨厌拿铁咖啡", evidenceQuote: "我平时喝美式" }],
   }, "我平时喝美式");
   assert.equal(drift.memories.length, 1);
-  assert.ok(drift.memories[0]!.startsWith("用户原话："), "未通过锚定的 claim 不得进入记忆正文");
+  assert.ok(drift.memories[0]!.startsWith("用户当时对助手说："), "未通过锚定的 claim 不得进入记忆正文");
   assert.equal(drift.memoryEvidence?.[0]?.claim, undefined);
 });
 
@@ -242,7 +242,7 @@ test("narrative quotations cannot launder rejected profile assertions or trigger
     facts: [{ field: "居住地", value: "上海", temporal: "current", evidenceQuote: "我不住上海" }] });
   const result = groundUnifiedExtraction(raw!, "我不住上海");
   assert.equal(result.facts.length, 0);
-  assert.deepEqual(result.memories, ["用户原话：“我不住上海”"]);
+  assert.deepEqual(result.memories, ["用户当时对助手说：“我不住上海”"]);
   assert.equal(result.memoryEvidence?.[0]?.metadata?.evidence[0]?.quote, "我不住上海");
   const invented = groundUnifiedExtraction({ ...extraction(), memories: ["用户年收入百万"] }, "今天很开心");
   assert.deepEqual(invented.memories, []);
@@ -258,7 +258,7 @@ test("a shared word cannot launder a rejected or high-risk claim through narrati
     }, quote);
     assert.equal(result.facts.length, 0, quote);
     assert.equal(result.memoryEvidence?.[0]?.claim, undefined, quote);
-    assert.ok(result.memories.every((memory) => memory.startsWith("用户原话：")), quote);
+    assert.ok(result.memories.every((memory) => memory.startsWith("用户当时对助手说：")), quote);
     assert.ok(result.understandings.every((item) => item.metadata?.verification === "needs_review"), quote);
   }
 });

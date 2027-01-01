@@ -59,13 +59,13 @@ export const GLOBAL_MEMORY_RULE = [
 const RENDERED_MEMORY_FIELDS: ReadonlyArray<keyof AgentPromptMemoryContext> = [
   // 稳定层·CORE
   "persona",
-  "agentCaps",
   "skillIndex",
   // 稳定层·SLOW
   // 稳定层·MEMORY（旧理解/事实/关系/长期画像注入位已删除；长期画像唯一入口是下方 residentProfile）
   // 稳定层·最底（常驻核心画像快照）
   "residentProfile",
   // 动态层
+  "agentCaps",
   "personaMood",
   "semanticIntent",
   "turnAddressing",
@@ -150,6 +150,7 @@ export type DynamicBlockKey =
   | "travelState"
   | "webEvidence"
   | "taskBlock"
+  | "agentCaps"
   | "currentUserState"
   | "userLocation"
   | "turnAside"
@@ -184,6 +185,7 @@ export const DYNAMIC_BLOCK_STABILITY: Readonly<Record<DynamicBlockKey, number>> 
   emotionState: 40,
   semanticIntent: 45,
   taskBlock: 48,
+  agentCaps: 50,
   turnAddressing: 55,
   temporalAddressing: 58,
   webEvidence: 60,
@@ -238,7 +240,8 @@ export function assembleLayeredSections(memory?: AgentPromptMemoryContext): Laye
   // 【人格】块（soul-store 产出的唯一人格文本，自带标题）+ 宿主能力说明。
   // 动态 mood 块（personaMood，每轮单一状态）在 dynamicContext 声明后沉入动态层。
   if (m.persona) stableCore.push(m.persona);
-  if (m.agentCaps) stableCore.push(`【能力与工具】\n${m.agentCaps}`);
+  // 2027-01-01：agentCaps 不再进稳定层——能力/工具纪律块按需注入动态层
+  // （用户问能力或日程/行程轮才有，闲聊轮零注入），避免「我是管家」式自我介绍。
   if (m.skillIndex) stableCore.push(m.skillIndex);
 
   // SLOW：夜间级
@@ -296,6 +299,9 @@ export function assembleLayeredSections(memory?: AgentPromptMemoryContext): Laye
     { label: "建议工具链", content: m.toolPlan },
   ]);
   pushDynamic("taskBlock", taskBlock);
+  // 能力/工具纪律块（2027-01-01 起按需注入）：仅用户问能力或日程/行程轮由
+  // prompt-context-builder 产出；动态层沉底紧贴当前输入
+  if (m.agentCaps) pushDynamic("agentCaps", `【能力与工具】\n${m.agentCaps}`);
   // 当下状态（P0）：贴此刻的屏幕焦点/在线状态，顺嘴与关心的 grounded 依据
   if (m.currentUserState) pushDynamic("currentUserState", `【当下状态】\n${m.currentUserState}`);
   if (m.userLocation) pushDynamic("userLocation", `【用户位置】\n${m.userLocation}`);

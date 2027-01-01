@@ -25,6 +25,7 @@ import {
   type JobStatus,
   type ResultEnvelope,
   type TaskBrief,
+  type EnvelopeNext,
 } from "../agents/protocol.js";
 import { builtinAgentIds, type AgentRegistry } from "../agents/registry.js";
 import { normalizePathParams } from "../agents/entry-tools.js";
@@ -120,6 +121,11 @@ export type DelegationPlaneOptions = {
   /** 私有工具参数 JSON Schema 查询（多步大脑提示注入用） */
   privateToolSchemaFor?: (tool: string) => Record<string, unknown> | undefined;
   onCompleted?: (job: JobRecord) => void | Promise<void>;
+  /**
+   * 工单挂起等用户（needs_input / confirm_required，2027-01-01 审批卡接线）：
+   * 由宿主决定怎么触达（对话流确认卡）。此前只发内部事件，用户毫无感知。
+   */
+  onNeedsUser?: (job: JobRecord, next: EnvelopeNext) => void;
   now?: () => number;
   mode?: SubagentMode;
   /** 允许委派的专家白名单（默认仅 travel 试点） */
@@ -197,6 +203,7 @@ export class DelegationPlane {
   private readonly events: DelegationEventBus;
   private readonly approvals: ApprovalService;
   private readonly onCompleted?: (job: JobRecord) => void | Promise<void>;
+  private readonly onNeedsUser?: (job: JobRecord, next: EnvelopeNext) => void;
   private readonly now: () => number;
   private readonly enabledAgents: Set<string>;
   private readonly cacheTtlMs: number;
@@ -219,6 +226,7 @@ export class DelegationPlane {
     this.events = options.events ?? new DelegationEventBus();
     this.approvals = options.approvals ?? new ApprovalService({ now: options.now });
     this.onCompleted = options.onCompleted;
+    this.onNeedsUser = options.onNeedsUser;
     this.now = options.now ?? Date.now;
     this.enabledAgents = new Set(options.enabledAgents ?? DEFAULT_ENABLED_AGENTS);
     this.cacheTtlMs = options.cacheTtlMs ?? JOB_REUSE_WINDOW_MS;
@@ -963,6 +971,7 @@ export class DelegationPlane {
         next: forStorage.next?.[0] ?? { kind: "ask_user" },
         ...(forStorage.next?.[0]?.resumeToken ? { resumeToken: forStorage.next[0].resumeToken } : {}),
       });
+      this.onNeedsUser?.(job, forStorage.next?.[0] ?? { kind: "ask_user" });
       return { envelope: forStorage, ...(run.rawOutcome ? { rawOutcome: run.rawOutcome, rawTool: run.rawTool } : {}) };
     }
 
@@ -1011,6 +1020,7 @@ export class DelegationPlane {
     this.store.save(job);
     this.metrics.confirmRequired += 1;
     this.events.emit({ type: "job.needs_user", at: now, jobId: job.jobId, agent: job.agentId, next: envelope.next![0]!, resumeToken });
+    this.onNeedsUser?.(job, envelope.next![0]!);
     return { envelope };
   }
 

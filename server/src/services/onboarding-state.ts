@@ -139,11 +139,13 @@ export function userAliasOf(actorId: string): string | undefined {
 
 /**
  * 开场白文案（2026-12-24 定稿：确定性强模板，不走 LLM 生成）。
- * 角色先开口做管家定位 → 空一行列三问（起新名字 / 怎么称呼用户 / 希望的性格）
+ * 2027-01-01 用户拍板：去掉「私人管家」定位——身份不以"管家/服务"自居，
+ * 开场只做问候 + 三问；能力介绍只留给用户主动问。
+ * 结构：问候 → 空一行列三问（起新名字 / 怎么称呼用户 / 希望的性格）
  * → 空一行同字号收尾语（行动邀约）。字号统一，无分割线、无小字。取名卡已删除。
  */
 export const ONBOARDING_GREETING =
-  "嗨，我是你的私人管家，以后生活里的大小事都可以交给我 😊";
+  "嗨，我在呢 😊 以后生活里的大小事都可以交给我";
 
 export const ONBOARDING_QUESTIONS: readonly string[] = [
   "1. 要不要给我起个新名字？",
@@ -386,14 +388,26 @@ export function explicitUserAlias(text: string): string | null {
   return m?.[1] ? cleanName(m[1], 12) : null;
 }
 
-/** 每轮主对话的引导意图（只给状态与意图，不教措辞、不写工具名）。 */
+/** 每轮主对话的引导意图（只给状态与意图，不教措辞、不写工具名）。
+ *
+ * 2027-01-01 用户拍板：引导只在「初始对话」窗口内生效——开场白送达超过
+ * ONBOARDING_HINT_TTL_MS（或缺送达时间）后不再每轮硬塞，此后一律正常聊天，
+ * 避免老账号永远顶着「初次见面」的框架说话（管家自我介绍复发的源头之一）。
+ */
+export const ONBOARDING_HINT_TTL_MS = 48 * 60 * 60 * 1000;
+
 export function onboardingTurnHint(
   sync: AgentMemorySyncService,
   actorId: string,
+  now: () => number = Date.now,
 ): string | undefined {
   const state = readOnboardingState(sync, actorId);
   const stage = state?.stage ?? null;
   if (!stage || stage === "done") return undefined;
+  const sentAtMs = Date.parse(state?.introSentAt || state?.at || "");
+  if (!Number.isFinite(sentAtMs) || now() - sentAtMs > ONBOARDING_HINT_TTL_MS) {
+    return undefined;
+  }
   if (stage === "awaiting_alias") {
     return [
       "【初次见面·引导中】你已经主动做过自我介绍并问了用户怎么称呼。",

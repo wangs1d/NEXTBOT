@@ -334,6 +334,7 @@ import { AccessAuthService } from "../services/access-auth-service.js";
 import { registerAccessAuthHook } from "../routes/http/auth.js";
 import { ActorResolutionError, requireActor } from "../http/request-actor.js";
 import { ApprovalInboxService, isSpendConfirmation } from "../services/approval-inbox-service.js";
+import { approvalRiskLabel, pushApprovalCardToThread } from "../services/approval-chat-card.js";
 import { registerWeatherTools } from "../tools/weather-tools.js";
 import { ToolRegistry } from "../tools/tool-registry.js";
 import type { ToolContext } from "../tools/tool-registry.js";
@@ -4669,6 +4670,31 @@ export async function createAppServices(
     } catch {
       /* 确认记录登记失败不影响确认流程 */
     }
+    // 审批卡直接进对话流（2027-01-01，Muse/豆包式）：不再依赖面板拉取——
+    // 落 WAL+线程 + WS 直投 + 离线系统推送，卡上批准/拒绝走 approval.resolve。
+    try {
+      pushApprovalCardToThread(
+        p.actorId,
+        {
+          source: "egress",
+          id: p.approvalId,
+          title: `需要确认：${p.label}`,
+          summary: `动作 ${p.label}（${approvalRiskLabel(p.risk)}）需要你确认后执行，仅本次有效。`,
+          spend: true,
+          risk: approvalRiskLabel(p.risk),
+          expiresAt: p.expiresAt,
+        },
+        {
+          send: (actorId, frame) => wsConnectionRegistry.trySend(actorId, frame),
+          land: (input) => getHistoryLanding().land(input),
+          push: (input) => taskCompletionPushRef.fn(input),
+          reserveOrder: (actorId) => getTurnWalService().reserveOrder(actorId),
+        },
+        p.sessionId,
+      );
+    } catch (err) {
+      console.warn(`[ApprovalCard] egress 确认卡推进对话失败（不阻塞挂起）: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   // 世界状态板前向引用：hub 的对话轮回调入板（板在传感装配段构造）
@@ -8821,6 +8847,16 @@ export async function createAppServices(
     bookingService,
     // 卡内想法卡「让它去办」（idea.delegate）：直接派后台任务，不发消息、不跑模型
     goalDelegate: delegateIdeaToBackgroundAgent,
+    // 审批卡「批准/拒绝」（approval.resolve，2027-01-01 对话流拍板）：委托统一
+    // 收件箱按来源分发到既有续跑器（egress 批准即执行、delegation 签发 token、
+    // task 真续跑）。卡原地换卡，不产生用户消息、不跑模型。
+    approvalResolve: (actorId, source, id, decision) =>
+      approvalInboxService.resolve(
+        actorId,
+        source as import("../services/approval-inbox-service.js").ApprovalSource,
+        id,
+        decision,
+      ),
     agentAccountService,
     actorModelBindings,
     petReactionChat: externalChat,

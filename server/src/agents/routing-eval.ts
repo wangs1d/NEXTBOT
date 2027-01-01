@@ -38,6 +38,8 @@ export const EXPERT_ROUTING_CASES: readonly ExpertRoutingCase[] = [
   { query: "我现在在哪个城市", slot: "clock.get_user_location" },
   { query: "用语音跟我说一句晚安", slot: "voice.send_message" },
   { query: "把这个任务放到后台慢慢做，完了告诉我", slot: "background_task" },
+  { query: "帮我盯着这件事办好了告诉我", slot: "background_task", action: "start", note: "后台任务真实话术：非显式「后台」关键词" },
+  { query: "花点时间研究一下哪个值得买，整理好发我", slot: "background_task", action: "start", note: "后台任务真实话术：长耗时研究类" },
   { query: "你能做什么", slot: "agent", action: "capabilities" },
   { query: "你还记得我之前说过喜欢喝什么吗", slot: "brain.recall" },
   // 出行 / 叫车

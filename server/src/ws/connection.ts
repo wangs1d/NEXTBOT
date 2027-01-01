@@ -321,6 +321,16 @@ export type WsRouteDeps = {
     text: string,
     opts?: { source?: string },
   ) => { ok: true; taskId: string; message: string } | { ok: false; error: string };
+  /**
+   * 审批卡「批准/拒绝」（可选，2027-01-01）：approval.resolve 卡内动作委托
+   * ApprovalInboxService.resolve 按来源续跑。未装配时该动作如实报错。
+   */
+  approvalResolve?: (
+    actorId: string,
+    source: string,
+    id: string,
+    decision: "approve" | "decline",
+  ) => Promise<{ ok: boolean; detail?: string }>;
 };
 
 export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps): void {
@@ -356,6 +366,7 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
     paymentService,
     bookingService,
     goalDelegate,
+    approvalResolve,
     mcpClientService,
     agentAccountService,
     actorModelBindings,
@@ -1652,7 +1663,7 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
                 actionId: rideCardAction,
                 payload: actionPayload,
               },
-              { shoppingOrderService, shoppingCompareService, paymentService, bookingService, mcpClientService, goalDelegate },
+              { shoppingOrderService, shoppingCompareService, paymentService, bookingService, mcpClientService, goalDelegate, approvalResolve },
             );
             if (handled) return;
             // 未识别的 ride 动作才落回模型轮（正常不会发生）
@@ -1781,7 +1792,7 @@ export function registerWebSocketRoute(app: FastifyInstance, deps: WsRouteDeps):
           await handleCardActionEvent(
             { socket, boundActorId, sendUnifiedError, offlineMirror: offlineMirrorFrame },
             event.payload,
-            { shoppingOrderService, shoppingCompareService, paymentService, bookingService, mcpClientService, goalDelegate },
+            { shoppingOrderService, shoppingCompareService, paymentService, bookingService, mcpClientService, goalDelegate, approvalResolve },
           );
           return;
         }
